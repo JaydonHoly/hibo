@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "agent/core",
+    "agent/log",
     "agent/store",
     "agent/tools",
     "agent/runtime",
@@ -14,11 +15,17 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 agent-core = { path = "agent/core" }
+agent-log = { path = "agent/log" }
 agent-store = { path = "agent/store" }
 agent-tools = { path = "agent/tools" }
 agent-runtime = { path = "agent/runtime" }
 async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }

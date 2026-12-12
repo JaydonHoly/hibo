@@ -1,0 +1,37 @@
+# hi-agent 配置。
+#
+# 位置：--home 指定的目录，或 HIP_HOME，默认 ~/.hip/config.toml。
+# 本文件含明文 api key。不要提交，不要分享。
+# 日志在 <home>/logs/agent.log，按天轮转，保留 7 份。级别由 HIP_LOG 控制。
+
+version = 1
+
+[server]
+bind = "127.0.0.1:8080"
+
+[storage]
+# 默认 <home>/data
+# root = "./data"
+
+[agent]
+name = "default"
+model = "deepseek"
+# system_prompt_file = "prompts/default.md"
+
+[model.deepseek]
+provider = "openai-compatible"
+base_url = "https://api.deepseek.com"
+model = "deepseek-chat"
+# 填你的 key。本地模型可以留空。
+api_key = ""
+timeout_s = 120
+
+[limits]
+parallel = 32
+heavy = 4
+in_flight = 512
+call_timeout_s = 120
+turn_budget_s = 600
+
+[tools]
+enabled = []

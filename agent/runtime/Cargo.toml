@@ -5,8 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 description = "组装端口并驱动 Turn 循环"
 
+[[bin]]
+name = "agent-config"
+path = "src/main.rs"
+
 [dependencies]
 agent-core.workspace = true
+agent-log.workspace = true
+dirs = "6"
+serde.workspace = true
+toml = "0.8"
+tracing.workspace = true
 
 [dev-dependencies]
 agent-store.workspace = true
@@ -15,4 +24,3 @@ async-trait.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-

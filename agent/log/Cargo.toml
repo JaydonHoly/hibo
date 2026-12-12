@@ -1,0 +1,11 @@
+[package]
+name = "agent-log"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "诊断日志：控制台可读，文件 JSON，按天轮转"
+
+[dependencies]
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

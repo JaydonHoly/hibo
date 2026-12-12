@@ -3,9 +3,13 @@
 //! 本 crate 是组合根。调度、队列、API 与页面由后续 crate 接入。
 //! 状态所有者是存储 crate；本 crate 只持有进程内的执行器。
 
+pub mod config;
+
 use agent_core::{run_turn, Deps, Executor, TurnCtx, TurnError};
 use std::sync::Arc;
 use std::time::Duration;
+
+pub use config::Config;
 
 pub use agent_core::{
     ExecClass, Lease, Limits, Message, Model, ModelError, ModelResponse, Observation, Outcome,
