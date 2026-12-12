@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1712" height="1120" viewBox="0 0 1712 1120" role="img">
+<rect width="1712" height="1120" fill="#F6F7F9"/>
+<defs>
+  <filter id="sh" x="-30%" y="-40%" width="160%" height="190%">
+    <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.07"/>
+  </filter>
+  <filter id="sh-frame" x="-10%" y="-10%" width="120%" height="125%">
+    <feDropShadow dx="0" dy="10" stdDeviation="18" flood-color="#4F46E5" flood-opacity="0.06"/>
+  </filter>
+  <marker id="m-indigo" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+    <path d="M1,1 L11,6 L1,11 z" fill="#6366F1"/>
+  </marker>
+  <marker id="m-slate" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+    <path d="M1,1 L11,6 L1,11 z" fill="#94A3B8"/>
+  </marker>
+  <marker id="m-amber" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+    <path d="M1,1 L11,6 L1,11 z" fill="#D97706"/>
+  </marker>
+  <marker id="m-red" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+    <path d="M1,1 L11,6 L1,11 z" fill="#EF4444"/>
+  </marker>
+</defs>
+<text x="64" y="86" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13"><tspan fill="#0B1220" font-size="32" font-weight="700" letter-spacing="-0.6">高并发 Agent Loop 架构</tspan></text>
+<text x="64" y="120" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#64748B">请求级并发 + 轮内工具并发。每个并发都有上限；队列满时拒绝，不无限缓冲。</text>
+<text x="1648" y="86" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12" fill="#94A3B8" text-anchor="end">图 1 / 2 · 并发架构</text>
+<rect x="64" y="190" width="266" height="120" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh)"/>
+<circle cx="84" cy="216" r="3.5" fill="#0D9488"/>
+<text x="96" y="221" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">并发会话</text>
+<text x="84" y="248" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">多个会话同时提交</text>
+<text x="84" y="268" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">每会话至多 1 个活跃 turn</text>
+<rect x="390" y="190" width="380" height="120" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh)"/>
+<circle cx="410" cy="216" r="3.5" fill="#4F46E5"/>
+<text x="422" y="221" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">接入与准入</text>
+<text x="410" y="248" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">鉴权 · turn_id 幂等键</text>
+<text x="410" y="268" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">租户配额 · 优先级 · 预算</text>
+<rect x="830" y="190" width="380" height="120" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh)"/>
+<circle cx="850" cy="216" r="3.5" fill="#4F46E5"/>
+<text x="862" y="221" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">队列与调度</text>
+<text x="850" y="248" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">有界队列 · 租户加权公平</text>
+<text x="850" y="268" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">按空槽派发，不预取</text>
+<rect x="1260" y="200" width="388" height="100" rx="14" fill="#FEF2F2" stroke="#FECACA" stroke-width="1" stroke-dasharray="5 4" filter="url(#sh)"/>
+<text x="1280" y="231" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#B91C1C" font-weight="600">拒绝出口</text>
+<text x="1280" y="258" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">队列满 / 超配额 → 429 · 503</text>
+<text x="1280" y="278" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">带 Retry-After，让客户端退避</text>
+<path d="M 330 250 L 386 250" fill="none" stroke="#6366F1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-indigo)"/>
+<path d="M 770 250 L 826 250" fill="none" stroke="#6366F1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-indigo)"/>
+<path d="M 1210 250 L 1256 250" fill="none" stroke="#EF4444" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-red)"/>
+<rect x="64" y="370" width="1584" height="450" rx="24" fill="#FCFCFF" stroke="#DDE3FA" stroke-width="1.5" filter="url(#sh-frame)"/>
+<text x="92" y="406" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13"><tspan fill="#4F46E5" font-size="13" font-weight="600" letter-spacing="1.2">Turn Worker 池</tspan><tspan fill="#A5B4FC" font-size="10.5" font-weight="600" letter-spacing="1.6">   无状态 · 水平扩展</tspan></text>
+<text x="1620" y="406" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8" text-anchor="end">N 实例 × 每实例 C 个 turn 槽</text>
+<path d="M 1020 310 L 1020 366" fill="none" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<text x="1032" y="344" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#94A3B8" font-weight="500">派发</text>
+<rect x="96" y="440" width="374" height="320" rx="16" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh)"/>
+<rect x="116" y="458" width="38" height="22" rx="7" fill="#EEF2FF"/>
+<text x="135" y="473" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#4F46E5" font-weight="700" text-anchor="middle">W1</text>
+<text x="164" y="478" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">Turn Runner</text>
+<text x="116" y="508" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">C 个 turn 槽位</text>
+<text x="116" y="530" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">每 turn 一条串行循环</text>
+<rect x="116" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="153.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">组装</text>
+<path d="M 192.5 584 L 196.5 589 L 192.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="200" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="237.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">模型</text>
+<path d="M 276.5 584 L 280.5 589 L 276.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="284" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="321.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">工具</text>
+<path d="M 360.5 584 L 364.5 589 L 360.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="368" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="405.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">回填</text>
+<line x1="116" y1="654" x2="450" y2="654" stroke="#EFF2F6" stroke-width="1"/>
+<text x="116" y="688" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">租约内唯一 writer</text>
+<text x="116" y="712" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">槽位满则留队，不抢占</text>
+<rect x="500" y="440" width="374" height="320" rx="16" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh)"/>
+<rect x="520" y="458" width="38" height="22" rx="7" fill="#EEF2FF"/>
+<text x="539" y="473" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#4F46E5" font-weight="700" text-anchor="middle">W2</text>
+<text x="568" y="478" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">Turn Runner</text>
+<text x="520" y="508" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">C 个 turn 槽位</text>
+<text x="520" y="530" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">每 turn 一条串行循环</text>
+<rect x="520" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="557.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">组装</text>
+<path d="M 596.5 584 L 600.5 589 L 596.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="604" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="641.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">模型</text>
+<path d="M 680.5 584 L 684.5 589 L 680.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="688" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="725.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">工具</text>
+<path d="M 764.5 584 L 768.5 589 L 764.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="772" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="809.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">回填</text>
+<line x1="520" y1="654" x2="854" y2="654" stroke="#EFF2F6" stroke-width="1"/>
+<text x="520" y="688" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">租约内唯一 writer</text>
+<text x="520" y="712" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">槽位满则留队，不抢占</text>
+<rect x="904" y="440" width="374" height="320" rx="16" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh)"/>
+<rect x="924" y="458" width="38" height="22" rx="7" fill="#EEF2FF"/>
+<text x="943" y="473" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#4F46E5" font-weight="700" text-anchor="middle">W3</text>
+<text x="972" y="478" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">Turn Runner</text>
+<text x="924" y="508" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">C 个 turn 槽位</text>
+<text x="924" y="530" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">每 turn 一条串行循环</text>
+<rect x="924" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="961.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">组装</text>
+<path d="M 1000.5 584 L 1004.5 589 L 1000.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1008" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="1045.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">模型</text>
+<path d="M 1084.5 584 L 1088.5 589 L 1084.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1092" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="1129.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">工具</text>
+<path d="M 1168.5 584 L 1172.5 589 L 1168.5 594" fill="none" stroke="#CBD5E1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1176" y="572" width="74" height="34" rx="9" fill="#F8FAFC" stroke="#E7ECF3" stroke-width="1"/>
+<text x="1213.0" y="594" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569" font-weight="500" text-anchor="middle">回填</text>
+<line x1="924" y1="654" x2="1258" y2="654" stroke="#EFF2F6" stroke-width="1"/>
+<text x="924" y="688" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">租约内唯一 writer</text>
+<text x="924" y="712" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#475569">槽位满则留队，不抢占</text>
+<rect x="1308" y="440" width="308" height="320" rx="16" fill="#FAFBFF" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="6 5"/>
+<text x="1328" y="474" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#94A3B8" font-weight="600">更多实例</text>
+<rect x="1328" y="498" width="268" height="44" rx="10" fill="#fff" stroke="#E4E9F1" stroke-width="1" stroke-dasharray="4 4"/>
+<rect x="1342" y="511" width="28" height="18" rx="6" fill="#F1F5F9"/>
+<text x="1356" y="524" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="9" fill="#94A3B8" font-weight="700" text-anchor="middle">W4</text>
+<text x="1382" y="525" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11" fill="#94A3B8" font-weight="500">Turn Runner</text>
+<rect x="1328" y="550" width="268" height="44" rx="10" fill="#fff" stroke="#E4E9F1" stroke-width="1" stroke-dasharray="4 4"/>
+<rect x="1342" y="563" width="28" height="18" rx="6" fill="#F1F5F9"/>
+<text x="1356" y="576" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="9" fill="#94A3B8" font-weight="700" text-anchor="middle">W5</text>
+<text x="1382" y="577" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11" fill="#94A3B8" font-weight="500">Turn Runner</text>
+<rect x="1328" y="602" width="268" height="44" rx="10" fill="#fff" stroke="#E4E9F1" stroke-width="1" stroke-dasharray="4 4"/>
+<rect x="1342" y="615" width="28" height="18" rx="6" fill="#F1F5F9"/>
+<text x="1356" y="628" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="9" fill="#94A3B8" font-weight="700" text-anchor="middle">W6</text>
+<text x="1382" y="629" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11" fill="#94A3B8" font-weight="500">Turn Runner</text>
+<text x="1328" y="690" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569" font-weight="500">加实例 = 加 C 个槽位</text>
+<text x="1328" y="714" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">循环与状态不改</text>
+<text x="1620" y="800" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#4F46E5" font-weight="500" text-anchor="end">单轮内的工具并行 → 图 2</text>
+<rect x="64" y="880" width="436" height="140" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh)"/>
+<circle cx="86" cy="909" r="3.5" fill="#0D9488"/>
+<text x="98" y="914" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">会话存储</text>
+<text x="86" y="942" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">transcript append-only</text>
+<text x="86" y="962" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">租约表 session → worker</text>
+<text x="86" y="982" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">结果表 call_id → result</text>
+<rect x="530" y="880" width="410" height="140" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="5 4" filter="url(#sh)"/>
+<text x="552" y="914" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#334155" font-weight="600">模型网关</text>
+<text x="552" y="942" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">供应商并发配额</text>
+<text x="552" y="962" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">429 退避 · 熔断</text>
+<text x="552" y="982" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">流式连接上限</text>
+<rect x="970" y="880" width="360" height="140" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="5 4" filter="url(#sh)"/>
+<text x="992" y="914" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#334155" font-weight="600">工具执行池</text>
+<text x="992" y="942" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">并行 I/O · 独占串行</text>
+<text x="992" y="962" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">沙箱进程上限</text>
+<text x="992" y="982" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">单轮在飞上限</text>
+<rect x="1360" y="880" width="288" height="140" rx="14" fill="#FFFCF5" stroke="#F3E4C9" stroke-width="1" filter="url(#sh)"/>
+<circle cx="1382" cy="909" r="3.5" fill="#D97706"/>
+<text x="1394" y="914" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#0B1220" font-weight="600">遥测与配额</text>
+<text x="1382" y="942" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">队列深度 · 排队时间</text>
+<text x="1382" y="962" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">在飞 turn / tool</text>
+<text x="1382" y="982" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">429 · 超时 · 取消</text>
+<path d="M 282 820 L 282 876" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<text x="294" y="854" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#94A3B8" font-weight="500">租约 · 追加写</text>
+<path d="M 735 820 L 735 876" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<text x="747" y="854" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#94A3B8" font-weight="500">模型调用</text>
+<path d="M 1150 820 L 1150 876" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<text x="1162" y="854" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#94A3B8" font-weight="500">工具派发</text>
+<path d="M 1504 820 L 1504 876" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<text x="1516" y="854" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#94A3B8" font-weight="500">指标上报</text>
+<text x="64" y="1070" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">崩溃恢复：租约带 TTL 与心跳。租约过期后由其他 worker 接管；已完成的工具结果按 call_id 跳过，不重放副作用。</text>
+</svg>

@@ -1,0 +1,122 @@
+//! 进程内跑完一个 turn：脚本模型 + JSONL 存储 + 一个工具。
+//! 运行：cargo run -p agent-runtime --example run_loop
+use agent_core::{
+    ExecClass, Limits, Message, Model, ModelError, ModelResponse, Outcome, Store, Tool, ToolCall,
+    TurnCtx, TurnError,
+};
+use agent_runtime::Runtime;
+use agent_store::JsonlStore;
+use agent_tools::Registry;
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+struct Echo;
+
+#[async_trait]
+impl Tool for Echo {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn class(&self, _args: &Value) -> ExecClass {
+        ExecClass::Parallel
+    }
+
+    async fn call(&self, args: &Value) -> Result<Value, String> {
+        Ok(json!({ "echo": args }))
+    }
+}
+
+struct Scripted {
+    step: Mutex<u32>,
+}
+
+#[async_trait]
+impl Model for Scripted {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        _tools: &[String],
+        _cancel: &CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        let mut step = self.step.lock().unwrap();
+        *step += 1;
+
+        if *step == 1 {
+            return Ok(ModelResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_owned(),
+                    name: "echo".to_owned(),
+                    args: json!({ "hi": true }),
+                }],
+            });
+        }
+
+        let last = messages.iter().rev().find_map(|message| match message {
+            Message::Tool {
+                outcome: Outcome::Ok(value),
+                ..
+            } => Some(value.clone()),
+            _ => None,
+        });
+        Ok(ModelResponse {
+            text: format!("received {last:?}"),
+            tool_calls: Vec::new(),
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), TurnError> {
+    let root = std::env::temp_dir().join("agent-runtime-demo");
+    let _ = std::fs::remove_dir_all(&root);
+    let store =
+        Arc::new(JsonlStore::open(&root).map_err(|error| TurnError::Store(error.to_string()))?);
+    store
+        .seed("t1", "s1", "echo something")
+        .map_err(TurnError::Store)?;
+
+    let mut registry = Registry::new();
+    registry.add(Arc::new(Echo));
+
+    let runtime = Runtime::new(
+        store.clone(),
+        Arc::new(Scripted {
+            step: Mutex::new(0),
+        }),
+        Arc::new(registry),
+        Limits {
+            parallel: 4,
+            heavy: 1,
+            in_flight: 8,
+        },
+        Duration::from_secs(2),
+    );
+
+    let ctx = TurnCtx {
+        turn: "t1".to_owned(),
+        session: "s1".to_owned(),
+        owner: "demo".to_owned(),
+        cancel: CancellationToken::new(),
+        budget: Duration::from_secs(5),
+    };
+
+    runtime.run_turn(&ctx).await?;
+
+    let state = store.load("t1").await.unwrap();
+    for message in &state.messages {
+        match message {
+            Message::User(text) => println!("user: {text}"),
+            Message::Assistant { text, tool_calls } => {
+                println!("assistant: {text:?} calls={tool_calls:?}")
+            }
+            Message::Tool { call_id, outcome } => println!("tool {call_id}: {outcome:?}"),
+        }
+    }
+    println!("final: {:?}", state.final_text);
+    Ok(())
+}

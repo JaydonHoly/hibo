@@ -1,0 +1,13 @@
+[package]
+name = "agent-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "工具集合与进程执行原语"
+
+[dependencies]
+agent-core.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+

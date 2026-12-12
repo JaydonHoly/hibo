@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1694" height="1075" viewBox="0 0 1694 1075" role="img" aria-label="Agent Loop 架构图">
+<rect width="1694" height="1075" fill="#F6F7F9"/>
+<defs>
+  <filter id="sh-card" x="-30%" y="-40%" width="160%" height="190%">
+    <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.07"/>
+  </filter>
+  <filter id="sh-frame" x="-10%" y="-10%" width="120%" height="125%">
+    <feDropShadow dx="0" dy="10" stdDeviation="18" flood-color="#4F46E5" flood-opacity="0.06"/>
+  </filter>
+  <marker id="m-indigo" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+    <path d="M1,1 L11,6 L1,11 z" fill="#6366F1"/>
+  </marker>
+  <marker id="m-slate" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+    <path d="M1,1 L11,6 L1,11 z" fill="#94A3B8"/>
+  </marker>
+  <marker id="m-emerald" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+    <path d="M1,1 L11,6 L1,11 z" fill="#059669"/>
+  </marker>
+</defs>
+<text x="64" y="86" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13"><tspan fill="#0B1220" font-size="34" font-weight="700" letter-spacing="-0.8">Agent Loop</tspan><tspan fill="#64748B" font-size="34" letter-spacing="-0.2"> 架构</tspan></text>
+<text x="64" y="120" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#64748B">一个循环 = 一次模型调用 + 0 到多次工具执行。模型不再请求工具时，循环结束。</text>
+<text x="1630" y="118" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12" fill="#94A3B8" text-anchor="end">概念架构 · 与具体实现无关</text>
+<rect x="420" y="210" width="820" height="700" rx="24" fill="#FCFCFF" stroke="#DDE3FA" stroke-width="1.5" filter="url(#sh-frame)"/>
+<text x="446" y="248" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13"><tspan fill="#4F46E5" font-size="12" font-weight="600" letter-spacing="1.4">主循环</tspan><tspan fill="#4F46E5" font-size="10" font-weight="600" letter-spacing="2.2" opacity="0.45">   TURN LOOP</tspan></text>
+<rect x="560" y="280" width="540" height="92" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh-card)"/>
+<rect x="578" y="298" width="26" height="26" rx="8" fill="#EEF2FF"/>
+<text x="591" y="316" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#4F46E5" font-weight="700" text-anchor="middle">1</text>
+<text x="616" y="316" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="16" fill="#0B1220" font-weight="600">组装上下文</text>
+<text x="578" y="344" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">按 token 预算挑选、裁剪历史</text>
+<text x="578" y="362" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">注入 system 提示、工具 schema、本轮输入</text>
+<rect x="560" y="406" width="540" height="92" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh-card)"/>
+<rect x="578" y="424" width="26" height="26" rx="8" fill="#EEF2FF"/>
+<text x="591" y="442" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#4F46E5" font-weight="700" text-anchor="middle">2</text>
+<text x="616" y="442" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="16" fill="#0B1220" font-weight="600">调用模型</text>
+<text x="578" y="470" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">流式请求；首个 token 前可能超时</text>
+<text x="578" y="488" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">返回文本、推理片段与 tool_use 块</text>
+<rect x="560" y="532" width="540" height="92" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh-card)"/>
+<rect x="578" y="550" width="26" height="26" rx="8" fill="#EEF2FF"/>
+<text x="591" y="568" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#4F46E5" font-weight="700" text-anchor="middle">3</text>
+<text x="616" y="568" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="16" fill="#0B1220" font-weight="600">解析响应</text>
+<text x="578" y="596" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">累积流式增量，切分文本与工具调用</text>
+<text x="578" y="614" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">工具调用带 id、名称、参数</text>
+<rect x="560" y="782" width="540" height="92" rx="14" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh-card)"/>
+<rect x="578" y="800" width="26" height="26" rx="8" fill="#EEF2FF"/>
+<text x="591" y="818" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#4F46E5" font-weight="700" text-anchor="middle">4</text>
+<text x="616" y="818" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="16" fill="#0B1220" font-weight="600">执行工具并回填</text>
+<text x="578" y="846" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">0..n 个调用；权限校验 → 沙箱执行</text>
+<text x="578" y="864" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="12.5" fill="#475569">成功或失败都以 tool_result 回填</text>
+<polygon points="830,660 945,705 830,750 715,705" fill="#EEF2FF" stroke="#6366F1" stroke-width="1.6" stroke-linejoin="round" filter="url(#sh-card)"/>
+<text x="830" y="710" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="14.5" fill="#3730A3" font-weight="600" text-anchor="middle">有工具调用？</text>
+<path d="M 830 372 L 830 406" fill="none" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-indigo)"/>
+<path d="M 830 498 L 830 532" fill="none" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-indigo)"/>
+<path d="M 830 624 L 830 660" fill="none" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-indigo)"/>
+<path d="M 830 750 L 830 782" fill="none" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-indigo)"/>
+<text x="842" y="770" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11" fill="#4F46E5" font-weight="600">是</text>
+<path d="M 560 828 L 500 828 L 500 346 L 560 346" fill="none" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-indigo)"/>
+<text x="512" y="518" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11" fill="#4F46E5" font-weight="600">下一轮</text>
+<rect x="64" y="210" width="286" height="540" rx="18" fill="#fff" stroke="#E2E8F0" stroke-width="1" filter="url(#sh-card)"/>
+<circle cx="86" cy="241" r="3" fill="#0D9488"/>
+<text x="96" y="245" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13"><tspan fill="#0D9488" font-size="11.5" font-weight="600" letter-spacing="1.3">上下文来源</tspan><tspan fill="#0D9488" font-size="9.5" font-weight="600" letter-spacing="1.8" opacity="0.55">  CONTEXT</tspan></text>
+<text x="86" y="302" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="14.5" fill="#0B1220" font-weight="600">会话消息</text>
+<text x="86" y="326" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Transcript · append-only 事实源</text>
+<line x1="84" y1="358" x2="330" y2="358" stroke="#EFF2F6" stroke-width="1"/>
+<text x="86" y="400" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="14.5" fill="#0B1220" font-weight="600">系统提示</text>
+<text x="86" y="424" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">System Prompt · 角色、约束、协议</text>
+<line x1="84" y1="456" x2="330" y2="456" stroke="#EFF2F6" stroke-width="1"/>
+<text x="86" y="498" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="14.5" fill="#0B1220" font-weight="600">工具清单</text>
+<text x="86" y="522" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Tool Schema · 名称、描述、参数</text>
+<line x1="84" y1="554" x2="330" y2="554" stroke="#EFF2F6" stroke-width="1"/>
+<text x="86" y="596" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="14.5" fill="#0B1220" font-weight="600">本轮输入</text>
+<text x="86" y="620" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">User Turn · 消息、附件</text>
+<line x1="84" y1="652" x2="330" y2="652" stroke="#EFF2F6" stroke-width="1"/>
+<text x="86" y="694" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="14.5" fill="#0B1220" font-weight="600">外部上下文</text>
+<text x="86" y="718" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Files · 检索结果</text>
+<rect x="294" y="682" width="38" height="18" rx="9" fill="#F1F5F9"/>
+<text x="313" y="695" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="9.5" fill="#94A3B8" font-weight="500" text-anchor="middle">可选</text>
+<path d="M 350 306 L 560 306" fill="none" stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<text x="362" y="298" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="10.5" fill="#94A3B8" font-weight="500">读取</text>
+<rect x="1310" y="407" width="320" height="90" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="5 4" filter="url(#sh-card)"/>
+<text x="1330" y="437" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#334155" font-weight="600">模型服务</text>
+<text x="1330" y="461" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">LLM API · 流式输出</text>
+<text x="1330" y="479" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">超时、限流、重试</text>
+<rect x="1310" y="783" width="320" height="90" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="5 4" filter="url(#sh-card)"/>
+<text x="1330" y="813" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#334155" font-weight="600">工具运行时</text>
+<text x="1330" y="837" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">沙箱进程 · MCP 服务</text>
+<text x="1330" y="855" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#64748B">超时与取消由运行时控制</text>
+<path d="M 1100 444 L 1310 444" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<path d="M 1310 462 L 1100 462" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<path d="M 1100 820 L 1310 820" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<path d="M 1310 838 L 1100 838" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-slate)"/>
+<rect x="1310" y="660" width="320" height="90" rx="14" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1" filter="url(#sh-card)"/>
+<text x="1330" y="690" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="15" fill="#065F46" font-weight="600">收尾</text>
+<text x="1330" y="714" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#047857">基于最后一条模型输出生成回答</text>
+<text x="1330" y="732" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#047857">写回轨迹，返回用户</text>
+<path d="M 945 705 L 1310 705" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#m-emerald)"/>
+<text x="961" y="693" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#059669" font-weight="600">否 · 无工具调用，或已达预算</text>
+<rect x="64" y="945" width="1566" height="90" rx="18" fill="#FFFCF5" stroke="#F0E4CC" stroke-width="1" filter="url(#sh-card)"/>
+<text x="88" y="983" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13"><tspan fill="#B45309" font-size="11.5" font-weight="600" letter-spacing="1.3">运行时服务</tspan><tspan fill="#B45309" font-size="9.5" font-weight="600" letter-spacing="1.8" opacity="0.5">  RUNTIME</tspan></text>
+<line x1="270" y1="965" x2="270" y2="1015" stroke="#F2E6CF" stroke-width="1"/>
+<text x="300" y="981" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#78350F" font-weight="600">事件流</text>
+<text x="300" y="1003" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#A16207">token 增量、工具事件 → UI</text>
+<text x="630" y="981" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#78350F" font-weight="600">轨迹</text>
+<text x="630" y="1003" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#A16207">每步落盘，进程崩溃可恢复</text>
+<line x1="590" y1="965" x2="590" y2="1015" stroke="#F2E6CF" stroke-width="1"/>
+<text x="960" y="981" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#78350F" font-weight="600">预算</text>
+<text x="960" y="1003" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#A16207">步数、token、墙钟上限</text>
+<line x1="920" y1="965" x2="920" y2="1015" stroke="#F2E6CF" stroke-width="1"/>
+<text x="1290" y="981" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="13" fill="#78350F" font-weight="600">取消</text>
+<text x="1290" y="1003" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11.5" fill="#A16207">停止信号 → 终止工具进程</text>
+<line x1="1250" y1="965" x2="1250" y2="1015" stroke="#F2E6CF" stroke-width="1"/>
+<text x="1606" y="1003" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="11" fill="#C08A3E" text-anchor="end">对所有步骤生效</text>
+</svg>
