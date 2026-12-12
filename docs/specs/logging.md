@@ -9,14 +9,19 @@
 | 通道 | 去向 | 格式 | 用途 |
 | --- | --- | --- | --- |
 | 控制台 | stderr | 人读；仅 TTY 带颜色 | 开发与终端排障 |
-| 文件 | `<home>/logs/agent.log` | 每行一个 JSON 对象 | 事后排查 |
-| 轮转 | `<home>/logs/agent.log.<YYYY-MM-DD>` | 同上 | 保留 7 天 |
+| Rust 文件 | `<home>/logs/agent.log` | 每行一个 JSON 对象 | 事后排查 |
+| Rust 轮转 | `<home>/logs/agent.log.<YYYY-MM-DD>` | 同上 | 保留 7 天 |
+| Node 文件 | `<home>/logs/web.log` | 每行一个 JSON 对象 | BFF 与前端排障 |
+| Node 轮转 | `<home>/logs/web.log.<YYYY-MM-DD>` | 同上 | 保留 7 天 |
+
+两个进程写不同文件。同一文件不允许多写者，否则轮转会互相破坏。
 
 控制台写 stderr，不占 stdout。stdout 只放命令结果。
 
 ## 3. 配置
 
-- 级别由环境变量 `HIP_LOG` 给出，语法同 `EnvFilter`，缺省 `info`。
+- Rust 级别由 `HIP_LOG` 给出，语法同 `EnvFilter`，缺省 `info`。
+- Node 级别由 `HIP_LOG` 给出，取值 `trace|debug|info|warn|error|off`，缺省 `info`。
 - `HIP_LOG=off` 关闭全部输出。
 - 级别不从 `config.toml` 读取。配置文件损坏时日志仍须可用。
 - 不提供 `--log-level`。临时调整时改环境变量。
@@ -25,41 +30,68 @@
 
 每个事件有稳定的 `event` 名。错误事件另有 `code`、`field`、`fix`。
 
-| event | 级别 | 关键字段 |
-| --- | --- | --- |
-| `config.home` | info | home, source |
-| `config.loaded` | info | path, home, model, created |
-| `config.created` | info | path |
-| `config.normalized` | info | field, change |
-| `config.warning` | warn | code, message, fix |
-| `config.error` | error | code, field, fix, path, message |
+| event | 进程 | 级别 | 关键字段 |
+| --- | --- | --- | --- |
+| `config.home` | Rust | info | home, source |
+| `config.loaded` | Rust | info | path, home, model, created |
+| `config.created` | Rust | info | path |
+| `config.normalized` | Rust | info | field, change |
+| `config.warning` | Rust | warn | code, message, fix |
+| `config.error` | Rust | error | code, field, fix, path, message |
+| `launcher.start` | Rust | info | pid, web_port, api_port |
+| `launcher.restart` | Rust | warn | attempt, reason |
+| `http.request` | Node | info | method, path, status, duration_ms |
+| `proxy.error` | Node | error | code, upstream_status |
+| `sse.open` | Node | info | turn_id, last_event_id |
+| `sse.close` | Node | info | turn_id, reason |
+| `ext.load` | Node | info | id, version |
+| `ext.reload` | Node | warn | id, ok, error |
 
 `code` 稳定，可供脚本匹配。`message` 只供人读。
 
-## 5. 约束
+## 5. 关联字段
 
-- 不记录 api key。`ModelConfig` 的 `Debug` 输出 `***`。
+跨进程排障依赖三个字段：
+
+| 字段 | 来源 | 说明 |
+| --- | --- | --- |
+| `request_id` | BFF 生成，或透传客户端值 | 每个浏览器请求一个；Rust 原样回显 |
+| `turn_id` | Rust | turn 的稳定标识 |
+| `seq` | Rust | 事件序号，仅用于 SSE 连接诊断 |
+
+规则：
+
+- BFF 为每个 `/api/*` 请求生成 `request_id`，通过 `X-Request-Id` 传给 Rust。
+- Rust 日志与错误响应都带 `request_id`。
+- SSE 连接只在打开、关闭、错误时记录，不为每条事件写日志。
+- 同一 `request_id` 在两个文件中可检索到对应记录。
+
+## 6. 约束
+
+- 不记录 api key、token、供应商响应体。
+- 不默认记录用户消息、prompt、工具参数原文。需要时用 `HIP_LOG=debug` 临时打开，且只在本机。
 - 日志目录 `0700`，文件 `0600`（Unix）。
 - 目录或文件不可写时降级为仅 stderr，并在 stderr 说明原因。进程不退出。
 - 日志不参与状态恢复。Turn 状态只由 `data/turns/` 回放得到。
-- 供应商错误响应体不写日志。只记录状态码和重试次数。
+- Node 不把日志写到 `agent.log`；Rust 不写 `web.log`。
 
-## 6. 模块关系
+## 7. 模块关系
 
 ```mermaid
 graph LR
   cli["agent-config"] --> log["agent-log"]
   runtime["agent-runtime"] --> log
   api["agent-api（预留）"] -.-> log
-  store["agent-store（预留）"] -.-> log
-  tools["agent-tools（预留）"] -.-> log
+  web["Node BFF（预留）"] -.-> weblog["pino → web.log"]
+  web -.->|X-Request-Id| api
   log --> tracing["tracing / tracing-subscriber"]
-  log --> fs["home/logs/"]
+  log --> fs["home/logs/agent.log"]
+  weblog --> wfs["home/logs/web.log"]
 ```
 
 异常分支：日志初始化失败不阻断启动。调用方只在 stderr 收到一条警告。
 
-## 7. 数据流向
+## 8. 数据流向
 
 ```mermaid
 flowchart TD
@@ -73,9 +105,13 @@ flowchart TD
   F -->|日期变化| ROT["重命名为 agent.log.DATE"]
   ROT --> PRUNE["删除 7 天前的轮转文件"]
   ROT --> F
+  R["浏览器请求"] --> N["Node BFF"]
+  N -->|request_id| A["Rust 日志"]
+  N --> W["web.log（JSON 行）"]
+  W -->|日期变化| WROT["轮转，保留 7 天"]
 ```
 
-## 8. 失败语义
+## 9. 失败语义
 
 | 情况 | 结果 |
 | --- | --- |
@@ -85,4 +121,6 @@ flowchart TD
 | 当天重启 | 追加到当天文件 |
 | 跨天首次写入 | 先轮转，再写新文件 |
 | 轮转失败 | 继续写当前文件 |
+| Node 日志目录不可写 | 仅 stderr；BFF 继续服务 |
+| request_id 缺失 | Rust 自行生成，并回显 |
 

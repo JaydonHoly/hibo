@@ -4,7 +4,7 @@
 
 本文把并发设计落到 Rust 实现。批执行器、turn 循环与进程日志在 Rust 1.95、tokio 1.54 上编译并测试通过（41 个测试），代码在 [agent/core](../../agent/core/src/lib.rs)。job runner 部分给出骨架，未编译。
 
-仓库 `AGENTS.md` 的构建章节写的是 Node 22 + pnpm。本文按 Rust 技术栈写。采用前需要改这一节，两套工具链不并存。
+仓库同时使用两套工具链：Rust 后端与 Node Web 前端。目录与职责见 [architecture](../architecture.md) 与 [web 设计](web.md)。本文只覆盖 Rust 侧。
 
 ## 1. Workspace
 
@@ -14,15 +14,17 @@ agent/
   core/                    # 类型、端口、批执行器、turn 循环；不依赖 IO
   store/                   # JSONL 事件日志：turn、租约
   tools/                   # 工具注册表、进程原语
-log/                     # 诊断日志：stderr + 按天轮转 JSON 文件
+  log/                     # 诊断日志：stderr + 按天轮转 JSON 文件
   runtime/                 # 组合根：组装端口、驱动 turn
   model/                   # 预留：provider 客户端、SSE、重试、配额
   jobs/                    # 预留：supervisor 与 runner 两个二进制
   scheduler/               # 预留：队列、准入、worker 循环
-  api/                     # 预留：axum 准入、提交 turn、job 查询与取消
+  api/                     # 预留：axum 服务 + 启动器
+  ext/                     # 预留：扩展 supervisor
+web/                       # 预留：Node BFF 与浏览器应用
 ```
 
-依赖方向：`agent-core` 不依赖其他 crate。`store`、`tools`、`model` 依赖 `core`。`runtime`、`scheduler`、`jobs`、`api` 依赖前述。
+依赖方向：`agent-core` 不依赖其他 crate。`store`、`tools`、`model` 依赖 `core`。`runtime`、`scheduler`、`jobs`、`api`、`ext` 依赖前述。`web/` 只通过 HTTP 合同访问 `agent-api`，不依赖任何 Rust crate。
 
 主要依赖：
 

@@ -4,11 +4,15 @@
 
 ## 1. 范围
 
-本仓库实现 agent 运行时。当前已实现领域内核、JSONL 存储、工具注册与组合根。模型客户端、调度、API 与页面是后续层，目录已预留。
+本仓库实现 agent 运行时与本地 Web 前端。Rust 提供 agent 服务，Node BFF 提供页面与代理，浏览器负责渲染。
+
+已实现：领域内核、JSONL 存储、工具注册、组合根、配置、诊断日志。
+
+预留：模型客户端、扩展 supervisor、HTTP/SSE 服务、Web 前端。
 
 ## 2. 分层
 
-| crate | 职责 | 允许依赖 | 现状 |
+| crate / 目录 | 职责 | 允许依赖 | 现状 |
 | --- | --- | --- | --- |
 | `agent-core` | 类型、端口、批量执行器、Turn 循环 | 无包内依赖 | 已实现 |
 | `agent-log` | 诊断日志：stderr + 按天轮转的 JSON 文件 | 无 | 已实现 |
@@ -16,10 +20,12 @@
 | `agent-tools` | 工具注册表、进程原语 | `agent-core` | 已实现 |
 | `agent-runtime` | 组合根：组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-log` | 已实现 |
 | `agent-model` | provider 客户端、SSE、重试 | `agent-core` | 预留 |
+| `agent-ext` | 工具扩展 supervisor、清单、stdio 协议 | `agent-core`、`agent-tools` | 预留 |
+| `agent-api` | HTTP/SSE 服务、启动器、进程监管 | `agent-runtime`、`agent-model`、`agent-ext`、`agent-log` | 预留 |
 | `agent-scheduler` | 队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
 | `agent-jobs` | 后台 job supervisor 与 runner | `agent-core`、`agent-store`、`agent-tools` | 预留 |
-| `agent-api` | HTTP/SSE 入口 | `agent-runtime`、`agent-scheduler` | 预留 |
-| `web/` | 页面 | 只走 `agent-api` | 预留 |
+| `web/server` | BFF：静态资源、代理、SSE 转发、UI 扩展 | 只依赖 HTTP 合同，不依赖 Rust crate | 预留 |
+| `web/app` | 浏览器应用（Vite + React + TS） | 只依赖 BFF 的同源接口 | 预留 |
 
 依赖规则：
 
@@ -28,7 +34,9 @@
 - `agent-log` 是叶子。它只写诊断记录，不读状态，不参与恢复。
 - 端口在 `agent-core` 定义，实现在外层。新增实现放对应的外层 crate。
 - 调用方不绕过 `agent-runtime` 直接写存储。写入路径只有一条。
-- 前端不读存储，不调模型。它只调 `agent-api`。
+- 前端只调 `agent-api`，且必须经过 BFF。浏览器不直连 Rust，不持有 token。
+- BFF 不持有领域状态，不读 `data/`，不调模型。它只做协议转换与 UI 组合。
+- 配置只由 Rust 解析。Node 接收解析后的环境变量，不直接读 `config.toml`。
 
 ## 3. 目录
 
@@ -55,16 +63,26 @@ agent/
   runtime/tests/
     config.rs              # 配置加载与校验测试
     turn.rs                # turn 级集成测试
+  model/                   # 预留：provider 客户端
+  ext/                     # 预留：扩展 supervisor
+  api/                     # 预留：axum 服务 + hi-agent 启动器
+web/
+  server/                  # 预留：Fastify BFF
+  app/                     # 预留：Vite + React
+  extensions/              # UI 扩展
 docs/
   architecture.md
+  specs/
+    API.md                 # HTTP/SSE 合同
+    logging.md             # 日志合同
   design/
+    web.md                 # 双服务拓扑、进程模型、端口、配置
+    extensions.md          # 工具扩展与 UI 扩展
+    risk-register.md       # 风险、方案与验收
   diagrams/
 ```
 
-目录不重复 crate 前缀。包名保留 `agent-core`、`agent-log`、`agent-store`、`agent-tools`、`agent-runtime`：
-
-- `core` 是 Rust 内建 crate 名称，不能用作包名。
-- 包名带上限定，`use agent_core::...` 在调用方不会和标准库混淆。
+目录不重复 crate 前缀。包名保留 `agent-` 前缀：`core` 是 Rust 内建 crate 名称，不能用作包名；带限定后调用方不会与标准库混淆。
 
 ### 运行时目录
 
@@ -77,8 +95,14 @@ docs/
     turns/
     leases/
   logs/
-    agent.log        # 当日日志，JSON 行
+    agent.log        # Rust，当日日志，JSON 行
     agent.log.<日期> # 轮转，保留 7 天
+    web.log          # Node，JSON 行，按天轮转
+  run/
+    api.json         # 0600，{pid, port, token}，启动器写
+    agent.lock       # 单实例排他锁
+  extensions/
+    <id>/extension.toml
   prompts/         # 可选，覆盖内置 prompt
 ```
 
@@ -88,31 +112,56 @@ docs/
 
 ```mermaid
 graph TD
-  web["web（预留）"] --> api["agent-api（预留）"]
-  api --> runtime["agent-runtime"]
-  api --> scheduler["agent-scheduler（预留）"]
-  runtime --> core["agent-core"]
-  runtime --> store["agent-store"]
-  runtime --> tools["agent-tools"]
-  runtime --> log["agent-log"]
-  scheduler --> store
-  scheduler --> core
-  model["agent-model（预留）"] --> core
-  jobs["agent-jobs（预留）"] --> store
-  jobs --> tools
-  store --> core
-  tools --> core
-  core --> ports["端口：Model / Store / Tool / Toolbox"]
+  B["浏览器 web/app"] --> N["Node BFF web/server"]
+  N -->|HTTP + SSE，Bearer| A["agent-api"]
+  L["启动器 hi-agent"] -->|子进程| N
+  L -->|同进程| A
+  A --> R["agent-runtime"]
+  A --> X["agent-ext"]
+  A --> LG["agent-log"]
+  R --> C["agent-core"]
+  R --> S["agent-store"]
+  R --> T["agent-tools"]
+  R --> M["agent-model（预留）"]
+  X --> T
+  X --> E["工具扩展进程"]
+  N --> U["UI 扩展"]
+  Q["agent-scheduler（预留）"] --> S
+  J["agent-jobs（预留）"] --> T
+  S --> C
+  T --> C
+  C --> P["端口：Model / Store / Tool / Toolbox"]
 ```
 
-异常分支：`agent-api` 在准入拒绝时返回 429 或 503，不进入 `runtime`。`agent-scheduler` 在队列满时拒绝，不写存储。
+异常分支：
+
+- `agent-api` 在会话忙时返回 409，不进入 runtime。
+- `agent-scheduler` 在队列满时拒绝，不写存储。
+- 扩展进程崩溃只让该扩展的工具返回可重试错误。
+- Node 崩溃由启动器重启，Rust 与 turn 不受影响。
 
 ## 5. 数据流向
 
+### 5.1 请求与事件
+
 ```mermaid
 flowchart LR
-  U["用户输入"] --> R["Runtime.run_turn"]
-  R --> ACQ["Store.acquire 租约"]
+  U["用户输入"] --> B["浏览器"]
+  B -->|POST /api/...| N["Node BFF"]
+  N -->|POST /v1/...| A["agent-api"]
+  A --> R["Runtime.run_turn"]
+  R -->|事件| A
+  A -->|SSE| N
+  N -->|SSE 透传| B
+  B -.断线重连 Last-Event-ID.-> N
+  B -.刷新拉快照.-> N
+```
+
+### 5.2 Turn 内部
+
+```mermaid
+flowchart LR
+  R["Runtime.run_turn"] --> ACQ["Store.acquire 租约"]
   ACQ -->|租约被占| BUSY["TurnError::Busy"]
   ACQ --> LOAD["Store.load 回放"]
   LOAD --> MODEL["Model.complete"]
@@ -139,9 +188,12 @@ flowchart LR
 | 对话记录、冻结步、完成标记 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
 | 会话租约 | `agent-store` | `Store::acquire` / `release` |
 | 进程内并发配额与资源键 | `agent-core::Executor` | 每次 `execute` 调用时构造 |
-| 工具注册表 | `agent-tools` | `Toolbox` 端口；启动时组装，之后只读 |
+| 工具注册表 | `agent-tools` | `Toolbox` 端口；支持运行时增删 |
 | 端口实例 | `agent-runtime` | 构造 `Runtime` 后只读 |
 | 进程诊断日志 | `agent-log` | 只追加，按天轮转；不参与恢复 |
+| 运行端口、token、实例锁 | 启动器 | `run/api.json`、`run/agent.lock` |
+| BFF 缓存 | 无 | 派生数据，可随时丢弃 |
+| 浏览器 UI 状态 | 浏览器 | 从快照与事件重建 |
 
 `Executor` 的状态不持久化。进程退出后由租约和事件日志恢复。
 
@@ -150,10 +202,12 @@ flowchart LR
 新增一层时先改本文件，再写代码。
 
 - **模型客户端**：`agent-model` 实现 `Model`。负责流式累积、重试、配额。`core` 不感知协议。
+- **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
+- **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
+- **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。
 - **调度**：`agent-scheduler` 读取队列，按会话拿租约，调 `Runtime::run_turn`。它不实现第二套循环。
 - **后台任务**：`agent-jobs` 用 `agent-tools::spawn_logged` 拉起 supervisor。结果写回 Turn 事件。
-- **API**：`agent-api` 只做协议转换、准入和取消。业务规则留在 `core` 与 `runtime`。
-- **页面**：`web/` 只消费 `agent-api` 的事件流。它不持有会话状态。
+- **风险与故障处置**：进程、端口、状态、安全、配置的逐条方案与验收见 [risk-register.md](design/risk-register.md)。
 
 ## 8. 验证
 
@@ -161,9 +215,10 @@ flowchart LR
 cargo test --workspace
 cargo run -p agent-runtime --example run_loop
 cargo run -p agent-runtime --bin agent-config -- validate
+# 预留，代码落地后启用
+# pnpm -C web/server test
+# pnpm -C web/app build
+# pnpm -C test/e2e test
 ```
 
-测试分布：`agent-core` 执行器、`agent-store` 回放与租约、`agent-tools` 注册与进程日志、`agent-runtime` Turn 集成。测试不依赖仓库内的固定路径，临时目录在系统临时根下每次新建。
-
-
-
+测试分布：`agent-core` 执行器、`agent-store` 回放与租约、`agent-tools` 注册与进程日志、`agent-runtime` Turn 集成。Web 层用 BFF 单测与 Playwright e2e 覆盖双服务链路。测试不依赖仓库内的固定路径，临时目录在系统临时根下每次新建。
