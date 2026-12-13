@@ -52,7 +52,9 @@ fn messages_value(messages: &[Message]) -> Result<Vec<Value>, ModelError> {
                 "role": "user",
                 "content": [{ "type": "text", "text": text }],
             })),
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut content = Vec::with_capacity(tool_calls.len() + 1);
                 if !text.is_empty() {
                     content.push(json!({ "type": "text", "text": text }));
@@ -244,6 +246,7 @@ impl Accumulator {
         }
         Ok(ModelResponse {
             text: std::mem::take(&mut self.text),
+            reasoning: None,
             tool_calls,
             stop_reason: self.stop_reason.take(),
             usage: self.usage.take(),

@@ -160,6 +160,7 @@ fn call(id: &str, name: &str) -> ToolCall {
 fn batch(calls: Vec<ToolCall>) -> ModelResponse {
     ModelResponse {
         text: String::new(),
+        reasoning: None,
         tool_calls: calls,
         stop_reason: None,
         usage: None,
@@ -169,6 +170,7 @@ fn batch(calls: Vec<ToolCall>) -> ModelResponse {
 fn answer(text: &str) -> ModelResponse {
     ModelResponse {
         text: text.to_owned(),
+        reasoning: None,
         tool_calls: Vec::new(),
         stop_reason: None,
         usage: None,
@@ -330,6 +332,7 @@ async fn invalid_tool_arguments_are_fed_back_without_running_the_tool() {
     let model = Arc::new(Scripted::new(vec![
         ModelResponse {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![invalid],
             stop_reason: Some("tool_calls".to_owned()),
             usage: None,

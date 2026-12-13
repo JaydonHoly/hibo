@@ -71,6 +71,7 @@ impl TurnData {
                     self.frozen = Some(response.clone());
                     self.messages.push(Message::Assistant {
                         text: response.text,
+                        reasoning: response.reasoning,
                         tool_calls: response.tool_calls,
                     });
                 }
@@ -413,6 +414,7 @@ mod tests {
                     0,
                     &ModelResponse {
                         text: String::new(),
+                        reasoning: None,
                         tool_calls: vec![ToolCall {
                             id: "c1".to_owned(),
                             name: "a".to_owned(),

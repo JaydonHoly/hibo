@@ -22,7 +22,8 @@ model = "deepseek"
 # provider 选择 wire protocol：openai-compatible 或 anthropic。
 provider = "openai-compatible"
 base_url = "https://api.deepseek.com"
-model = "deepseek-chat"
+# V4：deepseek-v4-pro 或 deepseek-v4-flash。思维内容会自动回传。
+model = "deepseek-v4-pro"
 # 填你的 key。本地模型可以留空。
 api_key = ""
 # 单次等待上限：等响应头、等下一段流、读错误体。

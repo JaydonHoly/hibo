@@ -4,7 +4,7 @@
 
 `agent-model` 实现 [`Model`](../../agent/core/src/ports.rs) 端口。一次调用把 transcript 与工具声明发给供应商，把流式响应累积成一个 `ModelResponse`。
 
-本模块负责：协议映射、鉴权头、SSE 解析、单次等待超时、调用总时限、请求体上限、重试、取消、错误分类、工具参数错误原因提取、token 用量提取、结构化诊断事件。
+本模块负责：协议映射、鉴权头、SSE 解析、单次等待超时、调用总时限、请求体上限、重试、取消、错误分类、工具参数错误原因提取、思维内容回传、token 用量提取、结构化诊断事件。
 本模块不负责：持久化、日志落盘与轮转、HTTP API、模型目录、计费、上下文压缩。
 依赖方向：包内只依赖 `agent-core`。`agent-runtime` 在组合根构造 `Client`。诊断事件通过 `tracing` 发出，订阅者由 `agent-log` 初始化。
 
@@ -80,6 +80,8 @@ flowchart TD
 - 参数解析失败不终止调用。该调用保留在 `tool_calls` 里，`args` 置为 `{}`，`invalid` 写入解析错误。Turn 不执行这个调用，而是把错误写成 `Outcome::Err` 观察；下一步模型能看到问题并改正。
 - 工具调用缺 `id` 或 `name` 时返回 `Protocol`，不生成不可恢复的 `call_id`。没有 id 无法关联观察，没有 name 无法回放工具声明。
 - Anthropic 要求 `max_tokens`。配置没有该项，当前固定 `8192`。
+- OpenAI 兼容端点的 `delta.reasoning_content`（也接受 `delta.reasoning`）累积到 `ModelResponse.reasoning`。回放 assistant 消息时再写成 `reasoning_content`。
+- DeepSeek V4 在带 `tools` 的请求中要求回传所有历史 `reasoning_content`；缺失会返回 400。当前 transcript 保存每个 assistant 消息的思维内容，因此工具循环能继续。不带 `tools` 时供应商会忽略该字段。
 - OpenAI 的 `finish_reason` 与 Anthropic 的 `stop_reason` 原样写入 `ModelResponse.stop_reason`。`length` / `max_tokens` 表示截断，`content_filter` / `refusal` 表示过滤。
 - 供应商返回 usage 时写入 `ModelResponse.usage`。OpenAI 认 `prompt_tokens` / `completion_tokens`，也认 `input_tokens` / `output_tokens`；Anthropic 从 `message_start` 与 `message_delta` 合并。OpenAI 兼容端点不强制返回 usage；本模块不添加 `stream_options`，避免不支持的端点拒绝请求。
 - 终止后没有任何文本和工具调用：若 `stop_reason` 表示过滤，返回 `Protocol`；否则返回 `Incomplete` 并重试。空回答不会写成最终回答。
@@ -176,7 +178,7 @@ flowchart TD
 | --- | --- |
 | 费用计算 | `ModelResponse.usage` 已记录 token；价格表属于模型目录与计费，未加入 |
 | 强制 OpenAI 返回 usage | 不发送 `stream_options.include_usage`，避免不支持的兼容端点拒绝请求；只解析端点主动返回的值 |
-| thinking/reasoning 回传 | 当前 transcript 不保存思维块 |
+| Anthropic extended thinking | `thinking` / `redacted_thinking` 块含 signature，需要按块顺序回放；当前只支持 OpenAI 兼容的 `reasoning_content` |
 | 图片输入 | 工具与消息类型只有文本 |
 | 非流式端点 | 所有支持的协议都要求 `stream: true` |
 | 模型目录与能力发现 | 由配置显式给出 |
@@ -192,7 +194,7 @@ cargo test -p agent-model
 cargo test --workspace
 ```
 
-集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、usage、取消、未知 provider、错误正文脱敏。
+集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、`reasoning_content` 采集与回放、usage、取消、未知 provider、错误正文脱敏。
 
 手动验收真实供应商：
 

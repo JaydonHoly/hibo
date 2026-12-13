@@ -227,6 +227,7 @@ fn messages() -> Vec<Message> {
         Message::User("hi".to_owned()),
         Message::Assistant {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: "call_1".to_owned(),
                 name: "echo".to_owned(),
@@ -370,6 +371,7 @@ async fn anthropic_maps_the_transcript_and_merges_tool_results() {
         Message::User("hi".to_owned()),
         Message::Assistant {
             text: "working".to_owned(),
+            reasoning: None,
             tool_calls: vec![
                 ToolCall {
                     id: "call_1".to_owned(),
@@ -686,6 +688,7 @@ async fn invalid_tool_calls_are_replayed_with_empty_arguments() {
         Message::User("hi".to_owned()),
         Message::Assistant {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: "c1".to_owned(),
                 name: "echo".to_owned(),
@@ -862,6 +865,66 @@ async fn openai_stop_reason_is_preserved() {
 
     assert_eq!(response.text, "partial");
     assert_eq!(response.stop_reason.as_deref(), Some("length"));
+}
+
+#[tokio::test]
+async fn openai_reasoning_content_is_preserved() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\n\
+         data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"more\"}}]}\n\n\
+         data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n\
+         data: [DONE]\n\n",
+    )])
+    .await;
+
+    let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
+    let response = client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "answer");
+    assert_eq!(response.reasoning.as_deref(), Some("think more"));
+}
+
+#[tokio::test]
+async fn assistant_reasoning_is_replayed() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let transcript = vec![
+        Message::User("hi".to_owned()),
+        Message::Assistant {
+            text: String::new(),
+            reasoning: Some("plan".to_owned()),
+            tool_calls: vec![ToolCall {
+                id: "c1".to_owned(),
+                name: "echo".to_owned(),
+                args: json!({ "x": 1 }),
+                invalid: None,
+            }],
+        },
+        Message::Tool {
+            call_id: "c1".to_owned(),
+            outcome: Outcome::Ok(json!({ "ok": true })),
+        },
+    ];
+
+    let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
+    client
+        .complete("t1", &transcript, &tools(), &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let requests = stub.requests();
+    let request = &requests[0];
+    assert_eq!(request.body["messages"][2]["reasoning_content"], "plan");
+    assert_eq!(
+        request.body["messages"][2]["tool_calls"][0]["function"]["arguments"],
+        "{\"x\":1}"
+    );
 }
 
 #[tokio::test]

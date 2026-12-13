@@ -51,11 +51,18 @@ pub(crate) fn body(
 fn message_value(message: &Message) -> Result<Value, ModelError> {
     Ok(match message {
         Message::User(text) => json!({ "role": "user", "content": text }),
-        Message::Assistant { text, tool_calls } => {
+        Message::Assistant {
+            text,
+            reasoning,
+            tool_calls,
+        } => {
             let mut value = json!({
                 "role": "assistant",
                 "content": if text.is_empty() { Value::Null } else { Value::String(text.clone()) },
             });
+            if let Some(reasoning) = reasoning.as_deref().filter(|text| !text.is_empty()) {
+                value["reasoning_content"] = Value::String(reasoning.to_owned());
+            }
             if !tool_calls.is_empty() {
                 let calls = tool_calls
                     .iter()
@@ -88,6 +95,7 @@ fn message_value(message: &Message) -> Result<Value, ModelError> {
 
 pub(crate) struct Accumulator {
     text: String,
+    reasoning: String,
     calls: BTreeMap<usize, PartialCall>,
     finished: bool,
     stop_reason: Option<String>,
@@ -105,6 +113,7 @@ impl Accumulator {
     pub(crate) fn new() -> Self {
         Self {
             text: String::new(),
+            reasoning: String::new(),
             calls: BTreeMap::new(),
             finished: false,
             stop_reason: None,
@@ -138,6 +147,13 @@ impl Accumulator {
         if let Some(delta) = choice.get("delta") {
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 self.text.push_str(text);
+            }
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                self.reasoning.push_str(reasoning);
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
@@ -201,8 +217,10 @@ impl Accumulator {
                 invalid,
             });
         }
+        let reasoning = (!self.reasoning.is_empty()).then(|| std::mem::take(&mut self.reasoning));
         Ok(ModelResponse {
             text: std::mem::take(&mut self.text),
+            reasoning,
             tool_calls,
             stop_reason: self.stop_reason.take(),
             usage: self.usage.take(),

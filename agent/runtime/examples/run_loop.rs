@@ -57,6 +57,7 @@ impl Model for Scripted {
         if *step == 1 {
             return Ok(ModelResponse {
                 text: String::new(),
+                reasoning: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_owned(),
                     name: "echo".to_owned(),
@@ -77,6 +78,7 @@ impl Model for Scripted {
         });
         Ok(ModelResponse {
             text: format!("received {last:?}"),
+            reasoning: None,
             tool_calls: Vec::new(),
             stop_reason: None,
             usage: None,
@@ -125,7 +127,9 @@ async fn main() -> Result<(), TurnError> {
     for message in &state.messages {
         match message {
             Message::User(text) => println!("user: {text}"),
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 println!("assistant: {text:?} calls={tool_calls:?}")
             }
             Message::Tool { call_id, outcome } => println!("tool {call_id}: {outcome:?}"),

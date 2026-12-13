@@ -33,6 +33,8 @@ pub enum Message {
     User(String),
     Assistant {
         text: String,
+        /// 供应商返回的思维内容。DeepSeek 在带 `tools` 的请求中要求把它回传。
+        reasoning: Option<String>,
         tool_calls: Vec<ToolCall>,
     },
     Tool {
@@ -59,6 +61,10 @@ pub struct Usage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub text: String,
+    /// OpenAI 兼容端点的思维内容（DeepSeek 的 `reasoning_content`）。
+    /// 带 `tools` 的请求需要随 assistant 消息回传。
+    #[serde(default)]
+    pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     /// 供应商的原始结束原因：OpenAI 的 `finish_reason`，Anthropic 的 `stop_reason`。
     /// `length` / `max_tokens` 表示回答被截断；`content_filter` / `refusal` 表示被过滤。
