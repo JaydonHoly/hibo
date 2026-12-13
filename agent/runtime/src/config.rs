@@ -26,6 +26,7 @@ const MAX_IN_FLIGHT: usize = 65536;
 const MAX_CALL_TIMEOUT_S: u64 = 3600;
 const MAX_BATCH_BUDGET_S: u64 = 86400;
 const MAX_MODEL_TIMEOUT_S: u64 = 3600;
+const MAX_MODEL_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const IO_FIX: &str = "check that the file is readable and not open in another program";
 
 #[derive(Debug, Clone)]
@@ -421,6 +422,15 @@ impl Config {
                     fix: Some("use https:// for remote models".to_owned()),
                 });
             }
+            if model.call_total_timeout_s == model.timeout_s {
+                warnings.push(Warning {
+                    code: "CONFIG_RETRY_UNREACHABLE",
+                    message: format!(
+                        "model {name:?} has call_total_timeout_s equal to timeout_s; a slow first wait can leave no budget for retries"
+                    ),
+                    fix: Some("raise call_total_timeout_s above timeout_s".to_owned()),
+                });
+            }
         }
         if self.limits.call_timeout_s > self.limits.batch_budget_s {
             warnings.push(Warning {
@@ -579,6 +589,32 @@ impl Config {
                     &format!("model.{name}.timeout_s"),
                     format!("timeout_s must be between 1 and {MAX_MODEL_TIMEOUT_S}"),
                     "pick a timeout in seconds",
+                ));
+            }
+            if model.call_total_timeout_s == 0 || model.call_total_timeout_s > MAX_MODEL_TIMEOUT_S {
+                return Err(self.error(
+                    "CONFIG_LIMIT",
+                    &format!("model.{name}.call_total_timeout_s"),
+                    format!("call_total_timeout_s must be between 1 and {MAX_MODEL_TIMEOUT_S}"),
+                    "pick a total budget in seconds",
+                ));
+            }
+            if model.call_total_timeout_s < model.timeout_s {
+                return Err(self.error(
+                    "CONFIG_LIMIT",
+                    &format!("model.{name}.call_total_timeout_s"),
+                    "call_total_timeout_s must be at least timeout_s",
+                    "raise call_total_timeout_s or lower timeout_s",
+                ));
+            }
+            if model.max_request_body_bytes == 0
+                || model.max_request_body_bytes > MAX_MODEL_BODY_BYTES
+            {
+                return Err(self.error(
+                    "CONFIG_LIMIT",
+                    &format!("model.{name}.max_request_body_bytes"),
+                    format!("max_request_body_bytes must be between 1 and {MAX_MODEL_BODY_BYTES}"),
+                    "pick a request body limit in bytes",
                 ));
             }
         }

@@ -106,6 +106,7 @@ mod tests {
             id: "c1".to_owned(),
             name: name.to_owned(),
             args,
+            invalid: None,
         }
     }
 

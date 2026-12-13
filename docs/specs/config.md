@@ -40,7 +40,9 @@
 | `model.<name>.base_url` | 字符串 | 无 | `http`/`https`；有 host；端口 `1..=65535`；不带凭据、查询、片段 |
 | `model.<name>.model` | 字符串 | 无 | 非空 |
 | `model.<name>.api_key` | 字符串 | 无 | 可选；去首尾空白；空值视为未设置 |
-| `model.<name>.timeout_s` | 整数 | `120` | `1..=3600` |
+| `model.<name>.timeout_s` | 整数 | `120` | `1..=3600`；单次等待上限 |
+| `model.<name>.call_total_timeout_s` | 整数 | `300` | `1..=3600`；必须不小于 `timeout_s` |
+| `model.<name>.max_request_body_bytes` | 整数 | `8388608` | `1..=67108864`；发给供应商的请求体上限 |
 | `limits.parallel` | 整数 | `32` | `1..=4096`；每类并行上限 |
 | `limits.heavy` | 整数 | `4` | `1..=1024`；重任务上限 |
 | `limits.in_flight` | 整数 | `512` | `1..=65536`；三类合计的全局上限 |
@@ -51,6 +53,9 @@
 
 - `in_flight >= parallel` 且 `in_flight >= heavy`。否则类配额不可达。
 - 一个 turn 可以包含多批。`batch_budget_s` 只限制单批，不限制整个 turn。
+- `call_total_timeout_s >= timeout_s`。相等时给 `CONFIG_RETRY_UNREACHABLE` 告警，因为重试没有时间预算。
+- `max_request_body_bytes` 是最后一道输入上限，不是模型 token 窗口。上下文压缩由上下文管理模块负责。
+- 一个 turn 可以包含多次模型调用。`call_total_timeout_s` 只限制单次调用，不限制整个 turn。
 - 当前 schema 没有 `[server]`。服务端监听地址由启动器固定为 loopback 临时端口，不来自配置。
 - `[web]` 段随 P0 加入，加入时按第 3 节演进。
 - 未知字段拒绝。配置错误不会静默忽略。
@@ -93,6 +98,7 @@
 | `CONFIG_EMPTY_API_KEY` | 远端模型没有 api_key |
 | `CONFIG_PLAINTEXT_KEY` | 远端模型用 `http://` 且设置了 api_key |
 | `CONFIG_TIMEOUT_UNREACHABLE` | `call_timeout_s > batch_budget_s` |
+| `CONFIG_RETRY_UNREACHABLE` | `model.<name>.call_total_timeout_s == timeout_s`，首次等待可能耗尽重试预算 |
 | `CONFIG_SYNCED` | home 看起来在同步目录中 |
 | `CONFIG_SERVICE_PROFILE` | home 解析到服务账户 profile |
 | `CONFIG_DATA_MOVED` | 设置了 `storage.root`，旧 `<home>/data` 仍存在 |
@@ -197,6 +203,7 @@ flowchart TD
 | 配置备份与回滚 | 恢复方式是删除文件重新生成 |
 | 外部密钥源 | 当前只支持文件内明文 |
 | provider 支持列表 | 由 `agent-model` 定义；配置只接受其中的 id |
+| 模型 token 窗口 | 由上下文管理模块与模型目录负责；配置只提供请求体字节上限 |
 | 工具子进程的环境变量 | R10 要求的最小化在 launcher / ext 落地时处理 |
 | `[web]` 段 | P0 随启动器加入 |
 

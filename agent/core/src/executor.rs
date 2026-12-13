@@ -169,6 +169,7 @@ mod tests {
             id: id.to_owned(),
             name: "t".to_owned(),
             args,
+            invalid: None,
         }
     }
 

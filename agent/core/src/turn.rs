@@ -1,4 +1,7 @@
-use crate::{Executor, Model, ModelError, ModelErrorKind, Observation, Store, ToolCall, Toolbox};
+use crate::{
+    Executor, Model, ModelError, ModelErrorKind, Observation, Outcome, Store, ToolCall, Toolbox,
+};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,13 +56,60 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         .await
         .map_err(TurnError::Busy)?;
 
+    let heartbeat = LeaseHeartbeat::start(deps.store.clone(), lease.clone(), ctx.cancel.clone());
     let result = run_loop(ctx, deps).await;
+    let lease_lost = heartbeat.stop().await;
     let released = deps.store.release(&lease).await;
+
+    // 续租失败说明会话可能已被接管。已完成的结果保留；未完成的结果按 busy 上报。
+    let result = if lease_lost && !matches!(result, Ok(())) {
+        Err(TurnError::Busy("session lease was lost".to_owned()))
+    } else {
+        result
+    };
 
     match (result, released) {
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(message)) => Err(TurnError::Store(message)),
         (Err(error), _) => Err(error),
+    }
+}
+
+/// 后台续租。`stop` 返回是否在停止前丢失了租约。
+struct LeaseHeartbeat {
+    cancel: CancellationToken,
+    handle: tokio::task::JoinHandle<bool>,
+}
+
+impl LeaseHeartbeat {
+    fn start(store: Arc<dyn Store>, lease: crate::Lease, turn_cancel: CancellationToken) -> Self {
+        let cancel = CancellationToken::new();
+        let interval = (store.lease_ttl() / 3).max(Duration::from_millis(1));
+        let token = cancel.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => return false,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if store.renew(&lease).await.is_err() {
+                    turn_cancel.cancel();
+                    return true;
+                }
+            }
+        });
+        Self { cancel, handle }
+    }
+
+    async fn stop(mut self) -> bool {
+        self.cancel.cancel();
+        (&mut self.handle).await.unwrap_or(false)
+    }
+}
+
+impl Drop for LeaseHeartbeat {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -80,7 +130,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 let specs = deps.tools.specs();
                 let response = deps
                     .model
-                    .complete(&state.messages, &specs, &ctx.cancel)
+                    .complete(&ctx.turn, &state.messages, &specs, &ctx.cancel)
                     .await
                     .map_err(model_failure)?;
                 deps.store
@@ -107,31 +157,52 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
             .collect();
 
         if !pending.is_empty() {
-            let class_tools = deps.tools.clone();
-            let run_tools = deps.tools.clone();
-            let class_of = move |call: &ToolCall| class_tools.class_of(call);
-            let run = move |call: ToolCall| {
-                let tools = run_tools.clone();
-                async move { tools.run(call).await }
-            };
+            let runnable: Vec<ToolCall> = pending
+                .iter()
+                .filter(|call| call.invalid.is_none())
+                .cloned()
+                .collect();
 
-            let outcomes = deps
-                .executor
-                .execute(
-                    pending.clone(),
-                    class_of,
-                    ctx.cancel.child_token(),
-                    ctx.budget,
-                    run,
-                )
-                .await;
+            let mut outcomes = HashMap::new();
+            if !runnable.is_empty() {
+                let class_tools = deps.tools.clone();
+                let run_tools = deps.tools.clone();
+                let class_of = move |call: &ToolCall| class_tools.class_of(call);
+                let run = move |call: ToolCall| {
+                    let tools = run_tools.clone();
+                    async move { tools.run(call).await }
+                };
 
+                let results = deps
+                    .executor
+                    .execute(
+                        runnable.clone(),
+                        class_of,
+                        ctx.cancel.child_token(),
+                        ctx.budget,
+                        run,
+                    )
+                    .await;
+
+                for (call, outcome) in runnable.into_iter().zip(results) {
+                    outcomes.insert(call.id, outcome);
+                }
+            }
+
+            // 保持模型给出的调用顺序。无效参数只写错误观察，不执行工具。
             let observations: Vec<Observation> = pending
                 .into_iter()
-                .zip(outcomes)
-                .map(|(call, outcome)| Observation {
-                    call_id: call.id,
-                    outcome,
+                .map(|call| {
+                    let outcome = match call.invalid {
+                        Some(reason) => Outcome::Err(reason),
+                        None => outcomes
+                            .remove(&call.id)
+                            .unwrap_or_else(|| Outcome::Err("tool result missing".to_owned())),
+                    };
+                    Observation {
+                        call_id: call.id,
+                        outcome,
+                    }
                 })
                 .collect();
 

@@ -8,9 +8,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LEASE_TTL_MS: u64 = 60_000;
+const MAX_LEASE_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -45,6 +46,7 @@ struct LeaseFile {
 pub struct JsonlStore {
     root: PathBuf,
     write: Mutex<()>,
+    lease_ttl: Duration,
 }
 
 #[derive(Default)]
@@ -102,13 +104,32 @@ impl TurnData {
 
 impl JsonlStore {
     pub fn open(root: impl Into<PathBuf>) -> std::io::Result<Self> {
+        Self::open_with_lease_ttl(root, Duration::from_millis(LEASE_TTL_MS))
+    }
+
+    /// 指定租约有效期。运行时使用 60 秒；测试可用更短的值。
+    pub fn open_with_lease_ttl(
+        root: impl Into<PathBuf>,
+        lease_ttl: Duration,
+    ) -> std::io::Result<Self> {
+        if lease_ttl < Duration::from_millis(1) || lease_ttl > MAX_LEASE_TTL {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lease ttl must be between 1 millisecond and 3600 seconds",
+            ));
+        }
         let root = root.into();
         fs::create_dir_all(root.join("turns"))?;
         fs::create_dir_all(root.join("leases"))?;
         Ok(Self {
             root,
             write: Mutex::new(()),
+            lease_ttl,
         })
+    }
+
+    fn lease_ttl_ms(&self) -> u64 {
+        u64::try_from(self.lease_ttl.as_millis()).unwrap_or(u64::MAX)
     }
 
     pub fn seed(&self, turn: &str, session: &str, user: &str) -> Result<(), String> {
@@ -195,7 +216,7 @@ impl Store for JsonlStore {
                 Ok(mut file) => {
                     let lease = LeaseFile {
                         owner: owner.to_owned(),
-                        expires_at: now + LEASE_TTL_MS,
+                        expires_at: now.saturating_add(self.lease_ttl_ms()),
                     };
                     let text = serde_json::to_string(&lease).map_err(|error| error.to_string())?;
                     file.write_all(text.as_bytes())
@@ -221,6 +242,38 @@ impl Store for JsonlStore {
         }
 
         Err("lease race".to_owned())
+    }
+
+    async fn renew(&self, lease: &Lease) -> Result<(), String> {
+        ensure_id(&lease.session)?;
+        let path = self.lease_path(&lease.session);
+        let current = self
+            .read_lease(&lease.session)?
+            .ok_or_else(|| "lease is gone".to_owned())?;
+        if current.owner != lease.owner {
+            return Err(format!("lease held by {}", current.owner));
+        }
+
+        let next = LeaseFile {
+            owner: lease.owner.clone(),
+            expires_at: now_ms().saturating_add(self.lease_ttl_ms()),
+        };
+        let text = serde_json::to_string(&next).map_err(|error| error.to_string())?;
+        // 临时文件 + rename，避免 acquire 读到半截 JSON。
+        let temp =
+            self.root
+                .join("leases")
+                .join(format!(".{}.{}.tmp", lease.session, std::process::id()));
+        fs::write(&temp, text).map_err(|error| error.to_string())?;
+        fs::rename(&temp, &path).map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            error.to_string()
+        })?;
+        Ok(())
+    }
+
+    fn lease_ttl(&self) -> Duration {
+        self.lease_ttl
     }
 
     async fn release(&self, lease: &Lease) -> Result<(), String> {
@@ -364,7 +417,10 @@ mod tests {
                             id: "c1".to_owned(),
                             name: "a".to_owned(),
                             args: json!({}),
+                            invalid: None,
                         }],
+                        stop_reason: None,
+                        usage: None,
                     },
                 )
                 .await
@@ -399,6 +455,42 @@ mod tests {
         store.acquire("s1", "w1").await.unwrap();
         let second = store.acquire("s1", "w2").await;
         assert!(second.is_err());
+    }
+
+    #[tokio::test]
+    async fn renew_extends_the_lease() {
+        let store =
+            JsonlStore::open_with_lease_ttl(root("renew"), std::time::Duration::from_millis(200))
+                .unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        store.renew(&lease).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        assert!(
+            store.acquire("s1", "w2").await.is_err(),
+            "renew must extend the lease past the original expiry"
+        );
+    }
+
+    #[tokio::test]
+    async fn renew_fails_after_another_owner_takes_over() {
+        let dir = root("renew-lost");
+        let store = JsonlStore::open(&dir).unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+
+        let other = LeaseFile {
+            owner: "w2".to_owned(),
+            expires_at: now_ms() + 60_000,
+        };
+        fs::write(
+            dir.join("leases").join("s1.lease"),
+            serde_json::to_string(&other).unwrap(),
+        )
+        .unwrap();
+
+        assert!(store.renew(&lease).await.is_err());
     }
 
     #[tokio::test]

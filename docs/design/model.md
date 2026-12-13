@@ -4,9 +4,9 @@
 
 `agent-model` 实现 [`Model`](../../agent/core/src/ports.rs) 端口。一次调用把 transcript 与工具声明发给供应商，把流式响应累积成一个 `ModelResponse`。
 
-本模块负责：协议映射、鉴权头、SSE 解析、超时、重试、取消。
-本模块不负责：持久化、诊断日志、HTTP API、模型目录、计费。
-依赖方向：包内只依赖 `agent-core`。`agent-runtime` 在组合根构造 `Client`。
+本模块负责：协议映射、鉴权头、SSE 解析、单次等待超时、调用总时限、请求体上限、重试、取消、错误分类、工具参数错误原因提取、token 用量提取、结构化诊断事件。
+本模块不负责：持久化、日志落盘与轮转、HTTP API、模型目录、计费、上下文压缩。
+依赖方向：包内只依赖 `agent-core`。`agent-runtime` 在组合根构造 `Client`。诊断事件通过 `tracing` 发出，订阅者由 `agent-log` 初始化。
 
 ## 2. 模块关系
 
@@ -18,35 +18,50 @@ graph TD
   CORE --> TURN["Turn 循环"]
   MC -->|HTTPS + SSE| OA["OpenAI 兼容端点"]
   MC -->|HTTPS + SSE| AN["Anthropic Messages"]
+  MC -.->|tracing 事件| LOG["agent-log：订阅者"]
 ```
 
 异常分支：
 
 - `provider` 不在支持列表：`Client::new` 返回 `Protocol` 错误，不发请求。
+- 请求体超过 `max_request_body_bytes`：返回 `ContextTooLarge`，不发请求。
 - 供应商非 2xx：读响应体，按状态码分类。
+- 2xx 但 `Content-Type` 不是 `text/event-stream`：返回 `Protocol`，提示检查 `base_url`。
 - 流在终止事件前结束：`Incomplete`，可重试。
+- 工具参数不是合法 JSON：调用随 `invalid` 原因返回，Turn 写成错误观察回灌给模型，不执行工具。
 - 取消：`Cancelled`，不重试。
+
+租约续期不属于本 crate。模型调用可能超过会话租约 TTL；Turn 用 `Store::renew` 续租，见 [agent-loop-concurrency.md](agent-loop-concurrency.md)。
 
 ## 3. 数据流向
 
 ```mermaid
 flowchart TD
   IN["消息 + ToolSpec"] --> MAP["协议映射：system、历史、工具声明"]
-  MAP --> POST["POST，Accept: text/event-stream"]
+  MAP --> SER["序列化请求体"]
+  SER --> SIZE{"超过 max_request_body_bytes?"}
+  SIZE -->|是| CTX["ContextTooLarge，不发送"]
+  SIZE -->|否| POST["POST，Accept: text/event-stream"]
   POST -->|非 2xx| CLS["按状态码分类"]
+  POST -->|2xx 非 SSE| CLS
   POST -->|2xx| SSE["SSE 帧解析"]
-  SSE --> ACC["累积文本与工具调用参数"]
-  ACC -->|终止事件| OUT["ModelResponse"]
-  ACC -->|流中断| CLS
-  CLS -->|可重试且未达上限| WAIT["退避等待"]
+  SSE --> ACC["累积文本、工具调用参数、stop_reason、usage"]
+  ACC -->|终止事件| DONE{"空回答检查"}
+  DONE -->|有文本或工具调用| OUT["ModelResponse"]
+  DONE -->|空且被过滤| CLS
+  DONE -->|空| CLS
+  CLS -->|可重试且预算内| WAIT["退避等待"]
   WAIT --> POST
-  CLS -->|不可重试或已达上限| ERR["ModelError"]
+  CLS -->|不可重试或预算尽| ERR["ModelError"]
   CANCEL["CancellationToken"] -.-> POST
   CANCEL -.-> SSE
   CANCEL -.-> WAIT
-  TIMEOUT["timeout_s"] -.-> POST
-  TIMEOUT -.-> SSE
+  DEADLINE["call_total_timeout_s"] -.-> POST
+  DEADLINE -.-> SSE
+  DEADLINE -.-> WAIT
 ```
+
+诊断事件不改变数据流。每次尝试发 `model.request`，重试发 `model.retry`，终止发 `model.error` 或 `model.done`。字段见 [logging.md](../specs/logging.md)。
 
 ## 4. 协议适配
 
@@ -61,34 +76,55 @@ flowchart TD
 
 - 系统提示词在 OpenAI 中作为首条 `system` 消息，在 Anthropic 中是顶层 `system` 字段。
 - 工具结果：OpenAI 用 `role: tool` 消息；Anthropic 用 `tool_result` 块。同一批的多个结果合并进一条 user 消息，协议不接受拆开。
-- 工具参数是流式拼接的 JSON 文本。终止时解析。空文本按 `{}`。解析失败返回 `Protocol`。
-- 工具调用缺 `id` 或 `name` 时返回 `Protocol`，不生成不可恢复的 `call_id`。
+- 工具参数是流式拼接的 JSON 文本。终止时解析。空文本按 `{}`。
+- 参数解析失败不终止调用。该调用保留在 `tool_calls` 里，`args` 置为 `{}`，`invalid` 写入解析错误。Turn 不执行这个调用，而是把错误写成 `Outcome::Err` 观察；下一步模型能看到问题并改正。
+- 工具调用缺 `id` 或 `name` 时返回 `Protocol`，不生成不可恢复的 `call_id`。没有 id 无法关联观察，没有 name 无法回放工具声明。
 - Anthropic 要求 `max_tokens`。配置没有该项，当前固定 `8192`。
+- OpenAI 的 `finish_reason` 与 Anthropic 的 `stop_reason` 原样写入 `ModelResponse.stop_reason`。`length` / `max_tokens` 表示截断，`content_filter` / `refusal` 表示过滤。
+- 供应商返回 usage 时写入 `ModelResponse.usage`。OpenAI 认 `prompt_tokens` / `completion_tokens`，也认 `input_tokens` / `output_tokens`；Anthropic 从 `message_start` 与 `message_delta` 合并。OpenAI 兼容端点不强制返回 usage；本模块不添加 `stream_options`，避免不支持的端点拒绝请求。
+- 终止后没有任何文本和工具调用：若 `stop_reason` 表示过滤，返回 `Protocol`；否则返回 `Incomplete` 并重试。空回答不会写成最终回答。
+- 2xx 响应的 `Content-Type` 存在且不是 `text/event-stream` 时，返回 `Protocol`，不尝试解析。错误提示检查 `base_url`。
+- 流内 `error` 事件：OpenAI 按 `error.type` / `error.code` 映射；Anthropic 按 `error.type` 映射。映射结果决定是否重试。
 
 ## 5. 重试、超时与取消
 
 - 最多 3 次尝试：初始调用加 2 次重试。
 - 只有 `RateLimited`、`Network`、`Incomplete`、`Server` 重试。其余错误一次失败即返回。
-- 退避是 `500ms × 2^(尝试次数-1)`，上限 8 秒。供应商给 `Retry-After` 时用它，同样受上限约束。
-- `timeout_s` 限制等待响应头，以及相邻流事件之间的间隔。它不限制整段回答的时长。
-- 取消在每个 await 点检查：请求、流读取、退避等待。取消时丢弃连接。
+- 退避是 `500ms × 2^(尝试次数-1)`，加 ±20% 抖动，上限 8 秒。抖动由 `turn_id` 与尝试次数决定，同一 turn 的重试序列可复现。
+- 供应商给 `Retry-After` 时优先用它，不额外抖动。支持整数秒与 IMF-fixdate（例如 `Sun, 06 Nov 1994 08:49:37 GMT`）；同样受 8 秒上限约束。
+- `timeout_s` 限制**单次等待**：等待响应头、等待相邻流事件、读取错误体。收到数据后重新计时。
+- `call_total_timeout_s` 限制**一次 `Model::complete` 的总墙钟时间**，从进入方法到返回，包含所有等待、重试和退避。重试共享这个预算，最坏等待不会变成 3 倍。
+- `call_total_timeout_s` 必须不小于 `timeout_s`。相等时配置层给 `CONFIG_RETRY_UNREACHABLE` 告警，因为首次等待可能耗尽重试预算。
+- 总预算耗尽返回 `Timeout`，不再重试。已收到的半截文本丢弃，不写入 turn。
+- 取消在每个 await 点检查：请求、流读取、错误体读取、退避等待。取消时丢弃连接。
 - 模型端把取消归一为 `ModelErrorKind::Cancelled`。Turn 循环把它转成 `TurnError::Cancelled`，不按供应商失败处理。
 - 重试重复同一请求。turn 尚未冻结响应，因此重试不会重复写存储。
+
+### 长调用与会话租约
+
+一次模型调用可以超过 60 秒。Turn 在调用期间每 `TTL / 3` 续租；续租失败立即取消模型调用。未完成的 turn 按 `TurnError::Busy` 上报；已完成的结果保留。这样租约不会在长调用中被第二个 worker 接管。续租属于 `agent-core::turn` 与 `agent-store`，不属于本 crate。
 
 ## 6. 错误分类
 
 `ModelError` 带 `kind` 与 `message`。`kind` 决定重试。`message` 只含状态码与供应商 `error.message`；原始响应体不进入 `message`，api_key（长度 8 及以上）在返回前替换为 `[redacted]`。
 
-| kind | 触发 | 可重试 |
-| --- | --- | --- |
-| `Auth` | 401、403、Anthropic 认证错误 | 否 |
-| `RateLimited` | 429、Anthropic 限流 | 是 |
-| `Timeout` | 超过 `timeout_s`、408 | 否 |
-| `Network` | 连接、DNS、传输失败 | 是 |
-| `Incomplete` | 流未到终止事件 | 是 |
-| `Server` | 5xx、Anthropic 过载 | 是 |
-| `Protocol` | 请求无效、响应不符合协议 | 否 |
-| `Cancelled` | 调用方取消 | 否 |
+`ModelErrorKind::code()` 给出稳定事件码，写入日志，不随文案变化。
+
+| kind | code | 触发 | 可重试 |
+| --- | --- | --- | --- |
+| `Auth` | `auth` | 401、403、Anthropic 认证错误 | 否 |
+| `RateLimited` | `rate_limited` | 429、Anthropic 限流、OpenAI 流内限流 | 是 |
+| `Timeout` | `timeout` | 单次等待超时、408、总预算耗尽 | 否 |
+| `Network` | `network` | 连接、DNS、传输失败 | 是 |
+| `Incomplete` | `incomplete` | 流未到终止事件、空回答 | 是 |
+| `Server` | `server` | 5xx、供应商过载 | 是 |
+| `Protocol` | `protocol` | 请求无效、响应不符合协议、非 SSE、空回答且被过滤 | 否 |
+| `ContextTooLarge` | `context_too_large` | 请求体超过 `max_request_body_bytes`，或 400/413/422 的 `error.message` 表示上下文超限 | 否 |
+| `Cancelled` | `cancelled` | 调用方取消 | 否 |
+
+非 2xx 的错误体最多读取 64 KiB，只用于提取 `error.message`；超出部分不读，避免异常供应商用超大错误体消耗内存。
+
+工具参数不是合法 JSON 不属于 `ModelError`。它随 `ModelResponse.tool_calls[].invalid` 返回，属于可恢复的对话内容，不是调用失败。
 
 ## 7. 配置
 
@@ -100,32 +136,63 @@ flowchart TD
 | `model.<name>.base_url` | API 根。协议追加自己的路径 |
 | `model.<name>.model` | 供应商模型 id |
 | `model.<name>.api_key` | 可选。本地端点可以留空 |
-| `model.<name>.timeout_s` | 见第 5 节 |
+| `model.<name>.timeout_s` | 单次等待上限，见第 5 节 |
+| `model.<name>.call_total_timeout_s` | 一次调用的总时限，包含重试。必须不小于 `timeout_s` |
+| `model.<name>.max_request_body_bytes` | 发给供应商的请求体字节上限，见第 8 节 |
 
 `base_url` 不含协议路径。OpenAI 兼容端点需要版本前缀时写进 `base_url`，例如 `https://api.openai.com/v1`。
 
 组合根用 `agent-runtime::build_model` 从选中的条目构造客户端。系统提示词为空时使用内置指令。
 
-## 8. 未处理
+## 8. 上下文与输入上限
+
+上下文压缩由上下文管理模块负责。它按模型 token 窗口裁剪、摘要或丢弃内容，保证请求可以发送。`agent-model` 不做压缩，也不修改 transcript。
+
+`agent-model` 保留最后一道输入上限：
+
+- 发请求前序列化 body，得到实际字节数。
+- 超过 `max_request_body_bytes` 返回 `ContextTooLarge`，不发请求、不重试。
+- `ContextTooLarge` 不可重试。调用方可以先压缩上下文，再发起一次新的模型调用；这次重跑不受本模块重试预算约束。
+- body 只包含 model id、system prompt、messages、tools。不含 HTTP 头、供应商响应、磁盘文件。
+- 字节上限是便宜的代理指标，不是 token 上限。模型真实窗口由上下文管理模块判断。
+- 供应商返回 400/413/422，且 `error.message` 表示 `context length`、`context window`、`too many tokens` 等超限时，本模块也归一为 `ContextTooLarge`。这样上下文模块漏判 token 窗口时，调用方仍能收到可处理的错误。
+
+## 9. 诊断事件
+
+本 crate 只发事件，不落盘。事件名、级别与字段由 [logging.md](../specs/logging.md) 定义。约束：
+
+- `Model::complete` 的 `turn_id` 参数只用于关联事件，不进入供应商请求体。
+- 所有事件带 `turn_id`、`protocol`、`model`。
+- 重试事件带 `attempt`、`code`、`status`、`delay_ms`。
+- 错误事件带 `attempts`、`code`、`status`、`retryable`、`elapsed_ms`。
+- 完成事件带 `attempts`、`elapsed_ms`、`text_len`、`tool_calls`、`stop_reason`。
+- 不记录 prompt、messages、工具参数、api_key、供应商响应体。
+- `model.error` 不记录 `message`，因为 message 可能含供应商原文。用 `code`、`status`、`retryable` 定位。
+- 默认 `info` 只输出 `model.retry` 与 `model.error`；`model.request` 与 `model.done` 需要 `HIP_LOG=info,agent_model=debug`。
+
+## 10. 未处理
 
 | 项 | 原因 |
 | --- | --- |
-| usage 与费用 | `ModelResponse` 尚无字段，API 的 `model.done` 可后补 |
+| 费用计算 | `ModelResponse.usage` 已记录 token；价格表属于模型目录与计费，未加入 |
+| 强制 OpenAI 返回 usage | 不发送 `stream_options.include_usage`，避免不支持的兼容端点拒绝请求；只解析端点主动返回的值 |
 | thinking/reasoning 回传 | 当前 transcript 不保存思维块 |
 | 图片输入 | 工具与消息类型只有文本 |
 | 非流式端点 | 所有支持的协议都要求 `stream: true` |
 | 模型目录与能力发现 | 由配置显式给出 |
 | OAuth 与凭据存储 | 只用配置文件中的 api_key |
 | 每个模型的 `max_tokens` | Anthropic 固定 8192，后续随模型目录加入 |
-| 租约续期 | 模型调用可超过 store 的 60s 租约；接入 agent-api 前补心跳，见 [agent-loop-concurrency.md](agent-loop-concurrency.md) |
+| 上下文压缩 | 由上下文管理模块负责；本模块只做输入上限兜底 |
+| `agent-api` 错误码映射 | `turn.error.model_code` 已在 API 合同定义；`agent-api` 尚未实现，HTTP 状态映射随 API 落地执行 |
 
-## 9. 验证
+## 11. 验证
 
 ```sh
 cargo test -p agent-model
+cargo test --workspace
 ```
 
-集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、超时、取消、未知 provider、错误正文脱敏。
+集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、usage、取消、未知 provider、错误正文脱敏。
 
 手动验收真实供应商：
 
@@ -133,4 +200,4 @@ cargo test -p agent-model
 cargo run -p agent-runtime --example live_turn -- --home <dir> "你好"
 ```
 
-需要该 home 的 `config.toml` 里有可用 api_key。turn 与事件写入该 home 的 `data/` 目录。
+需要该 home 的 `config.toml` 里有可用 api_key。日志写入该 home 的 `logs/agent.log`；用 `HIP_LOG=info,agent_model=debug` 查看每次尝试。turn 与事件写入该 home 的 `data/` 目录。

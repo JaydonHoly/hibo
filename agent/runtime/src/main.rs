@@ -160,8 +160,13 @@ fn print_show(home: &Home, loaded: &Loaded, log: &Option<PathBuf>) {
             "missing"
         };
         println!(
-            "model:   {name} -> {}/{} via {} (api_key {key}, timeout {}s{selected})",
-            model.provider, model.model, model.base_url, model.timeout_s
+            "model:   {name} -> {}/{} via {} (api_key {key}, timeout {}s, total {}s, max body {} bytes{selected})",
+            model.provider,
+            model.model,
+            model.base_url,
+            model.timeout_s,
+            model.call_total_timeout_s,
+            model.max_request_body_bytes
         );
     }
     println!(

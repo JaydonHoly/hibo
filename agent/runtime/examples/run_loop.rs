@@ -46,6 +46,7 @@ struct Scripted {
 impl Model for Scripted {
     async fn complete(
         &self,
+        _turn_id: &str,
         messages: &[Message],
         _tools: &[ToolSpec],
         _cancel: &CancellationToken,
@@ -60,7 +61,10 @@ impl Model for Scripted {
                     id: "c1".to_owned(),
                     name: "echo".to_owned(),
                     args: json!({ "hi": true }),
+                    invalid: None,
                 }],
+                stop_reason: None,
+                usage: None,
             });
         }
 
@@ -74,6 +78,8 @@ impl Model for Scripted {
         Ok(ModelResponse {
             text: format!("received {last:?}"),
             tool_calls: Vec::new(),
+            stop_reason: None,
+            usage: None,
         })
     }
 }

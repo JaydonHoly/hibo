@@ -25,7 +25,12 @@ base_url = "https://api.deepseek.com"
 model = "deepseek-chat"
 # 填你的 key。本地模型可以留空。
 api_key = ""
+# 单次等待上限：等响应头、等下一段流、读错误体。
 timeout_s = 120
+# 一次模型调用的总墙钟上限，包含重试与退避。必须不小于 timeout_s。
+call_total_timeout_s = 300
+# 发给供应商的请求体字节上限。超过时不发送，直接报 context_too_large。
+max_request_body_bytes = 8388608
 
 # [model.claude]
 # provider = "anthropic"

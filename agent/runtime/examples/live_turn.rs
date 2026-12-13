@@ -2,7 +2,7 @@
 //! 运行：cargo run -p agent-runtime --example live_turn -- --home <dir> "你好"
 
 use agent_core::{Store, TurnCtx};
-use agent_runtime::config::{resolve_home, Config};
+use agent_runtime::config::{prepare_home, resolve_home, Config};
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
 use agent_tools::Registry;
@@ -15,6 +15,10 @@ use tokio_util::sync::CancellationToken;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (home, prompt) = parse_args()?;
     let home = resolve_home(home)?;
+    prepare_home(&home.path)?;
+    for warning in agent_log::init(&home.path).warnings {
+        eprintln!("warning: {warning}");
+    }
     let loaded = Config::load(&home.path)?;
     for warning in &loaded.warnings {
         eprintln!("warning: {}: {}", warning.code, warning.message);

@@ -87,7 +87,7 @@ N 是 worker 实例数。C 是每实例的 turn 槽位数。
 - 身份：tool_call 的幂等键 = turn_id + step_index + call_id。执行前冻结。重试复用同一身份。
 - Step 落盘：模型响应完整落盘后冻结本批 tool_use。恢复时复用落盘批次，不再调模型。
 - 检查点：先写 tool_result，再写 observation。恢复时按 call_id 跳过已有结果的调用。
-- 租约：TTL 加心跳。租约过期后，其他 worker 可接管。
+- 租约：TTL 加心跳，按 TTL/3 续租。续租失败立即取消 turn，按 busy 上报。租约过期后，其他 worker 可接管。
 - 取消：turn 级取消令牌广播到所有前台工具。等全部前台子任务结束后释放租约。turn 取消后循环终止。后台 job 不受影响。
 - 重试：模型调用有上限与退避。工具不自动重试副作用类调用。由模型决定是否再调。
 

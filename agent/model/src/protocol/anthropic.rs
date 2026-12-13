@@ -1,9 +1,11 @@
 //! Anthropic Messages 协议。Claude 端点。
 
-use super::{incomplete, outcome_text, parse_arguments, protocol_error, Progress};
+use super::{done, incomplete, outcome_text, parse_arguments, protocol_error, Progress};
 use crate::sse::SseEvent;
 use crate::ModelSettings;
-use agent_core::{Message, ModelError, ModelErrorKind, ModelResponse, Outcome, ToolCall, ToolSpec};
+use agent_core::{
+    Message, ModelError, ModelErrorKind, ModelResponse, Outcome, ToolCall, ToolSpec, Usage,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -104,6 +106,8 @@ pub(crate) struct Accumulator {
     text: String,
     calls: BTreeMap<usize, PartialCall>,
     finished: bool,
+    stop_reason: Option<String>,
+    usage: Option<Usage>,
 }
 
 struct PartialCall {
@@ -118,6 +122,8 @@ impl Accumulator {
             text: String::new(),
             calls: BTreeMap::new(),
             finished: false,
+            stop_reason: None,
+            usage: None,
         }
     }
 
@@ -133,6 +139,11 @@ impl Accumulator {
             .and_then(Value::as_str)
             .unwrap_or_default()
         {
+            "message_start" => {
+                if let Some(usage) = value.pointer("/message/usage") {
+                    self.merge_usage(usage);
+                }
+            }
             "content_block_start" => {
                 let index = index_of(&value)?;
                 let block = value
@@ -171,15 +182,20 @@ impl Accumulator {
                     _ => {}
                 }
             }
-            "message_delta"
-                if value
+            "message_delta" => {
+                if let Some(usage) = value.get("usage") {
+                    self.merge_usage(usage);
+                }
+                if let Some(reason) = value
                     .get("delta")
                     .and_then(|delta| delta.get("stop_reason"))
-                    .is_some_and(|reason| !reason.is_null()) =>
-            {
-                self.finished = true;
+                    .and_then(Value::as_str)
+                {
+                    self.finished = true;
+                    self.stop_reason = Some(reason.to_owned());
+                }
             }
-            "message_stop" => return self.build().map(Progress::Done),
+            "message_stop" => return done(self.build()?),
             "error" => {
                 let error = value.get("error");
                 let kind = error_kind(string_or_empty(error.and_then(|error| error.get("type"))));
@@ -198,7 +214,7 @@ impl Accumulator {
         if !self.finished {
             return Err(incomplete());
         }
-        self.build().map(Progress::Done)
+        done(self.build()?)
     }
 
     fn build(&mut self) -> Result<ModelResponse, ModelError> {
@@ -215,13 +231,38 @@ impl Accumulator {
             if id.is_empty() {
                 return Err(protocol_error("provider sent a tool call without an id"));
             }
-            let args = parse_arguments(&arguments, &name)?;
-            tool_calls.push(ToolCall { id, name, args });
+            let (args, invalid) = match parse_arguments(&arguments, &name) {
+                Ok(args) => (args, None),
+                Err(reason) => (Value::Object(Default::default()), Some(reason)),
+            };
+            tool_calls.push(ToolCall {
+                id,
+                name,
+                args,
+                invalid,
+            });
         }
         Ok(ModelResponse {
             text: std::mem::take(&mut self.text),
             tool_calls,
+            stop_reason: self.stop_reason.take(),
+            usage: self.usage.take(),
         })
+    }
+
+    fn merge_usage(&mut self, value: &Value) {
+        let input = value.get("input_tokens").and_then(Value::as_u64);
+        let output = value.get("output_tokens").and_then(Value::as_u64);
+        if input.is_none() && output.is_none() {
+            return;
+        }
+        let usage = self.usage.get_or_insert_with(Usage::default);
+        if let Some(input) = input {
+            usage.input_tokens = input;
+        }
+        if let Some(output) = output {
+            usage.output_tokens = output;
+        }
     }
 }
 

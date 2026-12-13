@@ -46,8 +46,12 @@
 | `sse.close` | Node | info | turn_id, reason |
 | `ext.load` | Node | info | id, version |
 | `ext.reload` | Node | warn | id, ok, error |
+| `model.request` | Rust | debug | turn_id, protocol, model, attempt |
+| `model.retry` | Rust | warn | turn_id, protocol, model, attempt, code, status, delay_ms |
+| `model.error` | Rust | error | turn_id, protocol, model, attempts, code, status, retryable, elapsed_ms |
+| `model.done` | Rust | debug | turn_id, protocol, model, attempts, elapsed_ms, text_len, tool_calls, stop_reason |
 
-`code` 稳定，可供脚本匹配。`message` 只供人读。
+`code` 稳定，可供脚本匹配。`message` 只供人读。配置/校验错误另有 `field` 与 `fix`；`model.error` 用 `code`、`status`、`retryable` 定位，不带 `field`/`fix`。取消不是失败；`model.error` 在 `code=cancelled` 时降为 `debug`。
 
 ## 5. 关联字段
 
@@ -63,6 +67,7 @@
 
 - BFF 为每个 `/api/*` 请求生成 `request_id`，通过 `X-Request-Id` 传给 Rust。
 - Rust 日志与错误响应都带 `request_id`。
+- `model.*` 事件带 `turn_id`，不带 `request_id`。一次模型调用属于一个 turn，不直接对应浏览器请求。
 - SSE 连接只在打开、关闭、错误时记录，不为每条事件写日志。
 - 同一 `request_id` 在两个文件中可检索到对应记录。
 
@@ -71,6 +76,8 @@
 - 不记录 api key、token、供应商响应体。
 - 配置解析错误只写位置与原因，不写配置原文。api_key 的值脱敏。见 [config.md](config.md)。
 - 不默认记录用户消息、prompt、工具参数原文。需要时用 `HIP_LOG=debug` 临时打开，且只在本机。
+- `model.*` 事件只记录元数据：协议、模型 id、尝试次数、错误码、状态码、耗时、文本长度、工具调用数、结束原因。不记录 prompt、messages、工具参数、供应商响应体。
+- `model.error` 不记录 `message`，因为 message 可能含供应商原文。用 `code`、`status`、`retryable` 定位。
 - 日志目录 `0700`，文件 `0600`（Unix）。
 - 目录或文件不可写时降级为仅 stderr，并在 stderr 说明原因。进程不退出。
 - 日志不参与状态恢复。Turn 状态只由 `data/turns/` 回放得到。
@@ -82,6 +89,7 @@
 graph LR
   cli["agent-config"] --> log["agent-log"]
   runtime["agent-runtime"] --> log
+  model["agent-model"] -.->|tracing 事件| log
   api["agent-api（预留）"] -.-> log
   web["Node BFF（预留）"] -.-> weblog["pino → web.log"]
   web -.->|X-Request-Id| api

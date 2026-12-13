@@ -19,7 +19,7 @@
 | `agent-store` | Turn 事件日志、租约、回放 | `agent-core` | 已实现 |
 | `agent-tools` | 工具注册表、进程原语 | `agent-core` | 已实现 |
 | `agent-runtime` | 组合根：组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-log` | 已实现 |
-| `agent-model` | provider 客户端、SSE、重试 | `agent-core` | 已实现 |
+| `agent-model` | provider 客户端、SSE、重试、结构化诊断事件 | `agent-core` | 已实现 |
 | `agent-ext` | 工具扩展 supervisor、清单、stdio 协议 | `agent-core`、`agent-tools` | 预留 |
 | `agent-api` | HTTP/SSE 服务、启动器、进程监管 | `agent-runtime`、`agent-model`、`agent-ext`、`agent-log` | 预留 |
 | `agent-scheduler` | 队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
@@ -174,6 +174,8 @@ flowchart LR
 flowchart LR
   R["Runtime.run_turn"] --> ACQ["Store.acquire 租约"]
   ACQ -->|租约被占| BUSY["TurnError::Busy"]
+  ACQ --> HB["Store.renew 心跳"]
+  HB -->|续租失败| BUSY
   ACQ --> LOAD["Store.load 回放"]
   LOAD --> MODEL["Model.complete"]
   MODEL -->|供应商错误| MERR["TurnError::Model"]
@@ -197,7 +199,7 @@ flowchart LR
 | 状态 | 所有者 | 访问方式 |
 | --- | --- | --- |
 | 对话记录、冻结步、完成标记 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
-| 会话租约 | `agent-store` | `Store::acquire` / `release` |
+| 会话租约 | `agent-store` | `Store::acquire` / `renew` / `release` |
 | 进程内并发配额与资源键 | `agent-core::Executor` | `Runtime` 持有一个实例；三类合计受 `in_flight` 约束 |
 | 工具注册表 | `agent-tools` | `Toolbox` 端口；支持运行时增删 |
 | 端口实例 | `agent-runtime` | 构造 `Runtime` 后只读 |
@@ -212,7 +214,7 @@ flowchart LR
 
 新增一层时先改本文件，再写代码。
 
-- **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、重试与取消。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
+- **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、总时限、输入上限、重试、取消与结构化诊断事件。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
 - **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。

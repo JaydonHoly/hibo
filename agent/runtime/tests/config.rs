@@ -38,6 +38,8 @@ fn example_template_is_valid() {
     assert_eq!(config.limits.parallel, 32);
     assert_eq!(config.limits.in_flight, 512);
     assert_eq!(config.batch_budget().as_secs(), 600);
+    assert_eq!(config.model().call_total_timeout_s, 300);
+    assert_eq!(config.model().max_request_body_bytes, 8 * 1024 * 1024);
     assert_eq!(config.warnings().len(), 1);
     assert!(config
         .normalized()
@@ -787,6 +789,96 @@ model = "claude"
     )
     .unwrap();
     assert_eq!(config.model().provider, "anthropic");
+}
+
+#[test]
+fn model_call_limits_have_defaults() {
+    let config = minimal("model-defaults");
+    let model = config.model();
+    assert_eq!(model.call_total_timeout_s, 300);
+    assert_eq!(model.max_request_body_bytes, 8 * 1024 * 1024);
+}
+
+#[test]
+fn call_total_timeout_must_cover_idle_timeout() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+timeout_s = 120
+call_total_timeout_s = 60
+"#,
+        "total-below-idle",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_LIMIT");
+    assert_eq!(error.field(), Some("model.m.call_total_timeout_s"));
+}
+
+#[test]
+fn model_body_limit_must_be_positive_and_capped() {
+    let zero = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+max_request_body_bytes = 0
+"#,
+        "body-zero",
+    )
+    .unwrap_err();
+    assert_eq!(zero.code(), "CONFIG_LIMIT");
+    assert_eq!(zero.field(), Some("model.m.max_request_body_bytes"));
+
+    let too_large = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+max_request_body_bytes = 67108865
+"#,
+        "body-large",
+    )
+    .unwrap_err();
+    assert_eq!(too_large.code(), "CONFIG_LIMIT");
+    assert_eq!(too_large.field(), Some("model.m.max_request_body_bytes"));
+}
+
+#[test]
+fn retry_budget_equal_to_idle_timeout_warns() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+api_key = "sk-x"
+timeout_s = 120
+call_total_timeout_s = 120
+"#,
+        "total-equal",
+    )
+    .unwrap();
+    assert!(
+        config
+            .warnings()
+            .iter()
+            .any(|warning| warning.code == "CONFIG_RETRY_UNREACHABLE"),
+        "{:?}",
+        config.warnings()
+    );
 }
 
 #[test]

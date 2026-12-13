@@ -1,8 +1,8 @@
 //! 模型客户端：按协议适配供应商，把流式响应累积为一次完整回答。
 //!
 //! 实现 [`Model`] 端口。调用失败按可重试性分类，最多尝试 [`retry::MAX_ATTEMPTS`] 次。
-//! `timeout_s` 限制等待响应头与相邻流事件的时间，不限制整段回答的时长。
-//! 本 crate 不写日志、不持久化：失败以 [`ModelError`] 返回给 Turn 循环。
+//! `timeout_s` 限制单次等待；`call_total_timeout_s` 限制一次调用的总墙钟时间。
+//! 本 crate 只发结构化诊断事件，不落盘：日志订阅者由 `agent-log` 初始化。
 
 mod protocol;
 mod retry;
@@ -10,13 +10,19 @@ mod sse;
 
 use agent_core::{Message, Model, ModelError, ModelErrorKind, ModelResponse, ToolSpec};
 use async_trait::async_trait;
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use futures_util::StreamExt;
 use protocol::{Progress, Wire};
 use serde::Deserialize;
 use sse::SseParser;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
-use std::time::Duration;
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+const MAX_TOTAL_TIMEOUT_S: u64 = 3600;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// 配置未给 `agent.system_prompt` 时使用的指令。
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -36,11 +42,21 @@ pub struct ModelSettings {
     pub api_key: Option<String>,
     #[serde(default = "default_timeout_s")]
     pub timeout_s: u64,
+    /// 一次模型调用的总墙钟上限，包含重试与退避。
+    #[serde(default = "default_total_timeout_s")]
+    pub call_total_timeout_s: u64,
+    /// 发给供应商的请求体字节上限。
+    #[serde(default = "default_max_request_body_bytes")]
+    pub max_request_body_bytes: u64,
 }
 
 impl ModelSettings {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_s)
+    }
+
+    pub fn total_timeout(&self) -> Duration {
+        Duration::from_secs(self.call_total_timeout_s)
     }
 }
 
@@ -52,6 +68,8 @@ impl fmt::Debug for ModelSettings {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
             .field("timeout_s", &self.timeout_s)
+            .field("call_total_timeout_s", &self.call_total_timeout_s)
+            .field("max_request_body_bytes", &self.max_request_body_bytes)
             .finish()
     }
 }
@@ -74,6 +92,13 @@ impl Protocol {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai-compatible",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
     fn endpoint(self, base_url: &str) -> String {
         let base_url = base_url.trim_end_matches('/');
         match self {
@@ -89,6 +114,7 @@ pub struct Client {
     system_prompt: String,
     http: reqwest::Client,
     timeout: Duration,
+    total_timeout: Duration,
 }
 
 impl Client {
@@ -116,6 +142,21 @@ impl Client {
                 "timeout_s must be greater than zero",
             ));
         }
+        if settings.call_total_timeout_s == 0
+            || settings.call_total_timeout_s < settings.timeout_s
+            || settings.call_total_timeout_s > MAX_TOTAL_TIMEOUT_S
+        {
+            return Err(ModelError::new(
+                ModelErrorKind::Protocol,
+                format!("call_total_timeout_s must be between timeout_s and {MAX_TOTAL_TIMEOUT_S}"),
+            ));
+        }
+        if settings.max_request_body_bytes == 0 {
+            return Err(ModelError::new(
+                ModelErrorKind::Protocol,
+                "max_request_body_bytes must be greater than zero",
+            ));
+        }
         let http = reqwest::Client::builder().build().map_err(|error| {
             ModelError::new(
                 ModelErrorKind::Network,
@@ -130,6 +171,7 @@ impl Client {
         Ok(Self {
             protocol,
             timeout: settings.timeout(),
+            total_timeout: settings.total_timeout(),
             settings,
             system_prompt,
             http,
@@ -149,6 +191,7 @@ impl fmt::Debug for Client {
 struct Failure {
     error: ModelError,
     retry_after: Option<Duration>,
+    status: Option<u16>,
 }
 
 impl Failure {
@@ -156,6 +199,7 @@ impl Failure {
         Self {
             error,
             retry_after: None,
+            status: None,
         }
     }
 }
@@ -164,27 +208,86 @@ impl Failure {
 impl Model for Client {
     async fn complete(
         &self,
+        turn_id: &str,
         messages: &[Message],
         tools: &[ToolSpec],
         cancel: &CancellationToken,
     ) -> Result<ModelResponse, ModelError> {
+        let started = Instant::now();
+        let deadline = started + self.total_timeout;
+        let seed = call_seed(turn_id);
         let mut attempt = 0;
         loop {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
+            if Instant::now() >= deadline {
+                return Err(self.total_timed_out(None));
+            }
             attempt += 1;
-            match self.attempt(messages, tools, cancel).await {
-                Ok(response) => return Ok(response),
-                Err(Failure { error, retry_after }) => {
+            tracing::debug!(
+                event = "model.request",
+                turn_id = %turn_id,
+                protocol = self.protocol.as_str(),
+                model = %self.settings.model,
+                attempt
+            );
+            match self.attempt(messages, tools, cancel, deadline).await {
+                Ok(response) => {
+                    tracing::debug!(
+                        event = "model.done",
+                        turn_id = %turn_id,
+                        protocol = self.protocol.as_str(),
+                        model = %self.settings.model,
+                        attempts = attempt,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        text_len = response.text.chars().count(),
+                        tool_calls = response.tool_calls.len(),
+                        stop_reason = ?response.stop_reason
+                    );
+                    return Ok(response);
+                }
+                Err(failure) => {
+                    let Failure {
+                        error,
+                        retry_after,
+                        status,
+                    } = failure;
                     let error = self.redact(error);
                     if !error.kind.retryable() || attempt >= retry::MAX_ATTEMPTS {
+                        self.log_error(turn_id, attempt, &error, status, started.elapsed());
                         return Err(error);
                     }
-                    let delay = retry::delay(attempt, retry_after);
+                    let delay = retry::delay(attempt, retry_after, seed);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let error = self.total_timed_out(Some(&error));
+                        self.log_error(turn_id, attempt, &error, status, started.elapsed());
+                        return Err(error);
+                    }
+                    let wait = delay.min(remaining);
+                    tracing::warn!(
+                        event = "model.retry",
+                        turn_id = %turn_id,
+                        protocol = self.protocol.as_str(),
+                        model = %self.settings.model,
+                        attempt,
+                        code = error.kind.code(),
+                        status = ?status,
+                        delay_ms = wait.as_millis() as u64
+                    );
                     tokio::select! {
-                        _ = cancel.cancelled() => return Err(cancelled()),
-                        _ = tokio::time::sleep(delay) => {}
+                        _ = cancel.cancelled() => {
+                            let error = cancelled();
+                            self.log_error(turn_id, attempt, &error, None, started.elapsed());
+                            return Err(error);
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                    if Instant::now() >= deadline {
+                        let error = self.total_timed_out(Some(&error));
+                        self.log_error(turn_id, attempt, &error, status, started.elapsed());
+                        return Err(error);
                     }
                 }
             }
@@ -203,6 +306,7 @@ impl Client {
         messages: &[Message],
         tools: &[ToolSpec],
         cancel: &CancellationToken,
+        deadline: Instant,
     ) -> Result<ModelResponse, Failure> {
         let mut wire = Wire::new(
             self.protocol,
@@ -210,13 +314,19 @@ impl Client {
             &self.system_prompt,
             messages,
             tools,
+            self.settings.max_request_body_bytes,
         )
         .map_err(Failure::plain)?;
         let request = wire.send(&self.http).map_err(Failure::plain)?;
 
+        let remaining = self.remaining(deadline)?;
+        let wait = self.timeout.min(remaining);
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(Failure::plain(cancelled())),
-            result = tokio::time::timeout(self.timeout, self.http.execute(request)) => match result {
+            result = tokio::time::timeout(wait, self.http.execute(request)) => match result {
+                Err(_) if wait == remaining => {
+                    return Err(Failure::plain(self.total_timed_out(None)));
+                }
                 Err(_) => return Err(Failure::plain(self.timed_out())),
                 Ok(Err(error)) => return Err(Failure::plain(transport_error(error))),
                 Ok(Ok(response)) => response,
@@ -226,27 +336,51 @@ impl Client {
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = retry_after(response.headers());
+            let remaining = self.remaining(deadline)?;
+            let wait = self.timeout.min(remaining);
             let body = tokio::select! {
                 _ = cancel.cancelled() => return Err(Failure::plain(cancelled())),
-                result = tokio::time::timeout(self.timeout, response.text()) => match result {
+                result = tokio::time::timeout(wait, read_error_body(response)) => match result {
                     Ok(Ok(body)) => body,
+                    Err(_) if wait == remaining => {
+                        return Err(Failure::plain(self.total_timed_out(None)));
+                    }
                     _ => String::new(),
                 },
             };
             return Err(Failure {
                 error: http_error(status, &body),
                 retry_after,
+                status: Some(status.as_u16()),
             });
+        }
+
+        if let Some(content_type) = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+        {
+            if !content_type
+                .to_ascii_lowercase()
+                .contains("text/event-stream")
+            {
+                return Err(Failure::plain(non_sse_error(content_type)));
+            }
         }
 
         let mut stream = response.bytes_stream();
         let mut parser = SseParser::new();
         loop {
+            let remaining = self.remaining(deadline)?;
+            let wait = self.timeout.min(remaining);
             let next = stream.next();
             tokio::pin!(next);
             let chunk = tokio::select! {
                 _ = cancel.cancelled() => return Err(Failure::plain(cancelled())),
-                result = tokio::time::timeout(self.timeout, &mut next) => match result {
+                result = tokio::time::timeout(wait, &mut next) => match result {
+                    Err(_) if wait == remaining => {
+                        return Err(Failure::plain(self.total_timed_out(None)));
+                    }
                     Err(_) => return Err(Failure::plain(self.timed_out())),
                     Ok(None) => break,
                     Ok(Some(Err(error))) => return Err(Failure::plain(transport_error(error))),
@@ -266,6 +400,50 @@ impl Client {
                 ModelErrorKind::Incomplete,
                 "stream ended before the provider finished the response",
             ))),
+        }
+    }
+
+    fn remaining(&self, deadline: Instant) -> Result<Duration, Failure> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(Failure::plain(self.total_timed_out(None)))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    fn log_error(
+        &self,
+        turn_id: &str,
+        attempts: u32,
+        error: &ModelError,
+        status: Option<u16>,
+        elapsed: Duration,
+    ) {
+        if error.kind == ModelErrorKind::Cancelled {
+            tracing::debug!(
+                event = "model.error",
+                turn_id = %turn_id,
+                protocol = self.protocol.as_str(),
+                model = %self.settings.model,
+                attempts,
+                code = error.kind.code(),
+                status = ?status,
+                retryable = error.kind.retryable(),
+                elapsed_ms = elapsed.as_millis() as u64
+            );
+        } else {
+            tracing::error!(
+                event = "model.error",
+                turn_id = %turn_id,
+                protocol = self.protocol.as_str(),
+                model = %self.settings.model,
+                attempts,
+                code = error.kind.code(),
+                status = ?status,
+                retryable = error.kind.retryable(),
+                elapsed_ms = elapsed.as_millis() as u64
+            );
         }
     }
 
@@ -292,10 +470,27 @@ impl Client {
             ),
         )
     }
+
+    fn total_timed_out(&self, last: Option<&ModelError>) -> ModelError {
+        let mut message = format!(
+            "model call exceeded the total timeout of {}s",
+            self.total_timeout.as_secs()
+        );
+        if let Some(error) = last {
+            message.push_str(&format!("; last error: {}", error.message));
+        }
+        ModelError::new(ModelErrorKind::Timeout, message)
+    }
 }
 
 fn cancelled() -> ModelError {
     ModelError::new(ModelErrorKind::Cancelled, "model call cancelled")
+}
+
+fn call_seed(turn_id: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    turn_id.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn transport_error(error: reqwest::Error) -> ModelError {
@@ -307,8 +502,38 @@ fn transport_error(error: reqwest::Error) -> ModelError {
     ModelError::new(kind, format!("provider transport failed: {error}"))
 }
 
+/// 非 2xx 响应只需要状态码与一小段错误说明。限制读取量，避免异常供应商
+/// 用超大错误体消耗内存。
+async fn read_error_body(mut response: reqwest::Response) -> Result<String, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.is_empty() {
+            continue;
+        }
+        if body.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+        let take = chunk.len().min(MAX_ERROR_BODY_BYTES - body.len());
+        body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn non_sse_error(content_type: &str) -> ModelError {
+    ModelError::new(
+        ModelErrorKind::Protocol,
+        format!(
+            "provider returned content-type {:?} instead of text/event-stream; check base_url",
+            truncate(content_type, 100)
+        ),
+    )
+}
+
 fn http_error(status: reqwest::StatusCode, body: &str) -> ModelError {
-    let kind = match status.as_u16() {
+    let mut kind = match status.as_u16() {
         401 | 403 => ModelErrorKind::Auth,
         408 => ModelErrorKind::Timeout,
         429 => ModelErrorKind::RateLimited,
@@ -316,12 +541,30 @@ fn http_error(status: reqwest::StatusCode, body: &str) -> ModelError {
         _ => ModelErrorKind::Protocol,
     };
     let detail = error_message(body).unwrap_or_default();
+    // 上下文管理模块按 token 判断；本模块按字节兜底。供应商报“上下文太长”时
+    // 归一为同一错误，调用方才会去压缩，而不是把它当普通协议错误重试。
+    if matches!(status.as_u16(), 400 | 413 | 422) && context_too_large(&detail) {
+        kind = ModelErrorKind::ContextTooLarge;
+    }
     let message = if detail.is_empty() {
         format!("provider returned {status}")
     } else {
         format!("provider returned {status}: {detail}")
     };
     ModelError::new(kind, message)
+}
+
+fn context_too_large(detail: &str) -> bool {
+    let text = detail.to_ascii_lowercase();
+    [
+        "context length",
+        "context window",
+        "too many tokens",
+        "prompt is too long",
+        "maximum context",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 fn error_message(body: &str) -> Option<String> {
@@ -347,7 +590,22 @@ fn truncate(text: &str, limit: usize) -> String {
 
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+    retry_after_value(value, Utc::now())
+}
+
+/// 支持 delta-seconds 与 IMF-fixdate 两种常见形式。其他格式退回指数退避。
+fn retry_after_value(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let when = NaiveDateTime::parse_from_str(value, "%a, %d %b %Y %H:%M:%S GMT").ok()?;
+    let when = Utc.from_utc_datetime(&when);
+    Some(
+        when.signed_duration_since(now)
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 fn default_provider() -> String {
@@ -356,4 +614,38 @@ fn default_provider() -> String {
 
 fn default_timeout_s() -> u64 {
     120
+}
+
+fn default_total_timeout_s() -> u64 {
+    300
+}
+
+fn default_max_request_body_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    #[test]
+    fn retry_after_parses_seconds_and_dates() {
+        let now = Utc::now();
+        assert_eq!(
+            retry_after_value("120", now),
+            Some(Duration::from_secs(120))
+        );
+
+        let future = now + ChronoDuration::seconds(30);
+        let value = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let parsed = retry_after_value(&value, now).expect("future date");
+        assert!(parsed >= Duration::from_secs(29), "{parsed:?}");
+        assert!(parsed <= Duration::from_secs(30), "{parsed:?}");
+
+        let past = now - ChronoDuration::seconds(30);
+        let value = past.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        assert_eq!(retry_after_value(&value, now), Some(Duration::ZERO));
+        assert_eq!(retry_after_value("not a date", now), None);
+    }
 }

@@ -2,6 +2,7 @@ use crate::{ExecClass, Lease, Message, ModelResponse, Observation, ToolCall, Tur
 use async_trait::async_trait;
 use serde_json::Value;
 use std::fmt;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// 模型调用失败的分类。调用方用它决定重试和 HTTP 状态码。
@@ -21,6 +22,8 @@ pub enum ModelErrorKind {
     Server,
     /// 请求无效或响应不符合协议。
     Protocol,
+    /// 请求体超过 `max_request_body_bytes`。调用方应先压缩上下文再重试。
+    ContextTooLarge,
     /// 调用被取消。
     Cancelled,
 }
@@ -32,6 +35,21 @@ impl ModelErrorKind {
             self,
             Self::RateLimited | Self::Network | Self::Incomplete | Self::Server
         )
+    }
+
+    /// 稳定的事件码。写入日志与脚本匹配，不随文案变化。
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::RateLimited => "rate_limited",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::Incomplete => "incomplete",
+            Self::Server => "server",
+            Self::Protocol => "protocol",
+            Self::ContextTooLarge => "context_too_large",
+            Self::Cancelled => "cancelled",
+        }
     }
 }
 
@@ -69,8 +87,10 @@ pub struct ToolSpec {
 /// 模型端口。实现方负责供应商协议、流式累积、重试与取消。
 #[async_trait]
 pub trait Model: Send + Sync {
+    /// `turn_id` 只用于诊断事件关联，不进入供应商请求体。
     async fn complete(
         &self,
+        turn_id: &str,
         messages: &[Message],
         tools: &[ToolSpec],
         cancel: &CancellationToken,
@@ -81,6 +101,10 @@ pub trait Model: Send + Sync {
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, String>;
+    /// 续租。租约已丢失或已被其他 owner 持有时返回 `Err`。
+    async fn renew(&self, lease: &Lease) -> Result<(), String>;
+    /// 租约有效期。调用方按它的三分之一续租。
+    fn lease_ttl(&self) -> Duration;
     async fn release(&self, lease: &Lease) -> Result<(), String>;
     async fn load(&self, turn: &str) -> Result<TurnState, String>;
     async fn freeze(&self, turn: &str, step: u32, response: &ModelResponse) -> Result<(), String>;
@@ -111,5 +135,41 @@ pub trait Toolbox: Send + Sync {
     /// 当前可用的工具声明，按名字排序。
     fn specs(&self) -> Vec<ToolSpec>;
     fn class_of(&self, call: &ToolCall) -> ExecClass;
+    /// 只接受可执行的调用。`ToolCall.invalid` 为 `Some` 时调用方应先写错误观察。
     async fn run(&self, call: ToolCall) -> Result<Value, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn error_codes_are_stable_and_unique() {
+        let kinds = [
+            ModelErrorKind::Auth,
+            ModelErrorKind::RateLimited,
+            ModelErrorKind::Timeout,
+            ModelErrorKind::Network,
+            ModelErrorKind::Incomplete,
+            ModelErrorKind::Server,
+            ModelErrorKind::Protocol,
+            ModelErrorKind::ContextTooLarge,
+            ModelErrorKind::Cancelled,
+        ];
+        let mut codes = BTreeSet::new();
+        for kind in kinds {
+            assert!(codes.insert(kind.code()), "duplicate code for {kind:?}");
+        }
+        assert_eq!(ModelErrorKind::RateLimited.code(), "rate_limited");
+        assert_eq!(ModelErrorKind::ContextTooLarge.code(), "context_too_large");
+    }
+
+    #[test]
+    fn only_recoverable_kinds_are_retryable() {
+        assert!(ModelErrorKind::RateLimited.retryable());
+        assert!(!ModelErrorKind::ContextTooLarge.retryable());
+        assert!(!ModelErrorKind::Protocol.retryable());
+        assert!(!ModelErrorKind::Cancelled.retryable());
+    }
 }

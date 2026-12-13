@@ -16,6 +16,7 @@ pub(crate) struct Wire {
     url: String,
     headers: Vec<(String, String)>,
     body: Value,
+    max_body_bytes: u64,
     state: State,
 }
 
@@ -31,6 +32,7 @@ impl Wire {
         system_prompt: &str,
         messages: &[Message],
         tools: &[ToolSpec],
+        max_body_bytes: u64,
     ) -> Result<Self, ModelError> {
         let url = protocol.endpoint(&settings.base_url);
         let mut headers = vec![("accept".to_owned(), "text/event-stream".to_owned())];
@@ -55,16 +57,36 @@ impl Wire {
             url,
             headers,
             body,
+            max_body_bytes,
             state,
         })
     }
 
     pub(crate) fn send(&self, http: &reqwest::Client) -> Result<reqwest::Request, ModelError> {
-        let mut builder = http.post(&self.url);
+        let body = serde_json::to_vec(&self.body).map_err(|error| {
+            ModelError::new(
+                ModelErrorKind::Protocol,
+                format!("cannot serialize the provider request: {error}"),
+            )
+        })?;
+        let size = body.len() as u64;
+        if size > self.max_body_bytes {
+            return Err(ModelError::new(
+                ModelErrorKind::ContextTooLarge,
+                format!(
+                    "request body is {size} bytes, limit is {} bytes",
+                    self.max_body_bytes
+                ),
+            ));
+        }
+
+        let mut builder = http
+            .post(&self.url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
-        builder.json(&self.body).build().map_err(|error| {
+        builder.body(body).build().map_err(|error| {
             ModelError::new(
                 ModelErrorKind::Protocol,
                 format!("cannot build the provider request; check base_url and api_key: {error}"),
@@ -98,6 +120,23 @@ pub(crate) fn incomplete() -> ModelError {
     )
 }
 
+/// 终止事件之后的统一校验。空回答既不是正常结果，也不是可交付的最终回答。
+pub(crate) fn done(response: ModelResponse) -> Result<Progress, ModelError> {
+    if response.text.trim().is_empty() && response.tool_calls.is_empty() {
+        if matches!(
+            response.stop_reason.as_deref(),
+            Some("content_filter" | "refusal")
+        ) {
+            return Err(protocol_error("provider filtered the response"));
+        }
+        return Err(ModelError::new(
+            ModelErrorKind::Incomplete,
+            "provider returned an empty response",
+        ));
+    }
+    Ok(Progress::Done(response))
+}
+
 pub(crate) fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Ok(value) => value.to_string(),
@@ -108,14 +147,15 @@ pub(crate) fn outcome_text(outcome: &Outcome) -> String {
 }
 
 /// 工具参数是模型流式拼出的 JSON 文本。空串按无参数处理。
-pub(crate) fn parse_arguments(raw: &str, name: &str) -> Result<Value, ModelError> {
+/// 解析失败不终止调用；原因随调用返回，Turn 会把它作为错误观察回灌给模型。
+pub(crate) fn parse_arguments(raw: &str, name: &str) -> Result<Value, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(Value::Object(Default::default()));
     }
     serde_json::from_str(raw).map_err(|error| {
-        protocol_error(format!(
-            "tool call {name:?} has invalid JSON arguments: {error}"
-        ))
+        format!(
+            "tool call {name:?} has invalid JSON arguments: {error}; retry the call with valid JSON"
+        )
     })
 }

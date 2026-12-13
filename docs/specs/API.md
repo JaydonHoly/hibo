@@ -156,11 +156,11 @@ data: {"v":1,"seq":17,"ts":"2026-12-13T00:00:01Z","type":"model.delta","data":{"
 | --- | --- |
 | `turn.started` | `{"turn_id":"...","session_id":"..."}` |
 | `model.delta` | `{"text":"..."}` |
-| `model.done` | `{"usage":{"input_tokens":0,"output_tokens":0}}`，字段可选 |
-| `tool.call` | `{"call_id":"...","name":"...","args":{...}}`，`args` 超过 8 KiB 时截断并标记 |
+| `model.done` | `{"usage":{"input_tokens":0,"output_tokens":0}}`，字段可选；来自供应商返回的 token 用量，未返回时省略 |
+| `tool.call` | `{"call_id":"...","name":"...","args":{...}}`，`args` 超过 8 KiB 时截断并标记；`invalid` 可选，表示参数解析失败，该调用不会执行 |
 | `tool.result` | `{"call_id":"...","ok":true,"preview":"..."}` |
 | `turn.done` | `{"text":"...","steps":3}` |
-| `turn.error` | `{"code":"model_error","message":"...","retryable":true}` |
+| `turn.error` | `{"code":"model_error","model_code":"context_too_large","message":"...","retryable":false}`，`model_code` 可选 |
 
 `turn.done` 与 `turn.error` 二者之一必定是最后一条事件。
 
@@ -182,6 +182,8 @@ data: {"v":1,"seq":17,"ts":"2026-12-13T00:00:01Z","type":"model.delta","data":{"
 | 504 | `model_timeout` | 供应商超时 |
 
 `retryable` 是服务端判断。客户端不得自行推断。
+
+`turn.error.model_code` 取值为模型错误码：`auth`、`rate_limited`、`timeout`、`network`、`incomplete`、`server`、`protocol`、`context_too_large`、`cancelled`。异步 turn 在返回 `202` 后才发生模型错误，错误通过 `turn.error` 送达，不再改变 HTTP 状态。若实现同步预检，`context_too_large` 用 `413`，`timeout` 用 `504`，其余模型错误用 `502`。
 
 ## 7. 幂等与重试
 

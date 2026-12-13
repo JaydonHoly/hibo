@@ -2,6 +2,9 @@
 
 use agent_core::{ModelError, ModelErrorKind};
 
+/// 单行上限。防止异常流在没有换行时无限占用内存。
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct SseEvent {
     pub event: String,
@@ -26,6 +29,9 @@ impl SseParser {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
         while let Some(index) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            if index > MAX_LINE_BYTES {
+                return Err(line_too_long());
+            }
             let mut line: Vec<u8> = self.buffer.drain(..=index).collect();
             line.pop();
             if line.last() == Some(&b'\r') {
@@ -38,6 +44,9 @@ impl SseParser {
                 )
             })?;
             self.line(&line, &mut events);
+        }
+        if self.buffer.len() > MAX_LINE_BYTES {
+            return Err(line_too_long());
         }
         Ok(events)
     }
@@ -77,6 +86,13 @@ impl SseParser {
     }
 }
 
+fn line_too_long() -> ModelError {
+    ModelError::new(
+        ModelErrorKind::Protocol,
+        format!("stream event line exceeds the {MAX_LINE_BYTES} byte limit"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +116,13 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn oversized_lines_are_rejected() {
+        let mut parser = SseParser::new();
+        let error = parser.push(&vec![b'a'; MAX_LINE_BYTES + 1]).unwrap_err();
+        assert_eq!(error.kind, ModelErrorKind::Protocol);
     }
 
     #[test]

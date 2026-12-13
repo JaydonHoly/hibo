@@ -8,6 +8,7 @@ use agent_tools::Registry;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,6 +45,7 @@ impl Scripted {
 impl Model for Scripted {
     async fn complete(
         &self,
+        _turn_id: &str,
         _messages: &[Message],
         tools: &[ToolSpec],
         _cancel: &CancellationToken,
@@ -63,6 +65,7 @@ struct Cancelling;
 impl Model for Cancelling {
     async fn complete(
         &self,
+        _turn_id: &str,
         _messages: &[Message],
         _tools: &[ToolSpec],
         _cancel: &CancellationToken,
@@ -71,6 +74,30 @@ impl Model for Cancelling {
             ModelErrorKind::Cancelled,
             "model call cancelled",
         ))
+    }
+}
+
+struct Slow {
+    delay: Duration,
+    response: ModelResponse,
+}
+
+#[async_trait]
+impl Model for Slow {
+    async fn complete(
+        &self,
+        _turn_id: &str,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+        cancel: &CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        tokio::select! {
+            _ = cancel.cancelled() => Err(ModelError::new(
+                ModelErrorKind::Cancelled,
+                "model call cancelled",
+            )),
+            _ = tokio::time::sleep(self.delay) => Ok(self.response.clone()),
+        }
     }
 }
 
@@ -126,6 +153,7 @@ fn call(id: &str, name: &str) -> ToolCall {
         id: id.to_owned(),
         name: name.to_owned(),
         args: json!({}),
+        invalid: None,
     }
 }
 
@@ -133,6 +161,8 @@ fn batch(calls: Vec<ToolCall>) -> ModelResponse {
     ModelResponse {
         text: String::new(),
         tool_calls: calls,
+        stop_reason: None,
+        usage: None,
     }
 }
 
@@ -140,6 +170,8 @@ fn answer(text: &str) -> ModelResponse {
     ModelResponse {
         text: text.to_owned(),
         tool_calls: Vec::new(),
+        stop_reason: None,
+        usage: None,
     }
 }
 
@@ -285,6 +317,55 @@ async fn tool_error_is_an_observation() {
 }
 
 #[tokio::test]
+async fn invalid_tool_arguments_are_fed_back_without_running_the_tool() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let invalid = ToolCall {
+        id: "c1".to_owned(),
+        name: "bad".to_owned(),
+        args: json!({}),
+        invalid: Some("tool call \"bad\" has invalid JSON arguments: expected value".to_owned()),
+    };
+    let model = Arc::new(Scripted::new(vec![
+        ModelResponse {
+            text: String::new(),
+            tool_calls: vec![invalid],
+            stop_reason: Some("tool_calls".to_owned()),
+            usage: None,
+        },
+        answer("fixed"),
+    ]));
+    let tool = Delayed::new("bad", 5, Ok(json!(1)));
+    let tools: Vec<Arc<dyn Tool>> = vec![tool.clone()];
+
+    run(&ctx("t1", "s1"), &runtime(store.clone(), model, tools))
+        .await
+        .unwrap();
+
+    assert_eq!(tool.runs(), 0, "invalid call must not run the tool");
+    let state = store.load("t1").await.unwrap();
+    assert!(
+        state.messages.iter().any(|message| matches!(
+            message,
+            Message::Assistant { tool_calls, .. } if tool_calls[0].invalid.is_some()
+        )),
+        "the invalid call must stay in the transcript for replay"
+    );
+    assert!(
+        state.messages.iter().any(|message| matches!(
+            message,
+            Message::Tool {
+                call_id,
+                outcome: Outcome::Err(reason),
+            } if call_id == "c1" && reason.contains("invalid JSON")
+        )),
+        "the model must receive the parse error"
+    );
+    assert_eq!(state.final_text.as_deref(), Some("fixed"));
+}
+
+#[tokio::test]
 async fn cancel_stops_the_turn() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
@@ -375,4 +456,65 @@ async fn resume_reuses_frozen_step_and_skips_done_calls() {
 
     let state = store.load("t1").await.unwrap();
     assert_eq!(state.final_text.as_deref(), Some("done"));
+}
+
+fn slow_store(tag: &str, ttl: Duration) -> (Arc<JsonlStore>, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "agent-runtime-heartbeat-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let store = Arc::new(JsonlStore::open_with_lease_ttl(&root, ttl).unwrap());
+    (store, root)
+}
+
+#[tokio::test]
+async fn heartbeat_keeps_the_lease_while_the_model_runs() {
+    let (store, _root) = slow_store("keep", Duration::from_millis(300));
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Slow {
+        delay: Duration::from_millis(700),
+        response: answer("done"),
+    });
+    let runtime = runtime(store.clone(), model, Vec::new());
+    let ctx = ctx("t1", "s1");
+    let handle = tokio::spawn(async move { run(&ctx, &runtime).await });
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        store.acquire("s1", "other").await.is_err(),
+        "heartbeat must keep the lease alive"
+    );
+
+    handle.await.unwrap().unwrap();
+    assert_eq!(
+        store.load("t1").await.unwrap().final_text.as_deref(),
+        Some("done")
+    );
+}
+
+#[tokio::test]
+async fn lease_loss_cancels_the_turn() {
+    let (store, root) = slow_store("lost", Duration::from_millis(200));
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Slow {
+        delay: Duration::from_millis(900),
+        response: answer("done"),
+    });
+    let runtime = runtime(store.clone(), model, Vec::new());
+    let ctx = ctx("t1", "s1");
+    let handle = tokio::spawn(async move { run(&ctx, &runtime).await });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs::write(
+        root.join("leases").join("s1.lease"),
+        serde_json::to_string(&json!({ "owner": "other", "expires_at": u64::MAX })).unwrap(),
+    )
+    .unwrap();
+
+    let outcome = handle.await.unwrap();
+    assert!(matches!(outcome, Err(TurnError::Busy(_))), "{outcome:?}");
+    assert!(store.load("t1").await.unwrap().final_text.is_none());
 }

@@ -1,9 +1,9 @@
 //! OpenAI Chat Completions 协议。DeepSeek、Ollama、vLLM 等兼容端点共用。
 
-use super::{incomplete, outcome_text, parse_arguments, protocol_error, Progress};
+use super::{done, incomplete, outcome_text, parse_arguments, protocol_error, Progress};
 use crate::sse::SseEvent;
 use crate::ModelSettings;
-use agent_core::{Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec};
+use agent_core::{Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec, Usage};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -90,6 +90,8 @@ pub(crate) struct Accumulator {
     text: String,
     calls: BTreeMap<usize, PartialCall>,
     finished: bool,
+    stop_reason: Option<String>,
+    usage: Option<Usage>,
 }
 
 #[derive(Default)]
@@ -105,6 +107,8 @@ impl Accumulator {
             text: String::new(),
             calls: BTreeMap::new(),
             finished: false,
+            stop_reason: None,
+            usage: None,
         }
     }
 
@@ -114,7 +118,7 @@ impl Accumulator {
             return Ok(Progress::Continue);
         }
         if data == "[DONE]" {
-            return self.build().map(Progress::Done);
+            return done(self.build()?);
         }
         let value: Value = serde_json::from_str(data)
             .map_err(|error| protocol_error(format!("invalid stream event: {error}")))?;
@@ -123,10 +127,10 @@ impl Accumulator {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("provider returned an error");
-            return Err(ModelError::new(
-                ModelErrorKind::Protocol,
-                message.to_owned(),
-            ));
+            return Err(ModelError::new(error_kind(error), message.to_owned()));
+        }
+        if let Some(usage) = openai_usage(&value) {
+            self.usage = Some(usage);
         }
         let Some(choice) = value.get("choices").and_then(|choices| choices.get(0)) else {
             return Ok(Progress::Continue);
@@ -153,11 +157,14 @@ impl Accumulator {
                 }
             }
         }
-        if choice
+        if let Some(reason) = choice
             .get("finish_reason")
-            .is_some_and(|reason| !reason.is_null())
+            .filter(|reason| !reason.is_null())
         {
             self.finished = true;
+            if let Some(reason) = reason.as_str() {
+                self.stop_reason = Some(reason.to_owned());
+            }
         }
         Ok(Progress::Continue)
     }
@@ -166,7 +173,7 @@ impl Accumulator {
         if !self.finished {
             return Err(incomplete());
         }
-        self.build().map(Progress::Done)
+        done(self.build()?)
     }
 
     fn build(&mut self) -> Result<ModelResponse, ModelError> {
@@ -183,12 +190,72 @@ impl Accumulator {
             if id.is_empty() {
                 return Err(protocol_error("provider sent a tool call without an id"));
             }
-            let args = parse_arguments(&arguments, &name)?;
-            tool_calls.push(ToolCall { id, name, args });
+            let (args, invalid) = match parse_arguments(&arguments, &name) {
+                Ok(args) => (args, None),
+                Err(reason) => (Value::Object(Default::default()), Some(reason)),
+            };
+            tool_calls.push(ToolCall {
+                id,
+                name,
+                args,
+                invalid,
+            });
         }
         Ok(ModelResponse {
             text: std::mem::take(&mut self.text),
             tool_calls,
+            stop_reason: self.stop_reason.take(),
+            usage: self.usage.take(),
         })
+    }
+}
+
+/// OpenAI Chat Completions 用 `prompt_tokens` / `completion_tokens`；
+/// 部分兼容端点用 `input_tokens` / `output_tokens`。
+fn openai_usage(value: &Value) -> Option<Usage> {
+    let usage = value.get("usage")?;
+    let input = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+    })
+}
+
+fn error_kind(error: &Value) -> ModelErrorKind {
+    let kind = error
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let text = format!("{kind} {code}").to_ascii_lowercase();
+    if text.contains("rate_limit") || text.contains("too_many_requests") {
+        ModelErrorKind::RateLimited
+    } else if text.contains("authentication")
+        || text.contains("permission")
+        || text.contains("invalid_api_key")
+    {
+        ModelErrorKind::Auth
+    } else if text.contains("overloaded")
+        || text.contains("server_error")
+        || text.contains("api_error")
+    {
+        ModelErrorKind::Server
+    } else if text.contains("timeout") {
+        ModelErrorKind::Timeout
+    } else {
+        ModelErrorKind::Protocol
     }
 }
