@@ -6,7 +6,10 @@
 //! 错误文本不包含配置原文；api_key 值在错误文本中脱敏。
 
 use agent_core::Limits;
-use agent_model::{is_thinking_level, ModelCompat, ModelSettings, Protocol};
+use agent_model::{
+    is_thinking_level, AnthropicThinking, MaxTokensField, ModelSettings, Protocol,
+    DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_THINKING_BUDGET,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -656,30 +659,34 @@ impl Config {
                         "pick a supported thinking level",
                     ));
                 }
-                if !model.reasoning {
-                    return Err(self.error(
-                        "CONFIG_FIELD",
-                        &format!("model.{name}.thinking"),
-                        "thinking requires reasoning = true",
-                        "set reasoning = true for a thinking model",
-                    ));
+                if level != "off" {
+                    if !model.reasoning {
+                        return Err(self.error(
+                            "CONFIG_FIELD",
+                            &format!("model.{name}.thinking"),
+                            "thinking requires reasoning = true",
+                            "set reasoning = true for a thinking model",
+                        ));
+                    }
+                    if model.provider == "anthropic" {
+                        if model.compat.thinking_format.is_some() {
+                            return Err(self.error(
+                                "CONFIG_FIELD",
+                                &format!("model.{name}.compat.thinking_format"),
+                                "thinking_format is only for openai-compatible",
+                                "remove compat.thinking_format for Anthropic models",
+                            ));
+                        }
+                        validate_anthropic_thinking_config(self, name, model, level)?;
+                    } else if model.compat.thinking_format.is_none() {
+                        return Err(self.error(
+                            "CONFIG_FIELD",
+                            &format!("model.{name}.compat.thinking_format"),
+                            "thinking requires compat.thinking_format",
+                            "set compat.thinking_format to openai, deepseek, qwen, or zai",
+                        ));
+                    }
                 }
-                if model.compat.thinking_format.is_none() {
-                    return Err(self.error(
-                        "CONFIG_FIELD",
-                        &format!("model.{name}.compat.thinking_format"),
-                        "thinking requires compat.thinking_format",
-                        "set compat.thinking_format to openai, deepseek, qwen, or zai",
-                    ));
-                }
-            }
-            if model.reasoning && model.provider == "anthropic" {
-                return Err(self.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.reasoning"),
-                    "reasoning is not supported for the anthropic protocol yet",
-                    "use provider = \"openai-compatible\" for thinking models",
-                ));
             }
             if model.compat.requires_reasoning_content && !model.reasoning {
                 return Err(self.error(
@@ -689,12 +696,40 @@ impl Config {
                     "set reasoning = true or remove the compat flag",
                 ));
             }
-            if model.provider == "anthropic" && model.compat != ModelCompat::default() {
+            if model.provider == "anthropic" {
+                if model.compat.requires_reasoning_content
+                    || model.compat.requires_non_null_assistant_content
+                    || model.compat.supports_usage_in_streaming
+                    || model.compat.thinking_format.is_some()
+                    || model.compat.max_tokens_field != MaxTokensField::MaxTokens
+                    || !model.compat.supports_finish_reason
+                {
+                    return Err(self.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.compat"),
+                        "this compat field is only for openai-compatible",
+                        "remove the OpenAI-only compat fields for Anthropic models",
+                    ));
+                }
+                if model.compat.anthropic_thinking == AnthropicThinking::Adaptive
+                    && !model.compat.thinking_budget_map.is_empty()
+                {
+                    return Err(self.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.compat.thinking_budget_map"),
+                        "thinking_budget_map is only for budget thinking",
+                        "remove the budget map or set anthropic_thinking = \"budget\"",
+                    ));
+                }
+                validate_thinking_budget_map(self, name, model)?;
+            } else if model.compat.anthropic_thinking != AnthropicThinking::Budget
+                || !model.compat.thinking_budget_map.is_empty()
+            {
                 return Err(self.error(
                     "CONFIG_FIELD",
-                    &format!("model.{name}.compat"),
-                    "compat is only supported for openai-compatible",
-                    "remove [model.<name>.compat] for Anthropic models",
+                    &format!("model.{name}.compat.anthropic_thinking"),
+                    "anthropic_thinking fields are only for Anthropic models",
+                    "remove them for openai-compatible models",
                 ));
             }
             for level in model.compat.reasoning_effort_map.keys() {
@@ -705,6 +740,22 @@ impl Config {
                         format!("reasoning_effort_map key {level:?} is not a thinking level"),
                         "use off, minimal, low, medium, high, xhigh, or max as keys",
                     ));
+                }
+            }
+            if model.provider == "anthropic"
+                && model.compat.anthropic_thinking == AnthropicThinking::Adaptive
+            {
+                for effort in model.compat.reasoning_effort_map.values() {
+                    if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                        return Err(self.error(
+                            "CONFIG_FIELD",
+                            &format!("model.{name}.compat.reasoning_effort_map"),
+                            format!(
+                                "adaptive thinking effort {effort:?} must be low, medium, high, xhigh, or max"
+                            ),
+                            "map thinking levels to a supported effort",
+                        ));
+                    }
                 }
             }
         }
@@ -949,6 +1000,105 @@ fn parse_port(value: &str) -> Result<u16, String> {
     value
         .parse::<u16>()
         .map_err(|_| "base_url port must be between 1 and 65535".to_owned())
+}
+
+fn validate_anthropic_thinking_config(
+    config: &Config,
+    name: &str,
+    model: &ModelSettings,
+    level: &str,
+) -> Result<(), ConfigError> {
+    if level == "off" {
+        return Ok(());
+    }
+    let max_tokens = model.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+    match model.compat.anthropic_thinking {
+        AnthropicThinking::Budget => {
+            let budget = model
+                .compat
+                .thinking_budget_map
+                .get(level)
+                .copied()
+                .ok_or_else(|| {
+                    config.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.compat.thinking_budget_map"),
+                        format!("no thinking budget configured for level {level:?}"),
+                        "add the level to compat.thinking_budget_map",
+                    )
+                })?;
+            if budget < MIN_THINKING_BUDGET {
+                return Err(config.error(
+                    "CONFIG_FIELD",
+                    &format!("model.{name}.compat.thinking_budget_map"),
+                    format!("thinking budget {budget} is below {MIN_THINKING_BUDGET}"),
+                    "raise the budget to at least 1024 tokens",
+                ));
+            }
+            if budget >= max_tokens {
+                return Err(config.error(
+                    "CONFIG_FIELD",
+                    &format!("model.{name}.compat.thinking_budget_map"),
+                    format!("thinking budget {budget} must be less than max_tokens {max_tokens}"),
+                    "raise max_tokens or lower the thinking budget",
+                ));
+            }
+        }
+        AnthropicThinking::Adaptive => {
+            let effort = model
+                .compat
+                .reasoning_effort_map
+                .get(level)
+                .map(String::as_str)
+                .unwrap_or(level);
+            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+                return Err(config.error(
+                    "CONFIG_FIELD",
+                    &format!("model.{name}.compat.reasoning_effort_map"),
+                    format!(
+                        "adaptive thinking level {level:?} needs an effort mapping to low, medium, high, xhigh, or max"
+                    ),
+                    "map the level to a supported effort",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_thinking_budget_map(
+    config: &Config,
+    name: &str,
+    model: &ModelSettings,
+) -> Result<(), ConfigError> {
+    let max_tokens = model.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+    for (level, budget) in &model.compat.thinking_budget_map {
+        if !is_thinking_level(level) {
+            return Err(config.error(
+                "CONFIG_FIELD",
+                &format!("model.{name}.compat.thinking_budget_map"),
+                format!("thinking_budget_map key {level:?} is not a thinking level"),
+                "use off, minimal, low, medium, high, xhigh, or max as keys",
+            ));
+        }
+        if *budget < MIN_THINKING_BUDGET {
+            return Err(config.error(
+                "CONFIG_FIELD",
+                &format!("model.{name}.compat.thinking_budget_map"),
+                format!("thinking budget {budget} is below {MIN_THINKING_BUDGET}"),
+                "raise the budget to at least 1024 tokens",
+            ));
+        }
+        if *budget >= max_tokens {
+            return Err(config.error(
+                "CONFIG_FIELD",
+                &format!("model.{name}.compat.thinking_budget_map"),
+                format!("thinking budget {budget} must be less than max_tokens {max_tokens}"),
+                "raise max_tokens or lower the thinking budget",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 创建 home 目录。新目录在 Unix 设为 0700。已存在的目录不改权限。

@@ -28,13 +28,29 @@ pub struct ToolCall {
     pub invalid: Option<String>,
 }
 
+/// Anthropic extended thinking 的内容块。回放时必须保持顺序和 signature。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThinkingBlock {
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    #[serde(rename = "redacted_thinking")]
+    Redacted {
+        data: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     User(String),
     Assistant {
         text: String,
-        /// 供应商返回的思维内容。DeepSeek 在带 `tools` 的请求中要求把它回传。
+        /// OpenAI 兼容的 `reasoning_content`。DeepSeek 在带 `tools` 的请求中要求把它回传。
         reasoning: Option<String>,
+        /// Anthropic extended thinking 块，按原始顺序回放。
+        thinking: Vec<ThinkingBlock>,
         tool_calls: Vec<ToolCall>,
     },
     Tool {
@@ -65,6 +81,9 @@ pub struct ModelResponse {
     /// 带 `tools` 的请求需要随 assistant 消息回传。
     #[serde(default)]
     pub reasoning: Option<String>,
+    /// Anthropic extended thinking 块，按原始顺序回放。
+    #[serde(default)]
+    pub thinking: Vec<ThinkingBlock>,
     pub tool_calls: Vec<ToolCall>,
     /// 供应商的原始结束原因：OpenAI 的 `finish_reason`，Anthropic 的 `stop_reason`。
     /// `length` / `max_tokens` 表示回答被截断；`content_filter` / `refusal` 表示被过滤。

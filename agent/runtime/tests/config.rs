@@ -1018,8 +1018,26 @@ max_tokens = 1000001
 }
 
 #[test]
-fn anthropic_reasoning_is_rejected() {
-    let error = parse(
+fn thinking_off_does_not_require_reasoning() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+thinking = "off"
+"#,
+        "thinking-off",
+    )
+    .unwrap();
+    assert_eq!(config.model().thinking.as_deref(), Some("off"));
+}
+
+#[test]
+fn anthropic_reasoning_is_accepted() {
+    let config = parse(
         r#"
 [agent]
 model = "m"
@@ -1032,9 +1050,96 @@ reasoning = true
 "#,
         "anthropic-reasoning",
     )
+    .unwrap();
+    assert!(config.model().reasoning);
+}
+
+#[test]
+fn anthropic_thinking_budget_is_parsed() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude"
+reasoning = true
+thinking = "high"
+max_tokens = 16000
+
+[model.m.compat]
+anthropic_thinking = "budget"
+
+[model.m.compat.thinking_budget_map]
+high = 8192
+"#,
+        "anthropic-thinking",
+    )
+    .unwrap();
+    assert_eq!(
+        config.model().compat.thinking_budget_map.get("high"),
+        Some(&8192)
+    );
+}
+
+#[test]
+fn anthropic_adaptive_thinking_uses_the_effort_map() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude"
+reasoning = true
+thinking = "xhigh"
+max_tokens = 16000
+
+[model.m.compat]
+anthropic_thinking = "adaptive"
+
+[model.m.compat.reasoning_effort_map]
+xhigh = "max"
+"#,
+        "anthropic-adaptive",
+    )
+    .unwrap();
+    assert_eq!(
+        config.model().compat.reasoning_effort_map.get("xhigh"),
+        Some(&"max".to_owned())
+    );
+}
+
+#[test]
+fn anthropic_thinking_budget_must_fit_max_tokens() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude"
+reasoning = true
+thinking = "high"
+max_tokens = 8192
+
+[model.m.compat]
+anthropic_thinking = "budget"
+
+[model.m.compat.thinking_budget_map]
+high = 8192
+"#,
+        "anthropic-thinking-budget",
+    )
     .unwrap_err();
     assert_eq!(error.code(), "CONFIG_FIELD");
-    assert_eq!(error.field(), Some("model.m.reasoning"));
+    assert_eq!(error.field(), Some("model.m.compat.thinking_budget_map"));
 }
 
 #[test]

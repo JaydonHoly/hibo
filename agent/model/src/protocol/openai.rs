@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 pub(crate) fn body(
     settings: &ModelSettings,
+    thinking: Option<&str>,
     system_prompt: &str,
     messages: &[Message],
     tools: &[ToolSpec],
@@ -38,7 +39,7 @@ pub(crate) fn body(
             json!({ "include_usage": true }),
         );
     }
-    apply_thinking(&mut body, settings);
+    apply_thinking(&mut body, settings, thinking);
     if !tools.is_empty() {
         body.insert(
             "tools".to_owned(),
@@ -63,8 +64,8 @@ pub(crate) fn body(
 }
 
 /// thinking 参数按供应商的 wire 形式写入请求体。
-fn apply_thinking(body: &mut Map<String, Value>, settings: &ModelSettings) {
-    let Some(level) = settings.thinking.as_deref() else {
+fn apply_thinking(body: &mut Map<String, Value>, settings: &ModelSettings, thinking: Option<&str>) {
+    let Some(level) = thinking else {
         return;
     };
     let Some(format) = settings.compat.thinking_format else {
@@ -115,6 +116,7 @@ fn message_value(message: &Message, settings: &ModelSettings) -> Result<Value, M
         Message::Assistant {
             text,
             reasoning,
+            thinking: _,
             tool_calls,
         } => {
             let content = if text.is_empty() {
@@ -294,6 +296,7 @@ impl Accumulator {
         Ok(ModelResponse {
             text: std::mem::take(&mut self.text),
             reasoning,
+            thinking: Vec::new(),
             tool_calls,
             stop_reason: self.stop_reason.take(),
             usage: self.usage.take(),

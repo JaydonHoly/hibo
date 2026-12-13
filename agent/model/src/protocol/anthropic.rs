@@ -2,26 +2,26 @@
 
 use super::{done, incomplete, outcome_text, parse_arguments, protocol_error, Progress};
 use crate::sse::SseEvent;
-use crate::ModelSettings;
+use crate::{AnthropicThinking, ModelSettings, DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_THINKING_BUDGET};
 use agent_core::{
-    Message, ModelError, ModelErrorKind, ModelResponse, Outcome, ToolCall, ToolSpec, Usage,
+    Message, ModelError, ModelErrorKind, ModelResponse, Outcome, ThinkingBlock, ToolCall, ToolSpec,
+    Usage,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// Messages 协议要求 max_tokens。配置没有该项，取一个能覆盖普通回答的值。
-const MAX_TOKENS: u64 = 8192;
-
 pub(crate) fn body(
     settings: &ModelSettings,
+    thinking: Option<&str>,
     system_prompt: &str,
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Result<Value, ModelError> {
+    let max_tokens = settings.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
     let mut body = json!({
         "model": settings.model,
-        "max_tokens": settings.max_tokens.unwrap_or(MAX_TOKENS),
-        "messages": messages_value(messages)?,
+        "max_tokens": max_tokens,
+        "messages": messages_value(messages, thinking)?,
         "stream": true,
     });
     if !system_prompt.is_empty() {
@@ -41,10 +41,64 @@ pub(crate) fn body(
                 .collect(),
         );
     }
+    if let Some(level) = thinking {
+        apply_thinking(&mut body, settings, level, max_tokens)?;
+    }
     Ok(body)
 }
 
-fn messages_value(messages: &[Message]) -> Result<Vec<Value>, ModelError> {
+fn apply_thinking(
+    body: &mut Value,
+    settings: &ModelSettings,
+    level: &str,
+    max_tokens: u64,
+) -> Result<(), ModelError> {
+    if level == "off" {
+        return Ok(());
+    }
+    match settings.compat.anthropic_thinking {
+        AnthropicThinking::Budget => {
+            let budget = settings
+                .compat
+                .thinking_budget_map
+                .get(level)
+                .copied()
+                .ok_or_else(|| {
+                    protocol_error(format!("no thinking budget configured for level {level:?}"))
+                })?;
+            if budget < MIN_THINKING_BUDGET {
+                return Err(protocol_error(format!(
+                    "thinking budget {budget} is below {MIN_THINKING_BUDGET}"
+                )));
+            }
+            if budget >= max_tokens {
+                return Err(protocol_error(format!(
+                    "thinking budget {budget} must be less than max_tokens {max_tokens}"
+                )));
+            }
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+        }
+        AnthropicThinking::Adaptive => {
+            let effort = settings
+                .compat
+                .reasoning_effort_map
+                .get(level)
+                .cloned()
+                .unwrap_or_else(|| level.to_owned());
+            if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                return Err(protocol_error(format!(
+                    "adaptive thinking level {level:?} needs an effort mapping to low, medium, high, xhigh, or max"
+                )));
+            }
+            body["thinking"] = json!({ "type": "adaptive" });
+            body["output_config"] = json!({ "effort": effort });
+        }
+    }
+    Ok(())
+}
+
+fn messages_value(messages: &[Message], thinking: Option<&str>) -> Result<Vec<Value>, ModelError> {
+    let replay_thinking = thinking.is_some_and(|level| level != "off");
     let mut out = Vec::with_capacity(messages.len());
     for message in messages {
         match message {
@@ -53,9 +107,30 @@ fn messages_value(messages: &[Message]) -> Result<Vec<Value>, ModelError> {
                 "content": [{ "type": "text", "text": text }],
             })),
             Message::Assistant {
-                text, tool_calls, ..
+                text,
+                thinking: blocks,
+                tool_calls,
+                ..
             } => {
-                let mut content = Vec::with_capacity(tool_calls.len() + 1);
+                let mut content = Vec::with_capacity(blocks.len() + tool_calls.len() + 1);
+                if replay_thinking {
+                    for block in blocks {
+                        match block {
+                            ThinkingBlock::Thinking {
+                                thinking,
+                                signature,
+                            } => content.push(json!({
+                                "type": "thinking",
+                                "thinking": thinking,
+                                "signature": signature,
+                            })),
+                            ThinkingBlock::Redacted { data } => content.push(json!({
+                                "type": "redacted_thinking",
+                                "data": data,
+                            })),
+                        }
+                    }
+                }
                 if !text.is_empty() {
                     content.push(json!({ "type": "text", "text": text }));
                 }
@@ -105,11 +180,17 @@ fn push_tool_result(out: &mut Vec<Value>, block: Value) {
 }
 
 pub(crate) struct Accumulator {
-    text: String,
-    calls: BTreeMap<usize, PartialCall>,
+    blocks: BTreeMap<usize, Block>,
     finished: bool,
     stop_reason: Option<String>,
     usage: Option<Usage>,
+}
+
+enum Block {
+    Text(String),
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+    ToolUse(PartialCall),
 }
 
 struct PartialCall {
@@ -121,8 +202,7 @@ struct PartialCall {
 impl Accumulator {
     pub(crate) fn new() -> Self {
         Self {
-            text: String::new(),
-            calls: BTreeMap::new(),
+            blocks: BTreeMap::new(),
             finished: false,
             stop_reason: None,
             usage: None,
@@ -151,15 +231,45 @@ impl Accumulator {
                 let block = value
                     .get("content_block")
                     .ok_or_else(|| protocol_error("content block start has no block"))?;
-                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    self.calls.insert(
-                        index,
-                        PartialCall {
-                            id: string_or_empty(block.get("id")).to_owned(),
-                            name: string_or_empty(block.get("name")).to_owned(),
-                            arguments: String::new(),
-                        },
-                    );
+                match block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
+                    "text" => {
+                        self.blocks.insert(
+                            index,
+                            Block::Text(string_or_empty(block.get("text")).to_owned()),
+                        );
+                    }
+                    "thinking" => {
+                        self.blocks.insert(
+                            index,
+                            Block::Thinking {
+                                thinking: string_or_empty(block.get("thinking")).to_owned(),
+                                signature: string_or_empty(block.get("signature")).to_owned(),
+                            },
+                        );
+                    }
+                    "redacted_thinking" => {
+                        self.blocks.insert(
+                            index,
+                            Block::Redacted {
+                                data: string_or_empty(block.get("data")).to_owned(),
+                            },
+                        );
+                    }
+                    "tool_use" => {
+                        self.blocks.insert(
+                            index,
+                            Block::ToolUse(PartialCall {
+                                id: string_or_empty(block.get("id")).to_owned(),
+                                name: string_or_empty(block.get("name")).to_owned(),
+                                arguments: String::new(),
+                            }),
+                        );
+                    }
+                    _ => {}
                 }
             }
             "content_block_delta" => {
@@ -167,17 +277,40 @@ impl Accumulator {
                 let Some(delta) = value.get("delta") else {
                     return Err(protocol_error("content block delta has no delta"));
                 };
+                let block = self
+                    .blocks
+                    .get_mut(&index)
+                    .ok_or_else(|| protocol_error("content block delta without a block"))?;
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
-                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                            self.text.push_str(text);
+                        let Block::Text(text) = block else {
+                            return Err(protocol_error("text delta on a non-text block"));
+                        };
+                        if let Some(chunk) = delta.get("text").and_then(Value::as_str) {
+                            text.push_str(chunk);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        let Block::Thinking { thinking, .. } = block else {
+                            return Err(protocol_error("thinking delta on a non-thinking block"));
+                        };
+                        if let Some(chunk) = delta.get("thinking").and_then(Value::as_str) {
+                            thinking.push_str(chunk);
+                        }
+                    }
+                    Some("signature_delta") => {
+                        let Block::Thinking { signature, .. } = block else {
+                            return Err(protocol_error("signature delta on a non-thinking block"));
+                        };
+                        if let Some(chunk) = delta.get("signature").and_then(Value::as_str) {
+                            signature.push_str(chunk);
                         }
                     }
                     Some("input_json_delta") => {
+                        let Block::ToolUse(call) = block else {
+                            return Err(protocol_error("tool argument delta on a non-tool block"));
+                        };
                         if let Some(chunk) = delta.get("partial_json").and_then(Value::as_str) {
-                            let call = self.calls.get_mut(&index).ok_or_else(|| {
-                                protocol_error("tool argument delta without a tool call")
-                            })?;
                             call.arguments.push_str(chunk);
                         }
                     }
@@ -220,33 +353,59 @@ impl Accumulator {
     }
 
     fn build(&mut self) -> Result<ModelResponse, ModelError> {
-        let mut tool_calls = Vec::with_capacity(self.calls.len());
-        for (_, call) in std::mem::take(&mut self.calls) {
-            let PartialCall {
-                id,
-                name,
-                arguments,
-            } = call;
-            if name.is_empty() {
-                return Err(protocol_error("provider sent a tool call without a name"));
+        let mut text = String::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        for (_, block) in std::mem::take(&mut self.blocks) {
+            match block {
+                Block::Text(chunk) => text.push_str(&chunk),
+                Block::Thinking {
+                    thinking: content,
+                    signature,
+                } => {
+                    if signature.is_empty() {
+                        return Err(protocol_error("thinking block has no signature"));
+                    }
+                    thinking.push(ThinkingBlock::Thinking {
+                        thinking: content,
+                        signature,
+                    });
+                }
+                Block::Redacted { data } => {
+                    if data.is_empty() {
+                        return Err(protocol_error("redacted thinking block has no data"));
+                    }
+                    thinking.push(ThinkingBlock::Redacted { data });
+                }
+                Block::ToolUse(call) => {
+                    let PartialCall {
+                        id,
+                        name,
+                        arguments,
+                    } = call;
+                    if name.is_empty() {
+                        return Err(protocol_error("provider sent a tool call without a name"));
+                    }
+                    if id.is_empty() {
+                        return Err(protocol_error("provider sent a tool call without an id"));
+                    }
+                    let (args, invalid) = match parse_arguments(&arguments, &name) {
+                        Ok(args) => (args, None),
+                        Err(reason) => (Value::Object(Default::default()), Some(reason)),
+                    };
+                    tool_calls.push(ToolCall {
+                        id,
+                        name,
+                        args,
+                        invalid,
+                    });
+                }
             }
-            if id.is_empty() {
-                return Err(protocol_error("provider sent a tool call without an id"));
-            }
-            let (args, invalid) = match parse_arguments(&arguments, &name) {
-                Ok(args) => (args, None),
-                Err(reason) => (Value::Object(Default::default()), Some(reason)),
-            };
-            tool_calls.push(ToolCall {
-                id,
-                name,
-                args,
-                invalid,
-            });
         }
         Ok(ModelResponse {
-            text: std::mem::take(&mut self.text),
+            text,
             reasoning: None,
+            thinking,
             tool_calls,
             stop_reason: self.stop_reason.take(),
             usage: self.usage.take(),

@@ -1,8 +1,11 @@
 //! 模型客户端行为：两个协议、重试、超时与取消。
 
-use agent_core::{Message, Model, ModelErrorKind, Outcome, ToolCall, ToolSpec, Usage};
+use agent_core::{
+    Message, Model, ModelErrorKind, Outcome, ThinkingBlock, ToolCall, ToolSpec, Usage,
+};
 use agent_model::{
-    Client, MaxTokensField, ModelSettings, Protocol, ThinkingFormat, DEFAULT_SYSTEM_PROMPT,
+    AnthropicThinking, Client, MaxTokensField, ModelSettings, Protocol, ThinkingFormat,
+    DEFAULT_SYSTEM_PROMPT,
 };
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -230,6 +233,7 @@ fn messages() -> Vec<Message> {
         Message::Assistant {
             text: String::new(),
             reasoning: None,
+            thinking: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "call_1".to_owned(),
                 name: "echo".to_owned(),
@@ -286,7 +290,7 @@ async fn openai_compatible_maps_the_transcript_and_streams_tool_calls() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &messages(), &tools(), &CancellationToken::new())
+        .complete("t1", None, &messages(), &tools(), &CancellationToken::new())
         .await
         .unwrap();
 
@@ -378,6 +382,7 @@ async fn anthropic_maps_the_transcript_and_merges_tool_results() {
         Message::Assistant {
             text: "working".to_owned(),
             reasoning: None,
+            thinking: Vec::new(),
             tool_calls: vec![
                 ToolCall {
                     id: "call_1".to_owned(),
@@ -404,7 +409,7 @@ async fn anthropic_maps_the_transcript_and_merges_tool_results() {
     ];
 
     let response = client
-        .complete("t1", &transcript, &tools(), &CancellationToken::new())
+        .complete("t1", None, &transcript, &tools(), &CancellationToken::new())
         .await
         .unwrap();
 
@@ -463,7 +468,7 @@ async fn rate_limits_are_retried() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -485,7 +490,7 @@ async fn auth_errors_are_not_retried() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -508,7 +513,7 @@ async fn raw_error_bodies_are_not_echoed() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -526,7 +531,7 @@ async fn stream_error_messages_are_redacted() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -546,7 +551,7 @@ async fn incomplete_streams_are_retried() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -562,7 +567,7 @@ async fn a_silent_provider_times_out_without_retrying() {
 
     let client = Client::new(settings, None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -581,7 +586,7 @@ async fn cancelling_the_token_aborts_the_call() {
         let cancel = cancel.clone();
         tokio::spawn(async move {
             client
-                .complete("t1", &[], &[], &cancel)
+                .complete("t1", None, &[], &[], &cancel)
                 .await
                 .map_err(|error| error.kind)
         })
@@ -627,7 +632,7 @@ async fn call_total_timeout_bounds_a_slow_stream() {
 
     let client = Client::new(settings, None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -651,7 +656,7 @@ async fn retries_share_the_total_budget() {
 
     let client = Client::new(settings, None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -669,7 +674,7 @@ async fn malformed_tool_arguments_are_returned_for_feedback() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &messages(), &tools(), &CancellationToken::new())
+        .complete("t1", None, &messages(), &tools(), &CancellationToken::new())
         .await
         .unwrap();
 
@@ -695,6 +700,7 @@ async fn invalid_tool_calls_are_replayed_with_empty_arguments() {
         Message::Assistant {
             text: String::new(),
             reasoning: None,
+            thinking: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "c1".to_owned(),
                 name: "echo".to_owned(),
@@ -710,7 +716,7 @@ async fn invalid_tool_calls_are_replayed_with_empty_arguments() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     client
-        .complete("t1", &transcript, &tools(), &CancellationToken::new())
+        .complete("t1", None, &transcript, &tools(), &CancellationToken::new())
         .await
         .unwrap();
 
@@ -739,7 +745,7 @@ async fn empty_responses_are_retried_then_fail() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -755,7 +761,7 @@ async fn filtered_responses_are_not_retried() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -776,7 +782,7 @@ async fn openai_stream_rate_limits_are_retried() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -793,7 +799,7 @@ async fn openai_stream_auth_errors_are_not_retried() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -807,7 +813,7 @@ async fn non_sse_success_responses_are_protocol_errors() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -826,7 +832,7 @@ async fn request_bodies_over_the_limit_are_rejected_before_sending() {
     let client = Client::new(settings, None).unwrap();
     let messages = vec![Message::User("x".repeat(4096))];
     let error = client
-        .complete("t1", &messages, &[], &CancellationToken::new())
+        .complete("t1", None, &messages, &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -848,7 +854,7 @@ async fn provider_context_length_errors_are_normalized() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let error = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap_err();
 
@@ -865,7 +871,7 @@ async fn openai_stop_reason_is_preserved() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -887,7 +893,7 @@ async fn openai_reasoning_content_is_preserved() {
     settings.reasoning = true;
     let client = Client::new(settings, None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -907,6 +913,7 @@ async fn assistant_reasoning_is_replayed() {
         Message::Assistant {
             text: String::new(),
             reasoning: Some("plan".to_owned()),
+            thinking: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "c1".to_owned(),
                 name: "echo".to_owned(),
@@ -925,7 +932,7 @@ async fn assistant_reasoning_is_replayed() {
     settings.compat.requires_reasoning_content = true;
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &transcript, &tools(), &CancellationToken::new())
+        .complete("t1", None, &transcript, &tools(), &CancellationToken::new())
         .await
         .unwrap();
 
@@ -950,6 +957,7 @@ async fn assistant_reasoning_is_not_replayed_without_the_compat_flag() {
         Message::Assistant {
             text: String::new(),
             reasoning: Some("plan".to_owned()),
+            thinking: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "c1".to_owned(),
                 name: "echo".to_owned(),
@@ -963,7 +971,7 @@ async fn assistant_reasoning_is_not_replayed_without_the_compat_flag() {
     settings.reasoning = true;
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &transcript, &tools(), &CancellationToken::new())
+        .complete("t1", None, &transcript, &tools(), &CancellationToken::new())
         .await
         .unwrap();
 
@@ -992,7 +1000,7 @@ async fn deepseek_compat_writes_thinking_and_limits() {
 
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1019,13 +1027,14 @@ async fn requires_reasoning_content_writes_an_empty_field() {
         Message::Assistant {
             text: String::new(),
             reasoning: None,
+            thinking: Vec::new(),
             tool_calls: Vec::new(),
         },
     ];
 
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &transcript, &[], &CancellationToken::new())
+        .complete("t1", None, &transcript, &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1047,7 +1056,7 @@ async fn qwen_compat_writes_enable_thinking() {
 
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1068,7 +1077,7 @@ async fn zai_compat_writes_disabled_thinking() {
 
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1089,7 +1098,7 @@ async fn openai_compat_writes_reasoning_effort() {
 
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1109,7 +1118,7 @@ async fn max_completion_tokens_field_is_configurable() {
 
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1133,13 +1142,14 @@ async fn assistant_content_can_be_empty_instead_of_null() {
         Message::Assistant {
             text: String::new(),
             reasoning: None,
+            thinking: Vec::new(),
             tool_calls: Vec::new(),
         },
     ];
 
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &transcript, &[], &CancellationToken::new())
+        .complete("t1", None, &transcript, &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1158,7 +1168,7 @@ async fn stream_end_is_accepted_when_finish_reason_is_unsupported() {
 
     let client = Client::new(settings, None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1176,7 +1186,7 @@ async fn reasoning_is_ignored_when_the_model_does_not_declare_it() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1187,7 +1197,9 @@ async fn reasoning_is_ignored_when_the_model_does_not_declare_it() {
 #[tokio::test]
 async fn anthropic_max_tokens_is_configurable() {
     let stub = Stub::start(vec![Reply::sse(
-        "event: content_block_delta\n\
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+         event: content_block_delta\n\
          data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
          event: message_delta\n\
          data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
@@ -1200,7 +1212,7 @@ async fn anthropic_max_tokens_is_configurable() {
     settings.max_tokens = Some(4096);
     let client = Client::new(settings, None).unwrap();
     client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1218,7 +1230,7 @@ async fn openai_usage_is_preserved() {
 
     let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1236,6 +1248,8 @@ async fn anthropic_usage_is_preserved() {
     let stub = Stub::start(vec![Reply::sse(
         "event: message_start\n\
          data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n\
+         event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
          event: content_block_delta\n\
          data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
          event: message_delta\n\
@@ -1247,7 +1261,7 @@ async fn anthropic_usage_is_preserved() {
 
     let client = Client::new(settings(&stub, "anthropic"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
@@ -1276,10 +1290,278 @@ async fn anthropic_stop_reason_is_preserved() {
 
     let client = Client::new(settings(&stub, "anthropic"), None).unwrap();
     let response = client
-        .complete("t1", &[], &[], &CancellationToken::new())
+        .complete("t1", None, &[], &[], &CancellationToken::new())
         .await
         .unwrap();
 
     assert_eq!(response.text, "partial");
     assert_eq!(response.stop_reason.as_deref(), Some("max_tokens"));
+}
+
+fn anthropic_thinking_settings(stub: &Stub) -> ModelSettings {
+    let mut settings = settings(stub, "anthropic");
+    settings.reasoning = true;
+    settings.thinking = Some("high".to_owned());
+    settings.max_tokens = Some(16_000);
+    settings.compat.anthropic_thinking = AnthropicThinking::Budget;
+    settings
+        .compat
+        .thinking_budget_map
+        .insert("high".to_owned(), 8192);
+    settings
+}
+
+fn simple_anthropic_reply() -> Reply {
+    Reply::sse(
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )
+}
+
+#[tokio::test]
+async fn anthropic_thinking_blocks_are_preserved() {
+    let stub = Stub::start(vec![Reply::sse(
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n\
+         event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )])
+    .await;
+
+    let client = Client::new(anthropic_thinking_settings(&stub), None).unwrap();
+    let response = client
+        .complete("t1", None, &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "answer");
+    assert_eq!(
+        response.thinking,
+        vec![ThinkingBlock::Thinking {
+            thinking: "plan".to_owned(),
+            signature: "sig".to_owned(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_thinking_blocks_are_replayed_in_order() {
+    let stub = Stub::start(vec![simple_anthropic_reply()]).await;
+
+    let transcript = vec![
+        Message::User("hi".to_owned()),
+        Message::Assistant {
+            text: "answer".to_owned(),
+            reasoning: None,
+            thinking: vec![
+                ThinkingBlock::Redacted {
+                    data: "sealed".to_owned(),
+                },
+                ThinkingBlock::Thinking {
+                    thinking: "plan".to_owned(),
+                    signature: "sig".to_owned(),
+                },
+            ],
+            tool_calls: Vec::new(),
+        },
+    ];
+
+    let client = Client::new(anthropic_thinking_settings(&stub), None).unwrap();
+    client
+        .complete("t1", None, &transcript, &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let body = &stub.requests()[0].body;
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["thinking"]["budget_tokens"], 8192);
+    let content = &body["messages"][1]["content"];
+    assert_eq!(content[0]["type"], "redacted_thinking");
+    assert_eq!(content[0]["data"], "sealed");
+    assert_eq!(content[1]["type"], "thinking");
+    assert_eq!(content[1]["thinking"], "plan");
+    assert_eq!(content[1]["signature"], "sig");
+    assert_eq!(content[2]["type"], "text");
+    assert_eq!(content[2]["text"], "answer");
+}
+
+#[tokio::test]
+async fn anthropic_thinking_is_omitted_when_disabled() {
+    let stub = Stub::start(vec![simple_anthropic_reply()]).await;
+
+    let transcript = vec![
+        Message::User("hi".to_owned()),
+        Message::Assistant {
+            text: "answer".to_owned(),
+            reasoning: None,
+            thinking: vec![ThinkingBlock::Thinking {
+                thinking: "plan".to_owned(),
+                signature: "sig".to_owned(),
+            }],
+            tool_calls: Vec::new(),
+        },
+    ];
+
+    let client = Client::new(anthropic_thinking_settings(&stub), None).unwrap();
+    client
+        .complete(
+            "t1",
+            Some("off"),
+            &transcript,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let body = &stub.requests()[0].body;
+    assert!(body.get("thinking").is_none());
+    let content = &body["messages"][1]["content"];
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "answer");
+}
+
+#[tokio::test]
+async fn anthropic_runtime_thinking_level_changes_the_budget() {
+    let stub = Stub::start(vec![simple_anthropic_reply()]).await;
+
+    let mut settings = anthropic_thinking_settings(&stub);
+    settings
+        .compat
+        .thinking_budget_map
+        .insert("low".to_owned(), 2048);
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", Some("low"), &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(stub.requests()[0].body["thinking"]["budget_tokens"], 2048);
+}
+
+#[tokio::test]
+async fn anthropic_adaptive_thinking_writes_output_config() {
+    let stub = Stub::start(vec![simple_anthropic_reply()]).await;
+
+    let mut settings = settings(&stub, "anthropic");
+    settings.reasoning = true;
+    settings.thinking = Some("high".to_owned());
+    settings.max_tokens = Some(16_000);
+    settings.compat.anthropic_thinking = AnthropicThinking::Adaptive;
+    settings
+        .compat
+        .reasoning_effort_map
+        .insert("high".to_owned(), "max".to_owned());
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", None, &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let body = &stub.requests()[0].body;
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    assert_eq!(body["output_config"]["effort"], "max");
+}
+
+#[tokio::test]
+async fn runtime_thinking_level_overrides_the_model_default() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    settings.thinking = Some("low".to_owned());
+    settings.compat.thinking_format = Some(ThinkingFormat::Deepseek);
+    settings
+        .compat
+        .reasoning_effort_map
+        .insert("low".to_owned(), "low".to_owned());
+    settings
+        .compat
+        .reasoning_effort_map
+        .insert("high".to_owned(), "high".to_owned());
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", Some("high"), &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let body = &stub.requests()[0].body;
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn anthropic_thinking_without_a_signature_is_rejected() {
+    let stub = Stub::start(vec![Reply::sse(
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )])
+    .await;
+
+    let client = Client::new(anthropic_thinking_settings(&stub), None).unwrap();
+    let error = client
+        .complete("t1", None, &[], &[], &CancellationToken::new())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind, ModelErrorKind::Protocol);
+}
+
+#[tokio::test]
+async fn anthropic_redacted_thinking_blocks_are_preserved() {
+    let stub = Stub::start(vec![Reply::sse(
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"sealed\"}}\n\n\
+         event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )])
+    .await;
+
+    let client = Client::new(anthropic_thinking_settings(&stub), None).unwrap();
+    let response = client
+        .complete("t1", None, &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response.thinking,
+        vec![ThinkingBlock::Redacted {
+            data: "sealed".to_owned(),
+        }]
+    );
+    assert_eq!(response.text, "answer");
 }

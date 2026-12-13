@@ -22,6 +22,8 @@ pub struct TurnCtx {
     pub owner: String,
     pub cancel: CancellationToken,
     pub budget: Duration,
+    /// 覆盖模型默认 thinking 级别；`None` 用配置默认值。
+    pub thinking: Option<String>,
 }
 
 #[derive(Debug)]
@@ -130,7 +132,13 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 let specs = deps.tools.specs();
                 let response = deps
                     .model
-                    .complete(&ctx.turn, &state.messages, &specs, &ctx.cancel)
+                    .complete(
+                        &ctx.turn,
+                        ctx.thinking.as_deref(),
+                        &state.messages,
+                        &specs,
+                        &ctx.cancel,
+                    )
                     .await
                     .map_err(model_failure)?;
                 deps.store

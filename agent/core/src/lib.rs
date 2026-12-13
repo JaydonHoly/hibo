@@ -12,5 +12,6 @@ pub use executor::{Executor, KeyedLock, Limits};
 pub use ports::{Model, ModelError, ModelErrorKind, Store, Tool, ToolSpec, Toolbox};
 pub use turn::{run_turn, Deps, TurnCtx, TurnError};
 pub use types::{
-    ExecClass, Lease, Message, ModelResponse, Observation, Outcome, ToolCall, TurnState, Usage,
+    ExecClass, Lease, Message, ModelResponse, Observation, Outcome, ThinkingBlock, ToolCall,
+    TurnState, Usage,
 };

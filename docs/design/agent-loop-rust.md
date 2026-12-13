@@ -161,7 +161,13 @@ pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         // 2. 调模型，流式累积。取消归一为 TurnError::Cancelled，其余为 TurnError::Model。
         let response = deps
             .model
-            .complete(&ctx.turn, &messages, &deps.tools.specs(), &ctx.cancel)
+            .complete(
+                &ctx.turn,
+                ctx.thinking.as_deref(),
+                &messages,
+                &deps.tools.specs(),
+                &ctx.cancel,
+            )
             .await
             .map_err(model_failure)?;
 
@@ -194,7 +200,7 @@ pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 2. 先写 `tool_result`，再写 `observation`，同一事务。
 3. 每个 await 点都受 turn token 约束。
 
-`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、冻结重放、调用期间续租、租约丢失取消。模型端口带 `turn_id`，只用于诊断事件关联，不进入供应商请求体。
+`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、冻结重放、调用期间续租、租约丢失取消。模型端口带 `turn_id`，只用于诊断事件关联，不进入供应商请求体。`TurnCtx.thinking` 覆盖模型默认 thinking 级别；`None` 用配置默认值。
 
 ## 5. 前台扇出
 

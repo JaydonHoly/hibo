@@ -79,10 +79,12 @@ Turn 状态：`running`、`completed`、`failed`、`canceled`。
 提交一条用户消息，异步执行。请求：
 
 ```json
-{"text":"...","client_id":"b7f2..."}
+{"text":"...","client_id":"b7f2...","thinking":"high"}
 ```
 
 - `client_id` 是幂等键，由客户端为每次用户意图生成。同一 `(session_id, client_id)` 重复提交返回同一个 `turn_id`，不新建 turn。
+- `thinking` 可选，覆盖模型默认 thinking 级别。取值 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。省略时用 `config.toml` 的模型默认值；`off` 关闭。
+- `thinking` 不合法返回 `400`，错误码 `invalid_argument`。
 - 成功返回 `202`：`{"turn_id":"t_...","accepted_at":"..."}`。
 - 会话已有 running turn：`409`，错误码 `busy`，响应带 `turn_id`，客户端应改为订阅该 turn。
 - `text` 上限 256 KiB；请求体上限 1 MiB。

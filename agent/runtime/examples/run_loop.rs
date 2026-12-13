@@ -47,6 +47,7 @@ impl Model for Scripted {
     async fn complete(
         &self,
         _turn_id: &str,
+        _thinking: Option<&str>,
         messages: &[Message],
         _tools: &[ToolSpec],
         _cancel: &CancellationToken,
@@ -58,6 +59,7 @@ impl Model for Scripted {
             return Ok(ModelResponse {
                 text: String::new(),
                 reasoning: None,
+                thinking: Vec::new(),
                 tool_calls: vec![ToolCall {
                     id: "c1".to_owned(),
                     name: "echo".to_owned(),
@@ -79,6 +81,7 @@ impl Model for Scripted {
         Ok(ModelResponse {
             text: format!("received {last:?}"),
             reasoning: None,
+            thinking: Vec::new(),
             tool_calls: Vec::new(),
             stop_reason: None,
             usage: None,
@@ -119,6 +122,7 @@ async fn main() -> Result<(), TurnError> {
         owner: "demo".to_owned(),
         cancel: CancellationToken::new(),
         budget: Duration::from_secs(5),
+        thinking: None,
     };
 
     runtime.run_turn(&ctx).await?;

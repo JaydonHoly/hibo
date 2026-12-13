@@ -29,6 +29,7 @@ impl Wire {
     pub(crate) fn new(
         protocol: Protocol,
         settings: &ModelSettings,
+        thinking: Option<&str>,
         system_prompt: &str,
         messages: &[Message],
         tools: &[ToolSpec],
@@ -41,7 +42,7 @@ impl Wire {
                 if let Some(key) = &settings.api_key {
                     headers.push(("authorization".to_owned(), format!("Bearer {key}")));
                 }
-                let body = openai::body(settings, system_prompt, messages, tools)?;
+                let body = openai::body(settings, thinking, system_prompt, messages, tools)?;
                 (
                     body,
                     State::OpenAi(openai::Accumulator::new(
@@ -55,7 +56,7 @@ impl Wire {
                     headers.push(("x-api-key".to_owned(), key.clone()));
                 }
                 headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
-                let body = anthropic::body(settings, system_prompt, messages, tools)?;
+                let body = anthropic::body(settings, thinking, system_prompt, messages, tools)?;
                 (body, State::Anthropic(anthropic::Accumulator::new()))
             }
         };

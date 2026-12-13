@@ -88,9 +88,11 @@ pub struct ToolSpec {
 #[async_trait]
 pub trait Model: Send + Sync {
     /// `turn_id` 只用于诊断事件关联，不进入供应商请求体。
+    /// `thinking` 覆盖模型的默认 thinking 级别；`None` 用配置默认值。
     async fn complete(
         &self,
         turn_id: &str,
+        thinking: Option<&str>,
         messages: &[Message],
         tools: &[ToolSpec],
         cancel: &CancellationToken,

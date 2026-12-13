@@ -46,6 +46,7 @@ impl Model for Scripted {
     async fn complete(
         &self,
         _turn_id: &str,
+        _thinking: Option<&str>,
         _messages: &[Message],
         tools: &[ToolSpec],
         _cancel: &CancellationToken,
@@ -59,6 +60,39 @@ impl Model for Scripted {
     }
 }
 
+struct ThinkingProbe {
+    seen: Mutex<Vec<Option<String>>>,
+    response: ModelResponse,
+}
+
+impl ThinkingProbe {
+    fn new(response: ModelResponse) -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+            response,
+        }
+    }
+
+    fn seen(&self) -> Vec<Option<String>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Model for ThinkingProbe {
+    async fn complete(
+        &self,
+        _turn_id: &str,
+        thinking: Option<&str>,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+        _cancel: &CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        self.seen.lock().unwrap().push(thinking.map(str::to_owned));
+        Ok(self.response.clone())
+    }
+}
+
 struct Cancelling;
 
 #[async_trait]
@@ -66,6 +100,7 @@ impl Model for Cancelling {
     async fn complete(
         &self,
         _turn_id: &str,
+        _thinking: Option<&str>,
         _messages: &[Message],
         _tools: &[ToolSpec],
         _cancel: &CancellationToken,
@@ -87,6 +122,7 @@ impl Model for Slow {
     async fn complete(
         &self,
         _turn_id: &str,
+        _thinking: Option<&str>,
         _messages: &[Message],
         _tools: &[ToolSpec],
         cancel: &CancellationToken,
@@ -161,6 +197,7 @@ fn batch(calls: Vec<ToolCall>) -> ModelResponse {
     ModelResponse {
         text: String::new(),
         reasoning: None,
+        thinking: Vec::new(),
         tool_calls: calls,
         stop_reason: None,
         usage: None,
@@ -171,6 +208,7 @@ fn answer(text: &str) -> ModelResponse {
     ModelResponse {
         text: text.to_owned(),
         reasoning: None,
+        thinking: Vec::new(),
         tool_calls: Vec::new(),
         stop_reason: None,
         usage: None,
@@ -184,6 +222,7 @@ fn ctx(turn: &str, session: &str) -> TurnCtx {
         owner: "worker-1".to_owned(),
         cancel: CancellationToken::new(),
         budget: Duration::from_secs(5),
+        thinking: None,
     }
 }
 
@@ -256,6 +295,21 @@ async fn multi_step_turn_runs_to_final_answer() {
         })
         .collect();
     assert_eq!(tool_ids, vec!["c1", "c2"]);
+}
+
+#[tokio::test]
+async fn turn_passes_the_thinking_override_to_the_model() {
+    let store = fresh_store();
+    store.seed("t-thinking", "s-thinking", "hi").unwrap();
+
+    let model = Arc::new(ThinkingProbe::new(answer("done")));
+    let runtime = runtime(store, model.clone(), Vec::new());
+    let mut ctx = ctx("t-thinking", "s-thinking");
+    ctx.thinking = Some("high".to_owned());
+
+    runtime.run_turn(&ctx).await.unwrap();
+
+    assert_eq!(model.seen(), vec![Some("high".to_owned())]);
 }
 
 #[tokio::test]
@@ -333,6 +387,7 @@ async fn invalid_tool_arguments_are_fed_back_without_running_the_tool() {
         ModelResponse {
             text: String::new(),
             reasoning: None,
+            thinking: Vec::new(),
             tool_calls: vec![invalid],
             stop_reason: Some("tool_calls".to_owned()),
             usage: None,

@@ -72,6 +72,7 @@ impl TurnData {
                     self.messages.push(Message::Assistant {
                         text: response.text,
                         reasoning: response.reasoning,
+                        thinking: response.thinking,
                         tool_calls: response.tool_calls,
                     });
                 }
@@ -393,7 +394,7 @@ fn ensure_id(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ToolCall;
+    use agent_core::{ThinkingBlock, ToolCall};
     use serde_json::json;
 
     fn root(tag: &str) -> PathBuf {
@@ -415,6 +416,10 @@ mod tests {
                     &ModelResponse {
                         text: String::new(),
                         reasoning: None,
+                        thinking: vec![ThinkingBlock::Thinking {
+                            thinking: "plan".to_owned(),
+                            signature: "sig".to_owned(),
+                        }],
                         tool_calls: vec![ToolCall {
                             id: "c1".to_owned(),
                             name: "a".to_owned(),
@@ -447,6 +452,21 @@ mod tests {
         assert_eq!(state.final_text.as_deref(), Some("done"));
         assert_eq!(state.step, 1);
         assert_eq!(state.messages.len(), 3, "user, assistant, tool");
+        let thinking = state
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                Message::Assistant { thinking, .. } => Some(thinking),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            thinking,
+            &vec![ThinkingBlock::Thinking {
+                thinking: "plan".to_owned(),
+                signature: "sig".to_owned(),
+            }]
+        );
         assert!(state.frozen.is_none());
         assert!(state.done.is_empty());
     }

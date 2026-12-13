@@ -4,7 +4,7 @@
 
 `agent-model` 实现 [`Model`](../../agent/core/src/ports.rs) 端口。一次调用把 transcript 与工具声明发给供应商，把流式响应累积成一个 `ModelResponse`。
 
-本模块负责：协议映射、鉴权头、SSE 解析、单次等待超时、调用总时限、请求体上限、重试、取消、错误分类、工具参数错误原因提取、思维内容回传、token 用量提取、结构化诊断事件。模型能力与端点差异由 `ModelSettings` 的 `reasoning`、`thinking`、`max_tokens`、`compat` 描述，不在协议层按品牌写分支。
+本模块负责：协议映射、鉴权头、SSE 解析、单次等待超时、调用总时限、请求体上限、重试、取消、错误分类、工具参数错误原因提取、思维内容回传、Anthropic thinking 块回放、token 用量提取、结构化诊断事件。模型能力与端点差异由 `ModelSettings` 的 `reasoning`、`thinking`、`max_tokens`、`compat` 描述，不在协议层按品牌写分支。thinking 级别可由调用方按次覆盖模型默认值。
 本模块不负责：持久化、日志落盘与轮转、HTTP API、模型目录、计费、上下文压缩。
 依赖方向：包内只依赖 `agent-core`。`agent-runtime` 在组合根构造 `Client`。诊断事件通过 `tracing` 发出，订阅者由 `agent-log` 初始化。
 
@@ -81,8 +81,11 @@ flowchart TD
 - 工具调用缺 `id` 或 `name` 时返回 `Protocol`，不生成不可恢复的 `call_id`。没有 id 无法关联观察，没有 name 无法回放工具声明。
 - Anthropic 要求 `max_tokens`。配置 `max_tokens` 可覆盖，缺省 `8192`。
 - OpenAI 兼容端点按 `max_tokens` 发送输出上限；字段名由 `compat.max_tokens_field` 选择 `max_tokens` 或 `max_completion_tokens`。
-- OpenAI 兼容端点的 `delta.reasoning_content`（也接受 `delta.reasoning`）累积到 `ModelResponse.reasoning`。回放 assistant 消息时再写成 `reasoning_content`。
+- OpenAI 兼容端点的 `delta.reasoning_content`（也接受 `delta.reasoning`）累积到 `ModelResponse.reasoning`。`compat.requires_reasoning_content = true` 时，回放 assistant 消息会写 `reasoning_content`；缺失补空串。
 - DeepSeek V4 在带 `tools` 的请求中要求回传所有历史 `reasoning_content`；缺失会返回 400。当前 transcript 保存每个 assistant 消息的思维内容，因此工具循环能继续。不带 `tools` 时供应商会忽略该字段。
+- Anthropic extended thinking 的 `thinking` / `redacted_thinking` 块和 signature 按原始顺序写入 `ModelResponse.thinking`。回放时放在 assistant content 最前面，后面才是 text 和 tool_use。
+- Anthropic thinking 请求由 `compat.anthropic_thinking` 决定：`budget` 发 `thinking: {type: enabled, budget_tokens}`；`adaptive` 发 `thinking: {type: adaptive}` 和 `output_config.effort`。
+- 当前调用关闭 thinking 时，历史 thinking 块从请求中省略。thinking 块缺 signature 返回 `Protocol`。
 - OpenAI 的 `finish_reason` 与 Anthropic 的 `stop_reason` 原样写入 `ModelResponse.stop_reason`。`length` / `max_tokens` 表示截断，`content_filter` / `refusal` 表示过滤。
 - 供应商返回 usage 时写入 `ModelResponse.usage`。OpenAI 认 `prompt_tokens` / `completion_tokens`，也认 `input_tokens` / `output_tokens`；Anthropic 从 `message_start` 与 `message_delta` 合并。需要强制 usage 时由 `compat.supports_usage_in_streaming` 打开 `stream_options.include_usage`；默认关闭，避免不支持的端点拒绝请求。
 - 端点不给 `finish_reason` 时，`compat.supports_finish_reason = false` 让流结束即视为完成；默认 `true`，流缺少终止事件仍报 `Incomplete`。
@@ -176,24 +179,55 @@ high = "high"
 xhigh = "max"
 ```
 
+Anthropic extended thinking 示例：
+
+```toml
+[model.claude]
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-5"
+reasoning = true
+thinking = "high"
+max_tokens = 16000
+
+[model.claude.compat]
+anthropic_thinking = "budget"
+
+[model.claude.compat.thinking_budget_map]
+high = 8192
+```
+
 | 字段 | 行为 |
 | --- | --- |
-| `reasoning` | 是否解析 `reasoning_content`。关闭时忽略该字段 |
+| `reasoning` | 是否解析思维内容。关闭时忽略该字段 |
 | `thinking` | `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`；缺省用供应商默认 |
-| `compat.thinking_format` | `openai` 发 `reasoning_effort`；`deepseek` 发 `thinking.type` + `reasoning_effort`；`qwen` 发 `enable_thinking`；`zai` 发 `thinking.type` |
-| `compat.reasoning_effort_map` | thinking 级别到供应商 effort 的映射；缺项时用级别字符串 |
+| `compat.thinking_format` | OpenAI 兼容：`openai` 发 `reasoning_effort`；`deepseek` 发 `thinking.type` + `reasoning_effort`；`qwen` 发 `enable_thinking`；`zai` 发 `thinking.type` |
+| `compat.reasoning_effort_map` | thinking 级别到供应商 effort 的映射；OpenAI 缺项时用级别字符串；Anthropic adaptive 用它生成 `output_config.effort` |
 | `compat.requires_reasoning_content` | 回放 assistant 时带 `reasoning_content`；缺失补空串。DeepSeek 带 tools 时必须打开 |
 | `compat.requires_non_null_assistant_content` | 纯工具调用的 assistant 用 `""` 而不是 `null` |
 | `compat.supports_usage_in_streaming` | 发 `stream_options.include_usage` |
 | `compat.supports_finish_reason` | 端点是否给 `finish_reason`；`false` 时流结束即完成 |
 | `compat.max_tokens_field` | `max_tokens` 或 `max_completion_tokens` |
+| `compat.anthropic_thinking` | Anthropic：`budget` 发 `budget_tokens`；`adaptive` 发 `output_config.effort` |
+| `compat.thinking_budget_map` | Anthropic budget 模式：thinking 级别到 `budget_tokens` 的映射 |
 
 校验约束：
 
-- `thinking` 需要 `reasoning = true` 和 `compat.thinking_format`。
+- `thinking` 除 `off` 外需要 `reasoning = true`。
+- OpenAI 兼容协议还需要 `compat.thinking_format`。
+- Anthropic budget 模式需要当前级别的 `thinking_budget_map`。预算至少 1024，且小于 `max_tokens`。
+- Anthropic adaptive 模式需要 effort 能映射到 `low`/`medium`/`high`/`xhigh`/`max`。
 - `requires_reasoning_content` 需要 `reasoning = true`。
-- Anthropic 协议当前不接受 `reasoning` 与 `compat`。
+- OpenAI-only 的 compat 字段在 Anthropic 下会被拒绝，反之亦然。
 - `reasoning_effort_map` 的键必须是合法 thinking 级别。
+
+运行时覆盖：
+
+```text
+Model::complete(turn_id, thinking, messages, tools, cancel)
+```
+
+`thinking = None` 用模型默认值；`Some("off")` 关闭；`Some(level)` 覆盖默认值。Turn 从 `TurnCtx.thinking` 透传。
 
 ## 8. 上下文与输入上限
 
@@ -226,7 +260,6 @@ xhigh = "max"
 | 项 | 原因 |
 | --- | --- |
 | 费用计算 | `ModelResponse.usage` 已记录 token；价格表属于模型目录与计费，未加入 |
-| Anthropic extended thinking | `thinking` / `redacted_thinking` 块含 signature，需要按块顺序回放；当前只支持 OpenAI 兼容的 `reasoning_content` |
 | 图片输入 | 工具与消息类型只有文本 |
 | 非流式端点 | 所有支持的协议都要求 `stream: true` |
 | 模型目录与能力发现 | 由配置显式给出，不做自动发现 |
@@ -241,12 +274,12 @@ cargo test -p agent-model
 cargo test --workspace
 ```
 
-集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、`reasoning_content` 采集与回放、thinking 参数格式、`max_tokens` 字段、usage、取消、未知 provider、错误正文脱敏。
+集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、`reasoning_content` 采集与回放、Anthropic thinking 块与 signature 回放、thinking 参数格式、运行时 thinking 覆盖、`max_tokens` 字段、usage、取消、未知 provider、错误正文脱敏。
 
 手动验收真实供应商：
 
 ```sh
-cargo run -p agent-runtime --example live_turn -- --home <dir> "你好"
+cargo run -p agent-runtime --example live_turn -- --home <dir> --thinking high "你好"
 ```
 
-需要该 home 的 `config.toml` 里有可用 api_key。日志写入该 home 的 `logs/agent.log`；用 `HIP_LOG=info,agent_model=debug` 查看每次尝试。turn 与事件写入该 home 的 `data/` 目录。
+`--thinking` 覆盖模型默认级别；省略时用配置默认值，`off` 关闭。需要该 home 的 `config.toml` 里有可用 api_key。日志写入该 home 的 `logs/agent.log`；用 `HIP_LOG=info,agent_model=debug` 查看每次尝试。turn 与事件写入该 home 的 `data/` 目录。

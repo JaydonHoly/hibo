@@ -61,7 +61,16 @@ xhigh = "max"
 # model = "claude-sonnet-4-5"
 # api_key = ""
 # timeout_s = 120
-# max_tokens = 8192
+# max_tokens = 16000
+# reasoning = true
+# thinking = "high"
+# [model.claude.compat]
+# anthropic_thinking = "budget"
+# [model.claude.compat.thinking_budget_map]
+# low = 1024
+# medium = 4096
+# high = 8192
+# max = 12000
 
 # [model.qwen]
 # provider = "openai-compatible"

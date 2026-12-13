@@ -1,5 +1,5 @@
 //! 用配置里的模型跑完一个 turn，打印最终回答。
-//! 运行：cargo run -p agent-runtime --example live_turn -- --home <dir> "你好"
+//! 运行：cargo run -p agent-runtime --example live_turn -- --home <dir> [--thinking high] "你好"
 
 use agent_core::{Store, TurnCtx};
 use agent_runtime::config::{prepare_home, resolve_home, Config};
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (home, prompt) = parse_args()?;
+    let (home, thinking, prompt) = parse_args()?;
     let home = resolve_home(home)?;
     prepare_home(&home.path)?;
     for warning in agent_log::init(&home.path).warnings {
@@ -56,6 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         owner: "live".to_owned(),
         cancel: CancellationToken::new(),
         budget: config.batch_budget(),
+        thinking,
     };
 
     if let Err(error) = runtime.run_turn(&ctx).await {
@@ -73,20 +74,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn parse_args() -> Result<(Option<PathBuf>, String), String> {
+fn parse_args() -> Result<(Option<PathBuf>, Option<String>, String), String> {
     let mut home = None;
+    let mut thinking = None;
     let mut prompt = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--home" {
             home = Some(PathBuf::from(args.next().ok_or("--home needs a value")?));
+        } else if arg == "--thinking" {
+            thinking = Some(args.next().ok_or("--thinking needs a value")?);
         } else {
             prompt.push(arg);
         }
     }
     let prompt = prompt.join(" ");
     if prompt.trim().is_empty() {
-        return Err("usage: live_turn [--home <dir>] <prompt>".to_owned());
+        return Err("usage: live_turn [--home <dir>] [--thinking <level>] <prompt>".to_owned());
     }
-    Ok((home, prompt))
+    Ok((home, thinking, prompt))
 }

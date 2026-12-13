@@ -25,6 +25,11 @@ use tokio_util::sync::CancellationToken;
 const MAX_TOTAL_TIMEOUT_S: u64 = 3600;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+/// Anthropic budget 模式的最小 thinking 预算。
+pub const MIN_THINKING_BUDGET: u64 = 1024;
+/// Anthropic 未配置 max_tokens 时的默认值。
+pub const DEFAULT_ANTHROPIC_MAX_TOKENS: u64 = 8192;
+
 /// 配置未给 `agent.system_prompt` 时使用的指令。
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are an autonomous agent. Answer in the user's language. \
@@ -54,6 +59,17 @@ pub enum MaxTokensField {
     MaxCompletionTokens,
 }
 
+/// Anthropic extended thinking 的请求形式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnthropicThinking {
+    /// `thinking: {type: enabled, budget_tokens}`。
+    #[default]
+    Budget,
+    /// `thinking: {type: adaptive}` 加 `output_config.effort`。
+    Adaptive,
+}
+
 /// 端点的兼容差异。只打开经过验证的项。
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +95,12 @@ pub struct ModelCompat {
     /// `max_tokens` 字段名。
     #[serde(default)]
     pub max_tokens_field: MaxTokensField,
+    /// Anthropic extended thinking 的请求形式。
+    #[serde(default)]
+    pub anthropic_thinking: AnthropicThinking,
+    /// Anthropic budget 模式下，thinking 级别到 `budget_tokens` 的映射。
+    #[serde(default)]
+    pub thinking_budget_map: BTreeMap<String, u64>,
 }
 
 impl Default for ModelCompat {
@@ -91,6 +113,8 @@ impl Default for ModelCompat {
             thinking_format: None,
             reasoning_effort_map: BTreeMap::new(),
             max_tokens_field: MaxTokensField::MaxTokens,
+            anthropic_thinking: AnthropicThinking::Budget,
+            thinking_budget_map: BTreeMap::new(),
         }
     }
 }
@@ -251,24 +275,33 @@ impl Client {
                     format!("thinking level {level:?} is not supported"),
                 ));
             }
-            if !settings.reasoning {
-                return Err(ModelError::new(
-                    ModelErrorKind::Protocol,
-                    "thinking requires reasoning = true",
-                ));
+            if level != "off" {
+                if !settings.reasoning {
+                    return Err(ModelError::new(
+                        ModelErrorKind::Protocol,
+                        "thinking requires reasoning = true",
+                    ));
+                }
+                match protocol {
+                    Protocol::OpenAiCompatible => {
+                        if settings.compat.thinking_format.is_none() {
+                            return Err(ModelError::new(
+                                ModelErrorKind::Protocol,
+                                "thinking requires compat.thinking_format",
+                            ));
+                        }
+                    }
+                    Protocol::Anthropic => {
+                        if settings.compat.thinking_format.is_some() {
+                            return Err(ModelError::new(
+                                ModelErrorKind::Protocol,
+                                "thinking_format is only supported for openai-compatible",
+                            ));
+                        }
+                        validate_anthropic_thinking(&settings, level)?;
+                    }
+                }
             }
-            if settings.compat.thinking_format.is_none() {
-                return Err(ModelError::new(
-                    ModelErrorKind::Protocol,
-                    "thinking requires compat.thinking_format",
-                ));
-            }
-        }
-        if settings.reasoning && protocol == Protocol::Anthropic {
-            return Err(ModelError::new(
-                ModelErrorKind::Protocol,
-                "reasoning is not supported for the anthropic protocol yet",
-            ));
         }
         if settings.compat.requires_reasoning_content && !settings.reasoning {
             return Err(ModelError::new(
@@ -276,10 +309,26 @@ impl Client {
                 "requires_reasoning_content needs reasoning = true",
             ));
         }
-        if protocol == Protocol::Anthropic && settings.compat != ModelCompat::default() {
+        if protocol == Protocol::Anthropic
+            && (settings.compat.requires_reasoning_content
+                || settings.compat.requires_non_null_assistant_content
+                || settings.compat.supports_usage_in_streaming
+                || settings.compat.thinking_format.is_some()
+                || settings.compat.max_tokens_field != MaxTokensField::MaxTokens
+                || !settings.compat.supports_finish_reason)
+        {
             return Err(ModelError::new(
                 ModelErrorKind::Protocol,
-                "compat is only supported for openai-compatible",
+                "this compat field is only supported for openai-compatible",
+            ));
+        }
+        if protocol == Protocol::OpenAiCompatible
+            && (settings.compat.anthropic_thinking != AnthropicThinking::Budget
+                || !settings.compat.thinking_budget_map.is_empty())
+        {
+            return Err(ModelError::new(
+                ModelErrorKind::Protocol,
+                "anthropic_thinking fields are only supported for anthropic",
             ));
         }
         let http = reqwest::Client::builder().build().map_err(|error| {
@@ -334,10 +383,45 @@ impl Model for Client {
     async fn complete(
         &self,
         turn_id: &str,
+        thinking: Option<&str>,
         messages: &[Message],
         tools: &[ToolSpec],
         cancel: &CancellationToken,
     ) -> Result<ModelResponse, ModelError> {
+        let requested = thinking
+            .map(|level| level.trim().to_ascii_lowercase())
+            .filter(|level| !level.is_empty());
+        let thinking = requested.as_deref().or(self.settings.thinking.as_deref());
+        if let Some(level) = thinking {
+            if !is_thinking_level(level) {
+                return Err(ModelError::new(
+                    ModelErrorKind::Protocol,
+                    format!("thinking level {level:?} is not supported"),
+                ));
+            }
+            if level != "off" {
+                if !self.settings.reasoning {
+                    return Err(ModelError::new(
+                        ModelErrorKind::Protocol,
+                        "thinking requires reasoning = true",
+                    ));
+                }
+                match self.protocol {
+                    Protocol::OpenAiCompatible => {
+                        if self.settings.compat.thinking_format.is_none() {
+                            return Err(ModelError::new(
+                                ModelErrorKind::Protocol,
+                                "thinking requires compat.thinking_format",
+                            ));
+                        }
+                    }
+                    Protocol::Anthropic => {
+                        validate_anthropic_thinking(&self.settings, level)?;
+                    }
+                }
+            }
+        }
+
         let started = Instant::now();
         let deadline = started + self.total_timeout;
         let seed = call_seed(turn_id);
@@ -357,7 +441,10 @@ impl Model for Client {
                 model = %self.settings.model,
                 attempt
             );
-            match self.attempt(messages, tools, cancel, deadline).await {
+            match self
+                .attempt(thinking, messages, tools, cancel, deadline)
+                .await
+            {
                 Ok(response) => {
                     tracing::debug!(
                         event = "model.done",
@@ -428,6 +515,7 @@ impl Client {
 
     async fn attempt(
         &self,
+        thinking: Option<&str>,
         messages: &[Message],
         tools: &[ToolSpec],
         cancel: &CancellationToken,
@@ -436,6 +524,7 @@ impl Client {
         let mut wire = Wire::new(
             self.protocol,
             &self.settings,
+            thinking,
             &self.system_prompt,
             messages,
             tools,
@@ -731,6 +820,57 @@ fn retry_after_value(value: &str, now: DateTime<Utc>) -> Option<Duration> {
             .to_std()
             .unwrap_or(Duration::ZERO),
     )
+}
+
+fn validate_anthropic_thinking(settings: &ModelSettings, level: &str) -> Result<(), ModelError> {
+    if level == "off" {
+        return Ok(());
+    }
+    match settings.compat.anthropic_thinking {
+        AnthropicThinking::Budget => {
+            let budget = settings
+                .compat
+                .thinking_budget_map
+                .get(level)
+                .copied()
+                .ok_or_else(|| {
+                    ModelError::new(
+                        ModelErrorKind::Protocol,
+                        format!("no thinking budget configured for level {level:?}"),
+                    )
+                })?;
+            if budget < MIN_THINKING_BUDGET {
+                return Err(ModelError::new(
+                    ModelErrorKind::Protocol,
+                    format!("thinking budget {budget} is below {MIN_THINKING_BUDGET}"),
+                ));
+            }
+            let max_tokens = settings.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+            if budget >= max_tokens {
+                return Err(ModelError::new(
+                    ModelErrorKind::Protocol,
+                    format!("thinking budget {budget} must be less than max_tokens {max_tokens}"),
+                ));
+            }
+        }
+        AnthropicThinking::Adaptive => {
+            let effort = settings
+                .compat
+                .reasoning_effort_map
+                .get(level)
+                .map(String::as_str)
+                .unwrap_or(level);
+            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+                return Err(ModelError::new(
+                    ModelErrorKind::Protocol,
+                    format!(
+                        "adaptive thinking level {level:?} needs an effort mapping to low, medium, high, xhigh, or max"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// thinking 级别的合法取值。配置层与客户端共用。
