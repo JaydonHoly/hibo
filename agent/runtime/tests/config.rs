@@ -1,3 +1,4 @@
+use agent_model::ThinkingFormat;
 use agent_runtime::config::{
     resolve_home, Config, ConfigError, CONFIG_FILE, EXAMPLE, MAX_CONFIG_BYTES,
 };
@@ -40,6 +41,14 @@ fn example_template_is_valid() {
     assert_eq!(config.batch_budget().as_secs(), 600);
     assert_eq!(config.model().call_total_timeout_s, 300);
     assert_eq!(config.model().max_request_body_bytes, 8 * 1024 * 1024);
+    assert!(config.model().reasoning);
+    assert_eq!(config.model().thinking.as_deref(), Some("high"));
+    assert_eq!(config.model().max_tokens, Some(384_000));
+    assert!(config.model().compat.requires_reasoning_content);
+    assert_eq!(
+        config.model().compat.thinking_format,
+        Some(ThinkingFormat::Deepseek)
+    );
     assert_eq!(config.warnings().len(), 1);
     assert!(config
         .normalized()
@@ -879,6 +888,205 @@ call_total_timeout_s = 120
         "{:?}",
         config.warnings()
     );
+}
+
+#[test]
+fn model_capabilities_are_parsed() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+provider = "openai-compatible"
+base_url = "https://api.deepseek.com"
+model = "deepseek-v4-pro"
+api_key = "sk-x"
+reasoning = true
+thinking = "high"
+max_tokens = 384000
+
+[model.m.compat]
+requires_reasoning_content = true
+thinking_format = "deepseek"
+supports_usage_in_streaming = true
+
+[model.m.compat.reasoning_effort_map]
+low = "high"
+xhigh = "max"
+"#,
+        "capabilities",
+    )
+    .unwrap();
+
+    let model = config.model();
+    assert!(model.reasoning);
+    assert_eq!(model.thinking.as_deref(), Some("high"));
+    assert_eq!(model.max_tokens, Some(384_000));
+    assert!(model.compat.requires_reasoning_content);
+    assert!(model.compat.supports_usage_in_streaming);
+    assert_eq!(model.compat.thinking_format, Some(ThinkingFormat::Deepseek));
+    assert_eq!(
+        model
+            .compat
+            .reasoning_effort_map
+            .get("xhigh")
+            .map(String::as_str),
+        Some("max")
+    );
+}
+
+#[test]
+fn thinking_requires_reasoning() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+thinking = "high"
+"#,
+        "thinking-no-reasoning",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_FIELD");
+    assert_eq!(error.field(), Some("model.m.thinking"));
+}
+
+#[test]
+fn thinking_requires_a_format() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+reasoning = true
+thinking = "high"
+"#,
+        "thinking-no-format",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_FIELD");
+    assert_eq!(error.field(), Some("model.m.compat.thinking_format"));
+}
+
+#[test]
+fn invalid_thinking_level_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+reasoning = true
+thinking = "turbo"
+
+[model.m.compat]
+thinking_format = "deepseek"
+"#,
+        "thinking-level",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_FIELD");
+    assert_eq!(error.field(), Some("model.m.thinking"));
+}
+
+#[test]
+fn max_tokens_is_capped() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+max_tokens = 1000001
+"#,
+        "max-tokens",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_LIMIT");
+    assert_eq!(error.field(), Some("model.m.max_tokens"));
+}
+
+#[test]
+fn anthropic_reasoning_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude"
+reasoning = true
+"#,
+        "anthropic-reasoning",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_FIELD");
+    assert_eq!(error.field(), Some("model.m.reasoning"));
+}
+
+#[test]
+fn reasoning_effort_map_keys_are_validated() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+reasoning = true
+thinking = "high"
+
+[model.m.compat]
+thinking_format = "deepseek"
+
+[model.m.compat.reasoning_effort_map]
+turbo = "high"
+"#,
+        "effort-map",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_FIELD");
+    assert_eq!(error.field(), Some("model.m.compat.reasoning_effort_map"));
+}
+
+#[test]
+fn thinking_level_is_normalized() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+reasoning = true
+thinking = " HIGH "
+
+[model.m.compat]
+thinking_format = "deepseek"
+"#,
+        "thinking-normalize",
+    )
+    .unwrap();
+    assert_eq!(config.model().thinking.as_deref(), Some("high"));
+    assert!(config
+        .normalized()
+        .iter()
+        .any(|change| change.field == "model.m.thinking"));
 }
 
 #[test]

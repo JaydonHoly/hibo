@@ -1,7 +1,9 @@
 //! 模型客户端行为：两个协议、重试、超时与取消。
 
 use agent_core::{Message, Model, ModelErrorKind, Outcome, ToolCall, ToolSpec, Usage};
-use agent_model::{Client, ModelSettings, Protocol, DEFAULT_SYSTEM_PROMPT};
+use agent_model::{
+    Client, MaxTokensField, ModelSettings, Protocol, ThinkingFormat, DEFAULT_SYSTEM_PROMPT,
+};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -263,6 +265,10 @@ fn settings(stub: &Stub, provider: &str) -> ModelSettings {
         timeout_s: 5,
         call_total_timeout_s: 300,
         max_request_body_bytes: 8 * 1024 * 1024,
+        reasoning: false,
+        thinking: None,
+        max_tokens: None,
+        compat: Default::default(),
     }
 }
 
@@ -877,7 +883,9 @@ async fn openai_reasoning_content_is_preserved() {
     )])
     .await;
 
-    let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    let client = Client::new(settings, None).unwrap();
     let response = client
         .complete("t1", &[], &[], &CancellationToken::new())
         .await
@@ -912,7 +920,10 @@ async fn assistant_reasoning_is_replayed() {
         },
     ];
 
-    let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    settings.compat.requires_reasoning_content = true;
+    let client = Client::new(settings, None).unwrap();
     client
         .complete("t1", &transcript, &tools(), &CancellationToken::new())
         .await
@@ -925,6 +936,275 @@ async fn assistant_reasoning_is_replayed() {
         request.body["messages"][2]["tool_calls"][0]["function"]["arguments"],
         "{\"x\":1}"
     );
+}
+
+#[tokio::test]
+async fn assistant_reasoning_is_not_replayed_without_the_compat_flag() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let transcript = vec![
+        Message::User("hi".to_owned()),
+        Message::Assistant {
+            text: String::new(),
+            reasoning: Some("plan".to_owned()),
+            tool_calls: vec![ToolCall {
+                id: "c1".to_owned(),
+                name: "echo".to_owned(),
+                args: json!({ "x": 1 }),
+                invalid: None,
+            }],
+        },
+    ];
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &transcript, &tools(), &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert!(stub.requests()[0].body["messages"][2]
+        .get("reasoning_content")
+        .is_none());
+}
+
+#[tokio::test]
+async fn deepseek_compat_writes_thinking_and_limits() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    settings.thinking = Some("high".to_owned());
+    settings.max_tokens = Some(384_000);
+    settings.compat.thinking_format = Some(ThinkingFormat::Deepseek);
+    settings
+        .compat
+        .reasoning_effort_map
+        .insert("high".to_owned(), "max".to_owned());
+    settings.compat.supports_usage_in_streaming = true;
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let request = &stub.requests()[0];
+    assert_eq!(request.body["thinking"]["type"], "enabled");
+    assert_eq!(request.body["reasoning_effort"], "max");
+    assert_eq!(request.body["max_tokens"], 384_000);
+    assert_eq!(request.body["stream_options"]["include_usage"], true);
+}
+
+#[tokio::test]
+async fn requires_reasoning_content_writes_an_empty_field() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    settings.compat.requires_reasoning_content = true;
+
+    let transcript = vec![
+        Message::User("hi".to_owned()),
+        Message::Assistant {
+            text: String::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        },
+    ];
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &transcript, &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let request = &stub.requests()[0];
+    assert_eq!(request.body["messages"][2]["reasoning_content"], "");
+}
+
+#[tokio::test]
+async fn qwen_compat_writes_enable_thinking() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    settings.thinking = Some("high".to_owned());
+    settings.compat.thinking_format = Some(ThinkingFormat::Qwen);
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(stub.requests()[0].body["enable_thinking"], true);
+}
+
+#[tokio::test]
+async fn zai_compat_writes_disabled_thinking() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    settings.thinking = Some("off".to_owned());
+    settings.compat.thinking_format = Some(ThinkingFormat::Zai);
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(stub.requests()[0].body["thinking"]["type"], "disabled");
+}
+
+#[tokio::test]
+async fn openai_compat_writes_reasoning_effort() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.reasoning = true;
+    settings.thinking = Some("high".to_owned());
+    settings.compat.thinking_format = Some(ThinkingFormat::Openai);
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(stub.requests()[0].body["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn max_completion_tokens_field_is_configurable() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.max_tokens = Some(1234);
+    settings.compat.max_tokens_field = MaxTokensField::MaxCompletionTokens;
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let body = &stub.requests()[0].body;
+    assert_eq!(body["max_completion_tokens"], 1234);
+    assert!(body.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn assistant_content_can_be_empty_instead_of_null() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.compat.requires_non_null_assistant_content = true;
+
+    let transcript = vec![
+        Message::User("hi".to_owned()),
+        Message::Assistant {
+            text: String::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        },
+    ];
+
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &transcript, &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(stub.requests()[0].body["messages"][2]["content"], "");
+}
+
+#[tokio::test]
+async fn stream_end_is_accepted_when_finish_reason_is_unsupported() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "openai-compatible");
+    settings.compat.supports_finish_reason = false;
+
+    let client = Client::new(settings, None).unwrap();
+    let response = client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "partial");
+}
+
+#[tokio::test]
+async fn reasoning_is_ignored_when_the_model_does_not_declare_it() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\n\
+         data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+         data: [DONE]\n\n",
+    )])
+    .await;
+
+    let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
+    let response = client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "ok");
+    assert!(response.reasoning.is_none());
+}
+
+#[tokio::test]
+async fn anthropic_max_tokens_is_configurable() {
+    let stub = Stub::start(vec![Reply::sse(
+        "event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )])
+    .await;
+
+    let mut settings = settings(&stub, "anthropic");
+    settings.max_tokens = Some(4096);
+    let client = Client::new(settings, None).unwrap();
+    client
+        .complete("t1", &[], &[], &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(stub.requests()[0].body["max_tokens"], 4096);
 }
 
 #[tokio::test]

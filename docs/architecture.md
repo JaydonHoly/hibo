@@ -214,7 +214,7 @@ flowchart LR
 
 新增一层时先改本文件，再写代码。
 
-- **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、总时限、输入上限、重试、取消与结构化诊断事件。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
+- **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、总时限、输入上限、重试、取消与结构化诊断事件。模型能力与端点兼容项由 `ModelSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
 - **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。

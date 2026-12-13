@@ -4,7 +4,7 @@
 
 `agent-model` 实现 [`Model`](../../agent/core/src/ports.rs) 端口。一次调用把 transcript 与工具声明发给供应商，把流式响应累积成一个 `ModelResponse`。
 
-本模块负责：协议映射、鉴权头、SSE 解析、单次等待超时、调用总时限、请求体上限、重试、取消、错误分类、工具参数错误原因提取、思维内容回传、token 用量提取、结构化诊断事件。
+本模块负责：协议映射、鉴权头、SSE 解析、单次等待超时、调用总时限、请求体上限、重试、取消、错误分类、工具参数错误原因提取、思维内容回传、token 用量提取、结构化诊断事件。模型能力与端点差异由 `ModelSettings` 的 `reasoning`、`thinking`、`max_tokens`、`compat` 描述，不在协议层按品牌写分支。
 本模块不负责：持久化、日志落盘与轮转、HTTP API、模型目录、计费、上下文压缩。
 依赖方向：包内只依赖 `agent-core`。`agent-runtime` 在组合根构造 `Client`。诊断事件通过 `tracing` 发出，订阅者由 `agent-log` 初始化。
 
@@ -79,11 +79,14 @@ flowchart TD
 - 工具参数是流式拼接的 JSON 文本。终止时解析。空文本按 `{}`。
 - 参数解析失败不终止调用。该调用保留在 `tool_calls` 里，`args` 置为 `{}`，`invalid` 写入解析错误。Turn 不执行这个调用，而是把错误写成 `Outcome::Err` 观察；下一步模型能看到问题并改正。
 - 工具调用缺 `id` 或 `name` 时返回 `Protocol`，不生成不可恢复的 `call_id`。没有 id 无法关联观察，没有 name 无法回放工具声明。
-- Anthropic 要求 `max_tokens`。配置没有该项，当前固定 `8192`。
+- Anthropic 要求 `max_tokens`。配置 `max_tokens` 可覆盖，缺省 `8192`。
+- OpenAI 兼容端点按 `max_tokens` 发送输出上限；字段名由 `compat.max_tokens_field` 选择 `max_tokens` 或 `max_completion_tokens`。
 - OpenAI 兼容端点的 `delta.reasoning_content`（也接受 `delta.reasoning`）累积到 `ModelResponse.reasoning`。回放 assistant 消息时再写成 `reasoning_content`。
 - DeepSeek V4 在带 `tools` 的请求中要求回传所有历史 `reasoning_content`；缺失会返回 400。当前 transcript 保存每个 assistant 消息的思维内容，因此工具循环能继续。不带 `tools` 时供应商会忽略该字段。
 - OpenAI 的 `finish_reason` 与 Anthropic 的 `stop_reason` 原样写入 `ModelResponse.stop_reason`。`length` / `max_tokens` 表示截断，`content_filter` / `refusal` 表示过滤。
-- 供应商返回 usage 时写入 `ModelResponse.usage`。OpenAI 认 `prompt_tokens` / `completion_tokens`，也认 `input_tokens` / `output_tokens`；Anthropic 从 `message_start` 与 `message_delta` 合并。OpenAI 兼容端点不强制返回 usage；本模块不添加 `stream_options`，避免不支持的端点拒绝请求。
+- 供应商返回 usage 时写入 `ModelResponse.usage`。OpenAI 认 `prompt_tokens` / `completion_tokens`，也认 `input_tokens` / `output_tokens`；Anthropic 从 `message_start` 与 `message_delta` 合并。需要强制 usage 时由 `compat.supports_usage_in_streaming` 打开 `stream_options.include_usage`；默认关闭，避免不支持的端点拒绝请求。
+- 端点不给 `finish_reason` 时，`compat.supports_finish_reason = false` 让流结束即视为完成；默认 `true`，流缺少终止事件仍报 `Incomplete`。
+- 纯工具调用的 assistant 消息默认发 `content: null`。需要空串的端点设 `compat.requires_non_null_assistant_content = true`。
 - 终止后没有任何文本和工具调用：若 `stop_reason` 表示过滤，返回 `Protocol`；否则返回 `Incomplete` 并重试。空回答不会写成最终回答。
 - 2xx 响应的 `Content-Type` 存在且不是 `text/event-stream` 时，返回 `Protocol`，不尝试解析。错误提示检查 `base_url`。
 - 流内 `error` 事件：OpenAI 按 `error.type` / `error.code` 映射；Anthropic 按 `error.type` 映射。映射结果决定是否重试。
@@ -141,10 +144,56 @@ flowchart TD
 | `model.<name>.timeout_s` | 单次等待上限，见第 5 节 |
 | `model.<name>.call_total_timeout_s` | 一次调用的总时限，包含重试。必须不小于 `timeout_s` |
 | `model.<name>.max_request_body_bytes` | 发给供应商的请求体字节上限，见第 8 节 |
+| `model.<name>.reasoning` | 模型支持 thinking；关闭时不解析 `reasoning_content` |
+| `model.<name>.thinking` | 可选 thinking 级别，见第 7.1 节 |
+| `model.<name>.max_tokens` | 输出 token 上限 |
+| `model.<name>.compat` | 端点兼容差异，见第 7.1 节 |
 
 `base_url` 不含协议路径。OpenAI 兼容端点需要版本前缀时写进 `base_url`，例如 `https://api.openai.com/v1`。
 
 组合根用 `agent-runtime::build_model` 从选中的条目构造客户端。系统提示词为空时使用内置指令。
+
+### 7.1 模型能力与兼容项
+
+模型差异放在配置里，不写死供应商分支。新增一个 OpenAI 兼容模型时，只改配置。
+
+```toml
+[model.deepseek]
+provider = "openai-compatible"
+base_url = "https://api.deepseek.com"
+model = "deepseek-v4-pro"
+reasoning = true
+thinking = "high"
+max_tokens = 384000
+
+[model.deepseek.compat]
+requires_reasoning_content = true
+thinking_format = "deepseek"
+supports_usage_in_streaming = true
+
+[model.deepseek.compat.reasoning_effort_map]
+high = "high"
+xhigh = "max"
+```
+
+| 字段 | 行为 |
+| --- | --- |
+| `reasoning` | 是否解析 `reasoning_content`。关闭时忽略该字段 |
+| `thinking` | `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`；缺省用供应商默认 |
+| `compat.thinking_format` | `openai` 发 `reasoning_effort`；`deepseek` 发 `thinking.type` + `reasoning_effort`；`qwen` 发 `enable_thinking`；`zai` 发 `thinking.type` |
+| `compat.reasoning_effort_map` | thinking 级别到供应商 effort 的映射；缺项时用级别字符串 |
+| `compat.requires_reasoning_content` | 回放 assistant 时带 `reasoning_content`；缺失补空串。DeepSeek 带 tools 时必须打开 |
+| `compat.requires_non_null_assistant_content` | 纯工具调用的 assistant 用 `""` 而不是 `null` |
+| `compat.supports_usage_in_streaming` | 发 `stream_options.include_usage` |
+| `compat.supports_finish_reason` | 端点是否给 `finish_reason`；`false` 时流结束即完成 |
+| `compat.max_tokens_field` | `max_tokens` 或 `max_completion_tokens` |
+
+校验约束：
+
+- `thinking` 需要 `reasoning = true` 和 `compat.thinking_format`。
+- `requires_reasoning_content` 需要 `reasoning = true`。
+- Anthropic 协议当前不接受 `reasoning` 与 `compat`。
+- `reasoning_effort_map` 的键必须是合法 thinking 级别。
 
 ## 8. 上下文与输入上限
 
@@ -177,13 +226,11 @@ flowchart TD
 | 项 | 原因 |
 | --- | --- |
 | 费用计算 | `ModelResponse.usage` 已记录 token；价格表属于模型目录与计费，未加入 |
-| 强制 OpenAI 返回 usage | 不发送 `stream_options.include_usage`，避免不支持的兼容端点拒绝请求；只解析端点主动返回的值 |
 | Anthropic extended thinking | `thinking` / `redacted_thinking` 块含 signature，需要按块顺序回放；当前只支持 OpenAI 兼容的 `reasoning_content` |
 | 图片输入 | 工具与消息类型只有文本 |
 | 非流式端点 | 所有支持的协议都要求 `stream: true` |
-| 模型目录与能力发现 | 由配置显式给出 |
+| 模型目录与能力发现 | 由配置显式给出，不做自动发现 |
 | OAuth 与凭据存储 | 只用配置文件中的 api_key |
-| 每个模型的 `max_tokens` | Anthropic 固定 8192，后续随模型目录加入 |
 | 上下文压缩 | 由上下文管理模块负责；本模块只做输入上限兜底 |
 | `agent-api` 错误码映射 | `turn.error.model_code` 已在 API 合同定义；`agent-api` 尚未实现，HTTP 状态映射随 API 落地执行 |
 
@@ -194,7 +241,7 @@ cargo test -p agent-model
 cargo test --workspace
 ```
 
-集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、`reasoning_content` 采集与回放、usage、取消、未知 provider、错误正文脱敏。
+集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、`reasoning_content` 采集与回放、thinking 参数格式、`max_tokens` 字段、usage、取消、未知 provider、错误正文脱敏。
 
 手动验收真实供应商：
 

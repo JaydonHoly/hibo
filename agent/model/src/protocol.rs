@@ -42,7 +42,13 @@ impl Wire {
                     headers.push(("authorization".to_owned(), format!("Bearer {key}")));
                 }
                 let body = openai::body(settings, system_prompt, messages, tools)?;
-                (body, State::OpenAi(openai::Accumulator::new()))
+                (
+                    body,
+                    State::OpenAi(openai::Accumulator::new(
+                        settings.reasoning,
+                        settings.compat.supports_finish_reason,
+                    )),
+                )
             }
             Protocol::Anthropic => {
                 if let Some(key) = &settings.api_key {

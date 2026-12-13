@@ -2,7 +2,7 @@
 
 use super::{done, incomplete, outcome_text, parse_arguments, protocol_error, Progress};
 use crate::sse::SseEvent;
-use crate::ModelSettings;
+use crate::{MaxTokensField, ModelSettings, ThinkingFormat};
 use agent_core::{Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec, Usage};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -18,13 +18,27 @@ pub(crate) fn body(
         entries.push(json!({ "role": "system", "content": system_prompt }));
     }
     for message in messages {
-        entries.push(message_value(message)?);
+        entries.push(message_value(message, settings)?);
     }
 
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(settings.model.clone()));
     body.insert("stream".to_owned(), Value::Bool(true));
     body.insert("messages".to_owned(), Value::Array(entries));
+    if let Some(max_tokens) = settings.max_tokens {
+        let field = match settings.compat.max_tokens_field {
+            MaxTokensField::MaxTokens => "max_tokens",
+            MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
+        };
+        body.insert(field.to_owned(), json!(max_tokens));
+    }
+    if settings.compat.supports_usage_in_streaming {
+        body.insert(
+            "stream_options".to_owned(),
+            json!({ "include_usage": true }),
+        );
+    }
+    apply_thinking(&mut body, settings);
     if !tools.is_empty() {
         body.insert(
             "tools".to_owned(),
@@ -48,7 +62,54 @@ pub(crate) fn body(
     Ok(Value::Object(body))
 }
 
-fn message_value(message: &Message) -> Result<Value, ModelError> {
+/// thinking 参数按供应商的 wire 形式写入请求体。
+fn apply_thinking(body: &mut Map<String, Value>, settings: &ModelSettings) {
+    let Some(level) = settings.thinking.as_deref() else {
+        return;
+    };
+    let Some(format) = settings.compat.thinking_format else {
+        return;
+    };
+    let enabled = level != "off";
+    match format {
+        ThinkingFormat::Openai => {
+            if let Some(effort) = settings.compat.reasoning_effort_map.get(level) {
+                body.insert("reasoning_effort".to_owned(), Value::String(effort.clone()));
+            } else if enabled {
+                body.insert(
+                    "reasoning_effort".to_owned(),
+                    Value::String(level.to_owned()),
+                );
+            }
+        }
+        ThinkingFormat::Deepseek => {
+            body.insert(
+                "thinking".to_owned(),
+                json!({ "type": if enabled { "enabled" } else { "disabled" } }),
+            );
+            if enabled {
+                let effort = settings
+                    .compat
+                    .reasoning_effort_map
+                    .get(level)
+                    .cloned()
+                    .unwrap_or_else(|| level.to_owned());
+                body.insert("reasoning_effort".to_owned(), Value::String(effort));
+            }
+        }
+        ThinkingFormat::Qwen => {
+            body.insert("enable_thinking".to_owned(), Value::Bool(enabled));
+        }
+        ThinkingFormat::Zai => {
+            body.insert(
+                "thinking".to_owned(),
+                json!({ "type": if enabled { "enabled" } else { "disabled" } }),
+            );
+        }
+    }
+}
+
+fn message_value(message: &Message, settings: &ModelSettings) -> Result<Value, ModelError> {
     Ok(match message {
         Message::User(text) => json!({ "role": "user", "content": text }),
         Message::Assistant {
@@ -56,12 +117,18 @@ fn message_value(message: &Message) -> Result<Value, ModelError> {
             reasoning,
             tool_calls,
         } => {
-            let mut value = json!({
-                "role": "assistant",
-                "content": if text.is_empty() { Value::Null } else { Value::String(text.clone()) },
-            });
-            if let Some(reasoning) = reasoning.as_deref().filter(|text| !text.is_empty()) {
-                value["reasoning_content"] = Value::String(reasoning.to_owned());
+            let content = if text.is_empty() {
+                if settings.compat.requires_non_null_assistant_content {
+                    Value::String(String::new())
+                } else {
+                    Value::Null
+                }
+            } else {
+                Value::String(text.clone())
+            };
+            let mut value = json!({ "role": "assistant", "content": content });
+            if settings.reasoning && settings.compat.requires_reasoning_content {
+                value["reasoning_content"] = Value::String(reasoning.clone().unwrap_or_default());
             }
             if !tool_calls.is_empty() {
                 let calls = tool_calls
@@ -96,6 +163,8 @@ fn message_value(message: &Message) -> Result<Value, ModelError> {
 pub(crate) struct Accumulator {
     text: String,
     reasoning: String,
+    parse_reasoning: bool,
+    supports_finish_reason: bool,
     calls: BTreeMap<usize, PartialCall>,
     finished: bool,
     stop_reason: Option<String>,
@@ -110,10 +179,12 @@ struct PartialCall {
 }
 
 impl Accumulator {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(parse_reasoning: bool, supports_finish_reason: bool) -> Self {
         Self {
             text: String::new(),
             reasoning: String::new(),
+            parse_reasoning,
+            supports_finish_reason,
             calls: BTreeMap::new(),
             finished: false,
             stop_reason: None,
@@ -148,12 +219,14 @@ impl Accumulator {
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 self.text.push_str(text);
             }
-            if let Some(reasoning) = delta
-                .get("reasoning_content")
-                .or_else(|| delta.get("reasoning"))
-                .and_then(Value::as_str)
-            {
-                self.reasoning.push_str(reasoning);
+            if self.parse_reasoning {
+                if let Some(reasoning) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                {
+                    self.reasoning.push_str(reasoning);
+                }
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
@@ -186,7 +259,7 @@ impl Accumulator {
     }
 
     pub(crate) fn finish(&mut self) -> Result<Progress, ModelError> {
-        if !self.finished {
+        if !self.finished && self.supports_finish_reason {
             return Err(incomplete());
         }
         done(self.build()?)

@@ -6,7 +6,7 @@
 //! 错误文本不包含配置原文；api_key 值在错误文本中脱敏。
 
 use agent_core::Limits;
-use agent_model::{ModelSettings, Protocol};
+use agent_model::{is_thinking_level, ModelCompat, ModelSettings, Protocol};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,6 +27,7 @@ const MAX_CALL_TIMEOUT_S: u64 = 3600;
 const MAX_BATCH_BUDGET_S: u64 = 86400;
 const MAX_MODEL_TIMEOUT_S: u64 = 3600;
 const MAX_MODEL_BODY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MODEL_MAX_TOKENS: u64 = 1_000_000;
 const IO_FIX: &str = "check that the file is readable and not open in another program";
 
 #[derive(Debug, Clone)]
@@ -505,6 +506,23 @@ impl Config {
                     model.api_key = Some(trimmed);
                 }
             }
+            if let Some(level) = model.thinking.take() {
+                let normalized = level.trim().to_ascii_lowercase();
+                if normalized.is_empty() {
+                    changes.push(Normalized {
+                        field: field("thinking"),
+                        change: "empty value removed",
+                    });
+                } else {
+                    if normalized != level {
+                        changes.push(Normalized {
+                            field: field("thinking"),
+                            change: "normalized",
+                        });
+                    }
+                    model.thinking = Some(normalized);
+                }
+            }
         }
         self.normalized = changes;
     }
@@ -616,6 +634,78 @@ impl Config {
                     format!("max_request_body_bytes must be between 1 and {MAX_MODEL_BODY_BYTES}"),
                     "pick a request body limit in bytes",
                 ));
+            }
+            if let Some(max_tokens) = model.max_tokens {
+                if max_tokens == 0 || max_tokens > MAX_MODEL_MAX_TOKENS {
+                    return Err(self.error(
+                        "CONFIG_LIMIT",
+                        &format!("model.{name}.max_tokens"),
+                        format!("max_tokens must be between 1 and {MAX_MODEL_MAX_TOKENS}"),
+                        "pick an output token limit",
+                    ));
+                }
+            }
+            if let Some(level) = &model.thinking {
+                if !is_thinking_level(level) {
+                    return Err(self.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.thinking"),
+                        format!(
+                            "thinking level {level:?} is not supported; use off, minimal, low, medium, high, xhigh, or max"
+                        ),
+                        "pick a supported thinking level",
+                    ));
+                }
+                if !model.reasoning {
+                    return Err(self.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.thinking"),
+                        "thinking requires reasoning = true",
+                        "set reasoning = true for a thinking model",
+                    ));
+                }
+                if model.compat.thinking_format.is_none() {
+                    return Err(self.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.compat.thinking_format"),
+                        "thinking requires compat.thinking_format",
+                        "set compat.thinking_format to openai, deepseek, qwen, or zai",
+                    ));
+                }
+            }
+            if model.reasoning && model.provider == "anthropic" {
+                return Err(self.error(
+                    "CONFIG_FIELD",
+                    &format!("model.{name}.reasoning"),
+                    "reasoning is not supported for the anthropic protocol yet",
+                    "use provider = \"openai-compatible\" for thinking models",
+                ));
+            }
+            if model.compat.requires_reasoning_content && !model.reasoning {
+                return Err(self.error(
+                    "CONFIG_FIELD",
+                    &format!("model.{name}.compat.requires_reasoning_content"),
+                    "requires_reasoning_content needs reasoning = true",
+                    "set reasoning = true or remove the compat flag",
+                ));
+            }
+            if model.provider == "anthropic" && model.compat != ModelCompat::default() {
+                return Err(self.error(
+                    "CONFIG_FIELD",
+                    &format!("model.{name}.compat"),
+                    "compat is only supported for openai-compatible",
+                    "remove [model.<name>.compat] for Anthropic models",
+                ));
+            }
+            for level in model.compat.reasoning_effort_map.keys() {
+                if !is_thinking_level(level) {
+                    return Err(self.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.compat.reasoning_effort_map"),
+                        format!("reasoning_effort_map key {level:?} is not a thinking level"),
+                        "use off, minimal, low, medium, high, xhigh, or max as keys",
+                    ));
+                }
             }
         }
         let limits = &self.limits;

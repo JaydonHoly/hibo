@@ -43,6 +43,16 @@
 | `model.<name>.timeout_s` | 整数 | `120` | `1..=3600`；单次等待上限 |
 | `model.<name>.call_total_timeout_s` | 整数 | `300` | `1..=3600`；必须不小于 `timeout_s` |
 | `model.<name>.max_request_body_bytes` | 整数 | `8388608` | `1..=67108864`；发给供应商的请求体上限 |
+| `model.<name>.reasoning` | 布尔 | `false` | 模型支持 thinking；关闭时不解析 `reasoning_content` |
+| `model.<name>.thinking` | 字符串 | 无 | 可选：`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`；需 `reasoning = true` 和 `compat.thinking_format` |
+| `model.<name>.max_tokens` | 整数 | 无 | 可选，`1..=1000000`；OpenAI 用 `max_tokens` 或 `max_completion_tokens`，Anthropic 覆盖默认 8192 |
+| `model.<name>.compat.requires_reasoning_content` | 布尔 | `false` | 回放 assistant 时带 `reasoning_content`，缺失补空串 |
+| `model.<name>.compat.requires_non_null_assistant_content` | 布尔 | `false` | 纯工具调用的 assistant 消息用 `""` 而不是 `null` |
+| `model.<name>.compat.supports_usage_in_streaming` | 布尔 | `false` | 发送 `stream_options.include_usage` |
+| `model.<name>.compat.supports_finish_reason` | 布尔 | `true` | 端点流里是否给 `finish_reason`；`false` 时流结束即视为完成 |
+| `model.<name>.compat.thinking_format` | 字符串 | 无 | `openai`/`deepseek`/`qwen`/`zai` |
+| `model.<name>.compat.reasoning_effort_map` | 表 | 空 | thinking 级别到供应商 effort 的映射 |
+| `model.<name>.compat.max_tokens_field` | 字符串 | `max_tokens` | `max_tokens` 或 `max_completion_tokens` |
 | `limits.parallel` | 整数 | `32` | `1..=4096`；每类并行上限 |
 | `limits.heavy` | 整数 | `4` | `1..=1024`；重任务上限 |
 | `limits.in_flight` | 整数 | `512` | `1..=65536`；三类合计的全局上限 |
@@ -53,9 +63,13 @@
 
 - `in_flight >= parallel` 且 `in_flight >= heavy`。否则类配额不可达。
 - 一个 turn 可以包含多批。`batch_budget_s` 只限制单批，不限制整个 turn。
-- `call_total_timeout_s >= timeout_s`。相等时给 `CONFIG_RETRY_UNREACHABLE` 告警，因为重试没有时间预算。
+- `call_total_timeout_s >= timeout_s`。相等时给 `CONFIG_RETRY_UNREACHABLE` 告警，因为首次等待可能耗尽重试预算。
 - `max_request_body_bytes` 是最后一道输入上限，不是模型 token 窗口。上下文压缩由上下文管理模块负责。
 - 一个 turn 可以包含多次模型调用。`call_total_timeout_s` 只限制单次调用，不限制整个 turn。
+- `thinking` 需要 `reasoning = true` 且 `compat.thinking_format` 已设置。
+- `compat.requires_reasoning_content` 需要 `reasoning = true`。
+- Anthropic 协议当前不支持 `reasoning` 与 `[model.<name>.compat]`；这些只用于 OpenAI 兼容端点。
+- `reasoning_effort_map` 的键必须是合法 thinking 级别。值必须是供应商接受的 effort。
 - 当前 schema 没有 `[server]`。服务端监听地址由启动器固定为 loopback 临时端口，不来自配置。
 - `[web]` 段随 P0 加入，加入时按第 3 节演进。
 - 未知字段拒绝。配置错误不会静默忽略。

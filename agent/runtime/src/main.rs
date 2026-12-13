@@ -168,6 +168,15 @@ fn print_show(home: &Home, loaded: &Loaded, log: &Option<PathBuf>) {
             model.call_total_timeout_s,
             model.max_request_body_bytes
         );
+        println!(
+            "         reasoning {}, thinking {}, max tokens {}",
+            if model.reasoning { "on" } else { "off" },
+            model.thinking.as_deref().unwrap_or("provider default"),
+            model
+                .max_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "provider default".to_owned())
+        );
     }
     println!(
         "limits:  parallel {}, heavy {}, in_flight {}, call_timeout_s {}, batch_budget_s {}",

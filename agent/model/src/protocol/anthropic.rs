@@ -20,7 +20,7 @@ pub(crate) fn body(
 ) -> Result<Value, ModelError> {
     let mut body = json!({
         "model": settings.model,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": settings.max_tokens.unwrap_or(MAX_TOKENS),
         "messages": messages_value(messages)?,
         "stream": true,
     });

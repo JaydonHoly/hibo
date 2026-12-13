@@ -32,6 +32,28 @@ timeout_s = 120
 call_total_timeout_s = 300
 # 发给供应商的请求体字节上限。超过时不发送，直接报 context_too_large。
 max_request_body_bytes = 8388608
+# 模型支持 thinking。关闭时不会解析 reasoning_content。
+reasoning = true
+# thinking 级别：off/minimal/low/medium/high/xhigh/max。缺省用供应商默认。
+thinking = "high"
+# 输出 token 上限。DeepSeek V4 最大 384K。
+max_tokens = 384000
+
+# 端点兼容差异。只打开经过验证的项。
+[model.deepseek.compat]
+# DeepSeek 带 tools 时要求回放所有历史 reasoning_content。
+requires_reasoning_content = true
+# thinking 参数形式：openai / deepseek / qwen / zai。
+thinking_format = "deepseek"
+# 请求 usage。部分兼容端点不支持时关掉。
+supports_usage_in_streaming = true
+
+[model.deepseek.compat.reasoning_effort_map]
+minimal = "high"
+low = "high"
+medium = "high"
+high = "high"
+xhigh = "max"
 
 # [model.claude]
 # provider = "anthropic"
@@ -39,6 +61,29 @@ max_request_body_bytes = 8388608
 # model = "claude-sonnet-4-5"
 # api_key = ""
 # timeout_s = 120
+# max_tokens = 8192
+
+# [model.qwen]
+# provider = "openai-compatible"
+# base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# model = "qwen-plus"
+# api_key = ""
+# reasoning = true
+# thinking = "high"
+# max_tokens = 8192
+# [model.qwen.compat]
+# thinking_format = "qwen"
+
+# [model.glm]
+# provider = "openai-compatible"
+# base_url = "https://open.bigmodel.cn/api/paas/v4"
+# model = "<glm-model-id>"
+# api_key = ""
+# reasoning = true
+# thinking = "high"
+# max_tokens = 8192
+# [model.glm.compat]
+# thinking_format = "zai"
 
 [limits]
 # parallel 与 heavy 是每类上限。in_flight 是三类合计的全局上限。
