@@ -82,7 +82,7 @@ spawn → initialize → tools/list → ready
 
 ### 2.4 注册表
 
-`Toolbox::names()` 与 `class_of()` 从只读快照读取，`run()` 按名称路由。注册表支持运行时增删，turn 循环不感知进程重启。
+`Toolbox::specs()` 与 `class_of()` 从只读快照读取，`run()` 按名称路由。注册表支持运行时增删，turn 循环不感知进程重启。
 
 工具名冲突时拒绝加载新扩展，保留旧版本，并记录错误。禁止同名覆盖。
 

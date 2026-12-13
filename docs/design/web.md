@@ -35,7 +35,7 @@ graph TD
   N -->|HTTP + SSE, Bearer| A["agent-api（Rust）"]
   A --> R["agent-runtime"]
   R --> S["agent-store"]
-  R --> M["agent-model（预留）"]
+  R --> M["agent-model"]
   R --> T["agent-tools"]
   T --> X["工具扩展 sidecar"]
   N --> U["UI 扩展模块"]
@@ -261,7 +261,7 @@ flowchart LR
 | 阶段 | 交付 |
 | --- | --- |
 | P0 | `agent-api` 骨架（health、tools、messages、SSE、EchoModel）、启动器、Node 代理、最小聊天页 |
-| P1 | `agent-model` 真实 provider、取消、错误码 |
+| P1 | `agent-model` 真实 provider、取消、错误码（已交付）；`agent-api` 接入 |
 | P2 | 快照与续传、多会话、历史回放 |
 | P3 | 工具扩展 sidecar、UI 扩展加载与热重载 |
 | P4 | 打包、孤儿清理验收、日志关联 |

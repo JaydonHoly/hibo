@@ -2,7 +2,7 @@
 //! 运行：cargo run -p agent-runtime --example run_loop
 use agent_core::{
     ExecClass, Limits, Message, Model, ModelError, ModelResponse, Outcome, Store, Tool, ToolCall,
-    TurnCtx, TurnError,
+    ToolSpec, TurnCtx, TurnError,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -19,6 +19,14 @@ struct Echo;
 impl Tool for Echo {
     fn name(&self) -> &str {
         "echo"
+    }
+
+    fn description(&self) -> &str {
+        "Echo the arguments back."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
     }
 
     fn class(&self, _args: &Value) -> ExecClass {
@@ -39,7 +47,7 @@ impl Model for Scripted {
     async fn complete(
         &self,
         messages: &[Message],
-        _tools: &[String],
+        _tools: &[ToolSpec],
         _cancel: &CancellationToken,
     ) -> Result<ModelResponse, ModelError> {
         let mut step = self.step.lock().unwrap();

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 agent-core.workspace = true
 agent-log.workspace = true
+agent-model.workspace = true
 dirs = "6"
 serde.workspace = true
 toml = "0.8"

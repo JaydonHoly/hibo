@@ -1,0 +1,88 @@
+//! 用配置里的模型跑完一个 turn，打印最终回答。
+//! 运行：cargo run -p agent-runtime --example live_turn -- --home <dir> "你好"
+
+use agent_core::{Store, TurnCtx};
+use agent_runtime::config::{resolve_home, Config};
+use agent_runtime::Runtime;
+use agent_store::JsonlStore;
+use agent_tools::Registry;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (home, prompt) = parse_args()?;
+    let home = resolve_home(home)?;
+    let loaded = Config::load(&home.path)?;
+    for warning in &loaded.warnings {
+        eprintln!("warning: {}: {}", warning.code, warning.message);
+    }
+    let config = loaded.config;
+    eprintln!(
+        "home:  {}\nmodel: {} -> {} via {}",
+        home.path.display(),
+        config.agent.model,
+        config.model().model,
+        config.model().base_url
+    );
+
+    let model = agent_runtime::build_model(&config)?;
+    let store = Arc::new(JsonlStore::open(config.data_root())?);
+    let id = format!(
+        "live-{}-{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+        std::process::id()
+    );
+    store
+        .seed(&id, &id, &prompt)
+        .map_err(|error| format!("seed: {error}"))?;
+
+    let runtime = Runtime::new(
+        store.clone(),
+        Arc::new(model),
+        Arc::new(Registry::new()),
+        config.limits(),
+        config.call_timeout(),
+    );
+    let ctx = TurnCtx {
+        turn: id.clone(),
+        session: id.clone(),
+        owner: "live".to_owned(),
+        cancel: CancellationToken::new(),
+        budget: config.batch_budget(),
+    };
+
+    if let Err(error) = runtime.run_turn(&ctx).await {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+    let state = store
+        .load(&id)
+        .await
+        .map_err(|error| format!("load: {error}"))?;
+    match state.final_text {
+        Some(text) => println!("{text}"),
+        None => eprintln!("no final answer; turn is resumable at step {}", state.step),
+    }
+    Ok(())
+}
+
+fn parse_args() -> Result<(Option<PathBuf>, String), String> {
+    let mut home = None;
+    let mut prompt = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--home" {
+            home = Some(PathBuf::from(args.next().ok_or("--home needs a value")?));
+        } else {
+            prompt.push(arg);
+        }
+    }
+    let prompt = prompt.join(" ");
+    if prompt.trim().is_empty() {
+        return Err("usage: live_turn [--home <dir>] <prompt>".to_owned());
+    }
+    Ok((home, prompt))
+}

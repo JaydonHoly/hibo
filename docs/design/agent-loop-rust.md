@@ -16,7 +16,7 @@ agent/
   tools/                   # 工具注册表、进程原语
   log/                     # 诊断日志：stderr + 按天轮转 JSON 文件
   runtime/                 # 组合根：组装端口、驱动 turn
-  model/                   # 预留：provider 客户端、SSE、重试、配额
+  model/                   # 模型客户端：协议适配、SSE、重试
   jobs/                    # 预留：supervisor 与 runner 两个二进制
   scheduler/               # 预留：队列、准入、worker 循环
   api/                     # 预留：axum 服务 + 启动器
@@ -35,7 +35,7 @@ web/                       # 预留：Node BFF 与浏览器应用
 | async-trait | `dyn Tool` 的动态派发 |
 | serde / serde_json | 事件、消息与参数 |
 | axum | HTTP 入口 |
-| reqwest + eventsource | 模型流 |
+| reqwest | 模型 HTTP；SSE 由 agent-model 解析 |
 | tracing / metrics | span 与指标 |
 | thiserror | 错误类型 |
 | nix / windows-sys | 进程组与杀树 |
@@ -79,10 +79,8 @@ pub enum Outcome {
 
 pub struct ToolSpec {
     pub name: String,
-    pub class: ExecClass,
-    pub supports_background: bool,
-    pub timeout: Duration,
-    pub job_ttl: Duration,
+    pub description: String,
+    pub parameters: Value,
 }
 
 pub struct JobHandle {
@@ -107,13 +105,19 @@ pub enum JobState {
 ```rust
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
-    fn spec(&self) -> &ToolSpec;
+    fn name(&self) -> &str;
 
-    fn class(&self, _args: &Value) -> ExecClass { self.spec().class.clone() }
+    fn description(&self) -> &str;
 
-    async fn call(&self, args: &Value, ctx: &CallCtx) -> Result<Value, String>;
+    fn parameters(&self) -> Value;
+
+    fn class(&self, args: &Value) -> ExecClass;
+
+    async fn call(&self, args: &Value) -> Result<Value, String>;
 }
 ```
+
+`ToolSpec` 是模型可见的声明。后台、超时与 job TTL 等执行元数据在 jobs 阶段加入，暂不在端口里。
 
 `async_trait` 有装箱开销。工具是 IO 密集型，可以忽略。Rust 的 async fn in trait 目前不能用于 `dyn Tool`。
 
@@ -154,11 +158,12 @@ pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         let events = deps.store.claim_job_events(ctx.turn).await?;
         let messages = assemble(&turn, &events, deps);
 
-        // 2. 调模型，流式累积。
+        // 2. 调模型，流式累积。取消归一为 TurnError::Cancelled，其余为 TurnError::Model。
         let response = deps
             .model
-            .stream(&messages, &deps.tools.schemas(), &ctx.cancel)
-            .await?;
+            .complete(&messages, &deps.tools.specs(), &ctx.cancel)
+            .await
+            .map_err(model_failure)?;
 
         // 3. 冻结本批。恢复时不再调模型。
         deps.store.freeze_step(ctx.turn, turn.next_step, &response).await?;
@@ -189,11 +194,11 @@ pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 2. 先写 `tool_result`，再写 `observation`，同一事务。
 3. 每个 await 点都受 turn token 约束。
 
-`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。6 个 e2e 测试覆盖：多步、观察顺序、错误即结果、取消、租约互斥、冻结重放。
+`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。7 个 e2e 测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、冻结重放。
 
 ## 5. 前台扇出
 
-完整代码在 [agent/core](../../agent/core/src/lib.rs)。`cargo test -p agent-core` 6 个通过。下面是核心片段，省略了 `new`、`Limits` 与测试。
+完整代码在 [agent/core](../../agent/core/src/lib.rs)。`cargo test -p agent-core` 7 个通过。下面是核心片段，省略了 `new`、`Limits` 与测试。
 
 ```rust
 pub struct Executor {
@@ -331,7 +336,7 @@ impl Executor {
 
 后台是工具声明的能力，不是运行时猜的：
 
-- `ToolSpec.supports_background = true` 时，模型可以传 `background: true`。
+- 工具声明带后台能力时（jobs 阶段扩展 `ToolSpec`），模型可以传 `background: true`。
 - 运行时校验。不支持就返回参数错误。
 - 前台调用等结果；后台调用立即返回句柄。
 
@@ -614,7 +619,7 @@ turn token
 
 ## 11. 测试
 
-单元：批执行器 6 个 + JSONL 存储 4 个 + 工具 3 个；集成：Turn 循环 6 个。共 19 个，`cargo test --workspace`。
+单元：批执行器 7 个 + JSONL 存储 4 个 + 工具 3 个；集成：Turn 循环 7 个。共 21 个，`cargo test --workspace`。
 
 集成：
 

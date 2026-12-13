@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "agent/core",
     "agent/log",
+    "agent/model",
     "agent/store",
     "agent/tools",
     "agent/runtime",
@@ -16,6 +17,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 agent-core = { path = "agent/core" }
 agent-log = { path = "agent/log" }
+agent-model = { path = "agent/model" }
 agent-store = { path = "agent/store" }
 agent-tools = { path = "agent/tools" }
 agent-runtime = { path = "agent/runtime" }

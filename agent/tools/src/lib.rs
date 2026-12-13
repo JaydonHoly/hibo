@@ -5,7 +5,7 @@
 
 mod process;
 
-use agent_core::{ExecClass, Tool, ToolCall, Toolbox};
+use agent_core::{ExecClass, Tool, ToolCall, ToolSpec, Toolbox};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -28,17 +28,25 @@ impl Registry {
         self
     }
 
-    pub fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.tools.keys().cloned().collect();
-        names.sort();
-        names
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        let mut specs: Vec<ToolSpec> = self
+            .tools
+            .values()
+            .map(|tool| ToolSpec {
+                name: tool.name().to_owned(),
+                description: tool.description().to_owned(),
+                parameters: tool.parameters(),
+            })
+            .collect();
+        specs.sort_by(|left, right| left.name.cmp(&right.name));
+        specs
     }
 }
 
 #[async_trait]
 impl Toolbox for Registry {
-    fn names(&self) -> Vec<String> {
-        Registry::names(self)
+    fn specs(&self) -> Vec<ToolSpec> {
+        Registry::specs(self)
     }
 
     fn class_of(&self, call: &ToolCall) -> ExecClass {
@@ -72,6 +80,18 @@ mod tests {
             "echo"
         }
 
+        fn description(&self) -> &str {
+            "Echo the arguments back."
+        }
+
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": { "x": { "type": "number" } },
+                "required": ["x"]
+            })
+        }
+
         fn class(&self, _args: &Value) -> ExecClass {
             ExecClass::Exclusive("echo".to_owned())
         }
@@ -94,7 +114,11 @@ mod tests {
         let mut registry = Registry::new();
         registry.add(Arc::new(Echo));
 
-        assert_eq!(registry.names(), vec!["echo".to_owned()]);
+        let specs = registry.specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "echo");
+        assert_eq!(specs[0].description, "Echo the arguments back.");
+        assert_eq!(specs[0].parameters["required"], json!(["x"]));
         assert_eq!(
             registry.class_of(&call("echo", json!({}))),
             ExecClass::Exclusive("echo".to_owned())

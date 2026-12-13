@@ -6,9 +6,9 @@
 
 本仓库实现 agent 运行时与本地 Web 前端。Rust 提供 agent 服务，Node BFF 提供页面与代理，浏览器负责渲染。
 
-已实现：领域内核、JSONL 存储、工具注册、组合根、配置、诊断日志。
+已实现：领域内核、JSONL 存储、工具注册、组合根、配置、诊断日志、模型客户端。
 
-预留：模型客户端、扩展 supervisor、HTTP/SSE 服务、Web 前端。
+预留：扩展 supervisor、HTTP/SSE 服务、Web 前端。
 
 ## 2. 分层
 
@@ -18,8 +18,8 @@
 | `agent-log` | 诊断日志：stderr + 按天轮转的 JSON 文件 | 无 | 已实现 |
 | `agent-store` | Turn 事件日志、租约、回放 | `agent-core` | 已实现 |
 | `agent-tools` | 工具注册表、进程原语 | `agent-core` | 已实现 |
-| `agent-runtime` | 组合根：组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-log` | 已实现 |
-| `agent-model` | provider 客户端、SSE、重试 | `agent-core` | 预留 |
+| `agent-runtime` | 组合根：组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-log` | 已实现 |
+| `agent-model` | provider 客户端、SSE、重试 | `agent-core` | 已实现 |
 | `agent-ext` | 工具扩展 supervisor、清单、stdio 协议 | `agent-core`、`agent-tools` | 预留 |
 | `agent-api` | HTTP/SSE 服务、启动器、进程监管 | `agent-runtime`、`agent-model`、`agent-ext`、`agent-log` | 预留 |
 | `agent-scheduler` | 队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
@@ -64,7 +64,15 @@ agent/
     config.rs              # 配置加载与校验测试
     cli.rs                 # agent-config 端到端测试
     turn.rs                # turn 级集成测试
-  model/                   # 预留：provider 客户端
+  model/src/
+    lib.rs                 # Client：Model 端口实现、重试、取消
+    protocol.rs            # 协议派发与共享映射
+    protocol/openai.rs     # OpenAI Chat Completions
+    protocol/anthropic.rs  # Anthropic Messages
+    sse.rs                 # SSE 帧解析
+    retry.rs               # 退避预算
+  model/tests/
+    model.rs               # 两协议、重试、超时、取消
   ext/                     # 预留：扩展 supervisor
   api/                     # 预留：axum 服务 + hi-agent 启动器
 web/
@@ -124,7 +132,8 @@ graph TD
   R --> C["agent-core"]
   R --> S["agent-store"]
   R --> T["agent-tools"]
-  R --> M["agent-model（预留）"]
+  R --> M["agent-model"]
+  M --> C
   X --> T
   X --> E["工具扩展进程"]
   N --> U["UI 扩展"]
@@ -203,7 +212,7 @@ flowchart LR
 
 新增一层时先改本文件，再写代码。
 
-- **模型客户端**：`agent-model` 实现 `Model`。负责流式累积、重试、配额。`core` 不感知协议。
+- **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、重试与取消。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
 - **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。
@@ -215,6 +224,7 @@ flowchart LR
 
 ```sh
 cargo test --workspace
+cargo test -p agent-model
 cargo run -p agent-runtime --example run_loop
 cargo run -p agent-runtime --bin agent-config -- validate
 # 预留，代码落地后启用

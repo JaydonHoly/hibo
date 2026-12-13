@@ -1,4 +1,4 @@
-use crate::{Executor, Model, Observation, Store, ToolCall, Toolbox};
+use crate::{Executor, Model, ModelError, ModelErrorKind, Observation, Store, ToolCall, Toolbox};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ pub enum TurnError {
     Busy(String),
     Incomplete,
     Store(String),
-    Model(String),
+    Model(ModelError),
 }
 
 impl fmt::Display for TurnError {
@@ -77,12 +77,12 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         let response = match state.frozen.clone() {
             Some(frozen) => frozen,
             None => {
-                let names = deps.tools.names();
+                let specs = deps.tools.specs();
                 let response = deps
                     .model
-                    .complete(&state.messages, &names, &ctx.cancel)
+                    .complete(&state.messages, &specs, &ctx.cancel)
                     .await
-                    .map_err(|error| TurnError::Model(error.0))?;
+                    .map_err(model_failure)?;
                 deps.store
                     .freeze(&ctx.turn, state.step, &response)
                     .await
@@ -150,5 +150,15 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         if !advanced {
             return Err(TurnError::Incomplete);
         }
+    }
+}
+
+/// 取消不是供应商失败。模型端把取消作为 `ModelErrorKind::Cancelled` 返回，
+/// 这里归一为 turn 级取消，调用方只按一个变体判断。
+fn model_failure(error: ModelError) -> TurnError {
+    if error.kind == ModelErrorKind::Cancelled {
+        TurnError::Cancelled
+    } else {
+        TurnError::Model(error)
     }
 }

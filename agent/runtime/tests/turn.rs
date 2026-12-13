@@ -1,6 +1,6 @@
 use agent_core::{
-    ExecClass, Limits, Message, Model, ModelError, ModelResponse, Observation, Outcome, Store,
-    Tool, ToolCall, TurnCtx, TurnError,
+    ExecClass, Limits, Message, Model, ModelError, ModelErrorKind, ModelResponse, Observation,
+    Outcome, Store, Tool, ToolCall, ToolSpec, TurnCtx, TurnError,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -19,6 +19,7 @@ async fn run(ctx: &TurnCtx, runtime: &Runtime) -> Result<(), TurnError> {
 struct Scripted {
     queue: Mutex<VecDeque<ModelResponse>>,
     calls: AtomicUsize,
+    specs: Mutex<Vec<ToolSpec>>,
 }
 
 impl Scripted {
@@ -26,11 +27,16 @@ impl Scripted {
         Self {
             queue: Mutex::new(responses.into()),
             calls: AtomicUsize::new(0),
+            specs: Mutex::new(Vec::new()),
         }
     }
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        self.specs.lock().unwrap().clone()
     }
 }
 
@@ -39,14 +45,32 @@ impl Model for Scripted {
     async fn complete(
         &self,
         _messages: &[Message],
-        _tools: &[String],
+        tools: &[ToolSpec],
         _cancel: &CancellationToken,
     ) -> Result<ModelResponse, ModelError> {
+        *self.specs.lock().unwrap() = tools.to_vec();
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut queue = self.queue.lock().unwrap();
         queue
             .pop_front()
-            .ok_or_else(|| ModelError("no scripted response".into()))
+            .ok_or_else(|| ModelError::new(ModelErrorKind::Protocol, "no scripted response"))
+    }
+}
+
+struct Cancelling;
+
+#[async_trait]
+impl Model for Cancelling {
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+        _cancel: &CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        Err(ModelError::new(
+            ModelErrorKind::Cancelled,
+            "model call cancelled",
+        ))
     }
 }
 
@@ -76,6 +100,14 @@ impl Delayed {
 impl Tool for Delayed {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn description(&self) -> &str {
+        "Run a delayed tool."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
     }
 
     fn class(&self, _args: &Value) -> ExecClass {
@@ -175,6 +207,12 @@ async fn multi_step_turn_runs_to_final_answer() {
     );
     assert_eq!(model.calls(), 2);
 
+    let specs = model.specs();
+    let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(specs[0].description, "Run a delayed tool.");
+    assert_eq!(specs[0].parameters, json!({ "type": "object" }));
+
     let tool_ids: Vec<String> = state
         .messages
         .iter()
@@ -266,6 +304,21 @@ async fn cancel_stops_the_turn() {
 
     let outcome = handle.await.unwrap();
     assert!(matches!(outcome, Err(TurnError::Cancelled)));
+}
+
+#[tokio::test]
+async fn cancellation_during_the_model_call_ends_the_turn_as_cancelled() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let outcome = run(
+        &ctx("t1", "s1"),
+        &runtime(store.clone(), Arc::new(Cancelling), Vec::new()),
+    )
+    .await;
+
+    assert!(matches!(outcome, Err(TurnError::Cancelled)));
+    assert!(store.load("t1").await.unwrap().final_text.is_none());
 }
 
 #[tokio::test]

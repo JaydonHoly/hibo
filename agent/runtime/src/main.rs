@@ -140,6 +140,14 @@ fn print_show(home: &Home, loaded: &Loaded, log: &Option<PathBuf>) {
     }
     println!("data:    {}", config.data_root().display());
     println!("version: {}", config.version);
+    println!(
+        "prompt:  {}",
+        if config.system_prompt().is_some() {
+            "custom"
+        } else {
+            "built-in"
+        }
+    );
     for (name, model) in &config.model {
         let selected = if *name == config.agent.model {
             ", selected"

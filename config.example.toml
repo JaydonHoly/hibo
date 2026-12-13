@@ -15,14 +15,24 @@ version = 1
 
 [agent]
 model = "deepseek"
+# 可选。留空时用内置指令。支持多行字符串。
+# system_prompt = "You are a coding agent."
 
 [model.deepseek]
+# provider 选择 wire protocol：openai-compatible 或 anthropic。
 provider = "openai-compatible"
 base_url = "https://api.deepseek.com"
 model = "deepseek-chat"
 # 填你的 key。本地模型可以留空。
 api_key = ""
 timeout_s = 120
+
+# [model.claude]
+# provider = "anthropic"
+# base_url = "https://api.anthropic.com"
+# model = "claude-sonnet-4-5"
+# api_key = ""
+# timeout_s = 120
 
 [limits]
 # parallel 与 heavy 是每类上限。in_flight 是三类合计的全局上限。

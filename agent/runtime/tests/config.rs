@@ -733,3 +733,79 @@ fn world_readable_config_warns() {
         .iter()
         .any(|warning| warning.code == "CONFIG_PERMISSIONS"));
 }
+
+#[test]
+fn system_prompt_is_optional_and_trimmed() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+system_prompt = "  be brief  "
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#,
+        "prompt",
+    )
+    .unwrap();
+    assert_eq!(config.system_prompt(), Some("be brief"));
+    assert!(config
+        .normalized()
+        .iter()
+        .any(|change| change.field == "agent.system_prompt"));
+
+    let empty = parse(
+        r#"
+[agent]
+model = "m"
+system_prompt = "   "
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#,
+        "prompt-empty",
+    )
+    .unwrap();
+    assert_eq!(empty.system_prompt(), None);
+}
+
+#[test]
+fn anthropic_provider_is_accepted() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude"
+"#,
+        "anthropic",
+    )
+    .unwrap();
+    assert_eq!(config.model().provider, "anthropic");
+}
+
+#[test]
+fn unsupported_provider_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+provider = "openai"
+base_url = "https://example.com"
+model = "m"
+"#,
+        "provider",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_FIELD");
+    assert_eq!(error.field(), Some("model.m.provider"));
+    assert!(error.message().contains("openai-compatible"), "{error}");
+    assert!(error.fix().unwrap().contains("anthropic"), "{error}");
+}

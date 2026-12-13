@@ -24,7 +24,8 @@
 
 - `version` 是整数。当前值为 `1`。
 - 读取 `1..=SUPPORTED_VERSION`。`0` 或超出支持范围的值拒绝。
-- 新增可选段或字段必须增加版本号。新段必须带默认值，使旧文件仍能在新版本解析。
+- 前期开发阶段，schema 变更不提升版本号。`agent.system_prompt` 直接加入当前 schema。
+- 对外发布后启用版本演进：新增可选段或字段增加版本号，新段带默认值，使旧文件仍能解析。
 - 降级不支持。旧版本读到新文件时拒绝，并提示删除文件重新生成。
 
 ## 4. Schema
@@ -34,7 +35,8 @@
 | `version` | 整数 | `1` | `1..=当前支持版本` |
 | `storage.root` | 路径 | `<home>/data` | 相对 home，也接受绝对路径；去首尾空白；不得包含 `..`；不得指向已存在的文件 |
 | `agent.model` | 字符串 | 无 | 必须命名一个 `[model.*]` 条目 |
-| `model.<name>.provider` | 字符串 | `openai-compatible` | 非空 |
+| `agent.system_prompt` | 字符串 | 无 | 可选；去首尾空白；空值视为未设置 |
+| `model.<name>.provider` | 字符串 | `openai-compatible` | `openai-compatible` 或 `anthropic`；由 `agent-model` 定义 |
 | `model.<name>.base_url` | 字符串 | 无 | `http`/`https`；有 host；端口 `1..=65535`；不带凭据、查询、片段 |
 | `model.<name>.model` | 字符串 | 无 | 非空 |
 | `model.<name>.api_key` | 字符串 | 无 | 可选；去首尾空白；空值视为未设置 |
@@ -58,6 +60,7 @@
 - 字符串字段去首尾空白。
 - `base_url` 去尾部 `/`。
 - 空 `api_key` 视为未设置。
+- 空 `agent.system_prompt` 视为未设置。
 - `storage.root` 去首尾空白。
 
 每项变更写 `config.normalized` 事件，并在 `agent-config show` 中列出。
@@ -151,6 +154,7 @@ graph TD
   CLI["agent-config"] --> CFG["agent-runtime::config"]
   CLI --> LOG["agent-log"]
   CFG --> CORE["agent-core::Limits"]
+  CFG --> MODEL["agent-model：ModelSettings / Protocol"]
   CFG --> FILE["<home>/config.toml"]
   CFG --> LOG
   API["agent-api（预留）"] -.-> CFG
@@ -192,7 +196,7 @@ flowchart TD
 | 配置热加载 | 只在启动时读取 |
 | 配置备份与回滚 | 恢复方式是删除文件重新生成 |
 | 外部密钥源 | 当前只支持文件内明文 |
-| provider 支持列表 | 由 `agent-model` 定义 |
+| provider 支持列表 | 由 `agent-model` 定义；配置只接受其中的 id |
 | 工具子进程的环境变量 | R10 要求的最小化在 launcher / ext 落地时处理 |
 | `[web]` 段 | P0 随启动器加入 |
 

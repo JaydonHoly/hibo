@@ -6,6 +6,7 @@
 //! 错误文本不包含配置原文；api_key 值在错误文本中脱敏。
 
 use agent_core::Limits;
+use agent_model::{ModelSettings, Protocol};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -197,7 +198,7 @@ pub struct Config {
     pub storage: StorageConfig,
     pub agent: AgentConfig,
     #[serde(default)]
-    pub model: BTreeMap<String, ModelConfig>,
+    pub model: BTreeMap<String, ModelSettings>,
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(skip)]
@@ -210,37 +211,14 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub model: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StorageConfig {
     pub root: Option<PathBuf>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelConfig {
-    #[serde(default = "default_provider")]
-    pub provider: String,
-    pub base_url: String,
-    pub model: String,
-    #[serde(default)]
-    pub api_key: Option<String>,
-    #[serde(default = "default_timeout_s")]
-    pub timeout_s: u64,
-}
-
-impl fmt::Debug for ModelConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModelConfig")
-            .field("provider", &self.provider)
-            .field("base_url", &self.base_url)
-            .field("model", &self.model)
-            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
-            .field("timeout_s", &self.timeout_s)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -390,6 +368,16 @@ impl Config {
         }
     }
 
+    /// 当前选中的模型条目。`validate` 保证该条目存在。
+    pub fn model(&self) -> &ModelSettings {
+        &self.model[&self.agent.model]
+    }
+
+    /// 用户提供的系统提示词。缺省时由模型客户端使用内置指令。
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.agent.system_prompt.as_deref()
+    }
+
     pub fn limits(&self) -> Limits {
         Limits {
             parallel: self.limits.parallel,
@@ -450,6 +438,23 @@ impl Config {
     fn normalize(&mut self) {
         let mut changes = Vec::new();
         trim(&mut self.agent.model, "agent.model", &mut changes);
+        if let Some(prompt) = self.agent.system_prompt.take() {
+            let trimmed = prompt.trim().to_owned();
+            if trimmed.is_empty() {
+                changes.push(Normalized {
+                    field: "agent.system_prompt".to_owned(),
+                    change: "empty value removed",
+                });
+            } else {
+                if trimmed != prompt {
+                    changes.push(Normalized {
+                        field: "agent.system_prompt".to_owned(),
+                        change: "trimmed",
+                    });
+                }
+                self.agent.system_prompt = Some(trimmed);
+            }
+        }
         if let Some(root) = &mut self.storage.root {
             let text = root.as_os_str().to_string_lossy().trim().to_owned();
             if text != root.as_os_str().to_string_lossy() {
@@ -543,12 +548,13 @@ impl Config {
                     "rename one of them",
                 ));
             }
-            if model.provider.is_empty() {
+            if Protocol::parse(&model.provider).is_none() {
+                let fix = format!("use one of: {}", Protocol::IDS.join(", "));
                 return Err(self.error(
                     "CONFIG_FIELD",
                     &format!("model.{name}.provider"),
-                    "provider is empty",
-                    "set provider, for example openai-compatible",
+                    format!("provider {:?} is not supported; {fix}", model.provider),
+                    &fix,
                 ));
             }
             if let Err(message) = validate_base_url(&model.base_url) {
@@ -1017,12 +1023,4 @@ fn is_local(base_url: &str) -> bool {
 
 fn default_version() -> u32 {
     1
-}
-
-fn default_provider() -> String {
-    "openai-compatible".to_owned()
-}
-
-fn default_timeout_s() -> u64 {
-    120
 }
