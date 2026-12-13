@@ -53,11 +53,13 @@ N 是 worker 实例数。C 是每实例的 turn 槽位数。
 
 执行类由工具清单声明。模型只产出 tool_use，不选择执行类。
 
-| 类 | 例子 | 单轮上限 | 全局上限 | 串行键 |
+| 类 | 例子 | 每类上限 | 全局上限 | 串行键 |
 | --- | --- | --- | --- | --- |
-| 并行 I/O | 搜索、HTTP、读文件 | 32 | 512 | 无 |
-| 独占 | 写文件、git、同一 workspace | 每键 1 | — | 资源 id |
-| 重任务 | build、test、browser | 4 | 16 | 无 |
+| 并行 I/O | 搜索、HTTP、读文件 | 32 | 三类共享 `in_flight` | 无 |
+| 独占 | 写文件、git、同一 workspace | 每键 1 | 三类共享 `in_flight` | 资源 id |
+| 重任务 | build、test、browser | 4 | 三类共享 `in_flight` | 无 |
+
+当前实现把三类配额放在进程内共享池：`parallel` 与 `heavy` 是每类上限，`in_flight` 是三类合计的全局上限。按 turn 的配额在调度器落地时复核。
 
 扇入规则：
 

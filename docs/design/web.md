@@ -74,6 +74,8 @@ open_browser = true
 
 该段在 P0 落地时加入 `config.example.toml`。当前模板尚未包含。
 
+当前 schema 也不含监听地址字段。Rust 监听 loopback 临时端口，不读配置。配置合同见 [config.md](../specs/config.md)。
+
 ### 4.1 Node 为什么不直接读 config.toml
 
 文件仍叫 `config.toml`，但解析器只有一个：Rust。Rust 校验后通过环境变量把 Node 需要的值传下去。

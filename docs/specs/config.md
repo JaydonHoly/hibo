@@ -1,0 +1,205 @@
+# 配置
+
+## 1. 适用范围
+
+本规范约束 `config.toml` 的定位、加载、校验、错误、告警与隐私。它不覆盖模型协议、HTTP API 或工具扩展清单。它也不规定各 crate 在何时消费这些配置值。
+
+## 2. 文件与定位
+
+- 唯一用户文件是 `<home>/config.toml`。
+- home 解析顺序：`--home` > `HIP_HOME` > `~/.hip`。
+- `~/path` 展开到用户目录。`~user` 拒绝。
+- home 由 Rust 创建。新目录在 Unix 上设为 `0700`。
+- 文件只由 Rust 解析。Node 接收解析后的环境变量，不读 TOML。
+
+首次启动写入模板。条件：
+
+- 文件不存在。文件存在时不覆盖。
+- 写入用临时文件 + rename。`0600`（Unix）。
+- 两个进程同时首启时，后到的 rename 失败，复用已存在的文件。
+
+恢复：删除 `config.toml` 后重新启动会生成新模板。`api_key` 需要重填。
+
+## 3. 版本
+
+- `version` 是整数。当前值为 `1`。
+- 读取 `1..=SUPPORTED_VERSION`。`0` 或超出支持范围的值拒绝。
+- 新增可选段或字段必须增加版本号。新段必须带默认值，使旧文件仍能在新版本解析。
+- 降级不支持。旧版本读到新文件时拒绝，并提示删除文件重新生成。
+
+## 4. Schema
+
+| 字段 | 类型 | 默认 | 约束 |
+| --- | --- | --- | --- |
+| `version` | 整数 | `1` | `1..=当前支持版本` |
+| `storage.root` | 路径 | `<home>/data` | 相对 home，也接受绝对路径；去首尾空白；不得包含 `..`；不得指向已存在的文件 |
+| `agent.model` | 字符串 | 无 | 必须命名一个 `[model.*]` 条目 |
+| `model.<name>.provider` | 字符串 | `openai-compatible` | 非空 |
+| `model.<name>.base_url` | 字符串 | 无 | `http`/`https`；有 host；端口 `1..=65535`；不带凭据、查询、片段 |
+| `model.<name>.model` | 字符串 | 无 | 非空 |
+| `model.<name>.api_key` | 字符串 | 无 | 可选；去首尾空白；空值视为未设置 |
+| `model.<name>.timeout_s` | 整数 | `120` | `1..=3600` |
+| `limits.parallel` | 整数 | `32` | `1..=4096`；每类并行上限 |
+| `limits.heavy` | 整数 | `4` | `1..=1024`；重任务上限 |
+| `limits.in_flight` | 整数 | `512` | `1..=65536`；三类合计的全局上限 |
+| `limits.call_timeout_s` | 整数 | `120` | `1..=3600`；单次工具调用上限 |
+| `limits.batch_budget_s` | 整数 | `600` | `1..=86400`；单批工具执行的墙钟上限 |
+
+约束：
+
+- `in_flight >= parallel` 且 `in_flight >= heavy`。否则类配额不可达。
+- 一个 turn 可以包含多批。`batch_budget_s` 只限制单批，不限制整个 turn。
+- 当前 schema 没有 `[server]`。服务端监听地址由启动器固定为 loopback 临时端口，不来自配置。
+- `[web]` 段随 P0 加入，加入时按第 3 节演进。
+- 未知字段拒绝。配置错误不会静默忽略。
+
+## 5. 归一化
+
+- 字符串字段去首尾空白。
+- `base_url` 去尾部 `/`。
+- 空 `api_key` 视为未设置。
+- `storage.root` 去首尾空白。
+
+每项变更写 `config.normalized` 事件，并在 `agent-config show` 中列出。
+
+## 6. 校验与告警
+
+### 6.1 错误码
+
+| 码 | 含义 |
+| --- | --- |
+| `CONFIG_HOME` | home 无法定位、创建或不是目录 |
+| `CONFIG_PATH` | 配置路径是目录 |
+| `CONFIG_SIZE` | 文件超过 1 MiB |
+| `CONFIG_IO` | 读、写或元数据失败 |
+| `CONFIG_ENCODING` | 文件不是 UTF-8 |
+| `CONFIG_EMPTY` | 文件只有空白 |
+| `CONFIG_PARSE` | TOML 语法或 schema 错误 |
+| `CONFIG_VERSION` | 版本不受支持 |
+| `CONFIG_FIELD` | 字段语义错误 |
+| `CONFIG_LIMIT` | 数值越界或跨字段约束不满足 |
+
+错误对象包含 `code`、`path`、`field`、`message`、`fix`。`message` 不包含配置原文。
+
+### 6.2 告警码
+
+告警不阻断启动。
+
+| 码 | 触发条件 |
+| --- | --- |
+| `CONFIG_EMPTY_API_KEY` | 远端模型没有 api_key |
+| `CONFIG_PLAINTEXT_KEY` | 远端模型用 `http://` 且设置了 api_key |
+| `CONFIG_TIMEOUT_UNREACHABLE` | `call_timeout_s > batch_budget_s` |
+| `CONFIG_SYNCED` | home 看起来在同步目录中 |
+| `CONFIG_SERVICE_PROFILE` | home 解析到服务账户 profile |
+| `CONFIG_DATA_MOVED` | 设置了 `storage.root`，旧 `<home>/data` 仍存在 |
+| `CONFIG_DATA_OUTSIDE_HOME` | 数据根在 home 之外 |
+| `CONFIG_PERMISSIONS` | Unix 上配置文件可被其他用户读取 |
+| `CONFIG_HOME_PERMISSIONS` | Unix 上 home 可被其他用户读取，且数据在 home 内 |
+| `CONFIG_HOME_SHARED` | Windows 上 home 在用户 profile 之外 |
+
+## 7. 隐私
+
+- `config.toml` 是明文 api key 的唯一存放处。
+- Unix：文件 `0600`，日志目录 `0700`，新建 home `0700`。已有 home 权限过宽时告警。
+- Windows：没有显式 DACL，依赖目录继承。home 在用户 profile 之外时给出告警。
+- 数据根在 home 之外时，目录权限不在本程序管理范围内，给出告警。
+- api key 不进入：日志、错误文本、`agent-config show`、API 响应。Rust 不把 api key 放进环境变量。
+- 解析错误不包含原始行。错误只给出位置与原因。`api_key` 的值在错误文本中替换为 `[redacted]`。
+- `base_url` 不得包含用户名或密码。凭据只放在 `api_key`。
+- 远端 `http://` 加 api_key 给出明文传输告警。
+- `show` 对 api_key 只输出 `set` 或 `missing`。
+- 日志按天轮转，保留 7 天。日志不参与状态恢复。
+- 删除配置重新生成后，api key 需要重新填写。
+
+## 8. 失败语义
+
+| 情况 | 结果 |
+| --- | --- |
+| 文件不存在 | 写模板后继续 |
+| 模板写入失败 | `CONFIG_IO`，不留下半截文件 |
+| 并发首启 | 一个进程写成功，另一个复用已存在文件 |
+| 文件不可读 | `CONFIG_IO` + fix |
+| 文件不是 UTF-8 | `CONFIG_ENCODING` + fix |
+| 文件为空 | `CONFIG_EMPTY` + fix |
+| 语法或 schema 错误 | `CONFIG_PARSE`，能定位时带行列位置（缺失字段除外），不带原文 |
+| 版本不支持 | `CONFIG_VERSION`，提示删除文件重新生成 |
+| 权限过宽 | Unix 告警（配置文件与 home）；Windows 只在 profile 外告警 |
+| 数据根在 home 外 | 告警。目录权限不由本程序管理 |
+| 日志目录不可用 | 降级为仅 stderr。进程不退出 |
+| `HIP_LOG` 非法 | 回退 `info` 并告警 |
+| 配置错误 | 在 `agent-config` 中总是写 stderr。日志可用时同时写 `config.error` |
+
+配置只在启动时读取。运行中修改文件不生效。
+
+## 9. CLI 合同
+
+```text
+agent-config [--home <dir>] [show|validate]
+```
+
+- `show`：stdout 输出生效值、归一化变更和告警。不输出 api_key。exit 0。
+- `validate`：成功输出 `ok: <path>`，exit 0。告警不影响退出码。
+- 配置错误：exit 1。stderr 输出一行 `error: <code>: <path>: <message> (fix: ...)`。
+- `--help` / `-h`：exit 0。
+- 诊断日志写 stderr。stdout 只放命令结果。
+
+## 10. 模块关系
+
+```mermaid
+graph TD
+  CLI["agent-config"] --> CFG["agent-runtime::config"]
+  CLI --> LOG["agent-log"]
+  CFG --> CORE["agent-core::Limits"]
+  CFG --> FILE["<home>/config.toml"]
+  CFG --> LOG
+  API["agent-api（预留）"] -.-> CFG
+  SCHED["agent-scheduler（预留）"] -.-> CFG
+```
+
+异常分支：配置错误写 stderr，并在日志可用时写 `config.error`。日志初始化失败不阻断配置校验。
+
+## 11. 数据流向
+
+```mermaid
+flowchart TD
+  H["resolve_home"] --> P["prepare_home"]
+  P -->|创建失败| E0["CONFIG_HOME"]
+  P --> L["agent_log::init"]
+  L --> LOAD["Config::load"]
+  LOAD -->|缺失| T["写模板（临时文件 + rename）"]
+  T --> R["fs::read"]
+  LOAD -->|存在| R
+  R -->|非 UTF-8| E1["CONFIG_ENCODING"]
+  R -->|IO 错误| E2["CONFIG_IO"]
+  R --> PARSE["toml::from_str"]
+  PARSE -->|语法或 schema| E3["CONFIG_PARSE（位置 + 脱敏）"]
+  PARSE --> NORM["normalize"]
+  NORM --> VAL["validate"]
+  VAL -->|字段| E4["CONFIG_FIELD"]
+  VAL -->|数值| E5["CONFIG_LIMIT"]
+  VAL --> WARN["warnings"]
+  WARN --> SHOW["show"]
+  WARN --> LOG["日志事件"]
+  WARN --> RUNTIME["组合根（预留）"]
+```
+
+## 12. 未处理
+
+| 项 | 原因 |
+| --- | --- |
+| Windows DACL 强制 | 当前只告警，不改 ACL |
+| 配置热加载 | 只在启动时读取 |
+| 配置备份与回滚 | 恢复方式是删除文件重新生成 |
+| 外部密钥源 | 当前只支持文件内明文 |
+| provider 支持列表 | 由 `agent-model` 定义 |
+| 工具子进程的环境变量 | R10 要求的最小化在 launcher / ext 落地时处理 |
+| `[web]` 段 | P0 随启动器加入 |
+
+## 13. 验证
+
+```sh
+cargo test --workspace
+cargo run -p agent-runtime --bin agent-config -- --home <dir> validate
+cargo run -p agent-runtime --bin agent-config -- --home <dir> show
+```

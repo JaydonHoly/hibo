@@ -3,6 +3,7 @@
 //! 配置目录按 `--home` > `HIP_HOME` > `~/.hip` 解析。
 //! 文件是 `<home>/config.toml`，含明文 api key，只允许当前用户读取。
 //! 日志不读取本文件，配置损坏时仍可记录。
+//! 错误文本不包含配置原文；api_key 值在错误文本中脱敏。
 
 use agent_core::Limits;
 use serde::Deserialize;
@@ -22,8 +23,9 @@ const MAX_PARALLEL: usize = 4096;
 const MAX_HEAVY: usize = 1024;
 const MAX_IN_FLIGHT: usize = 65536;
 const MAX_CALL_TIMEOUT_S: u64 = 3600;
-const MAX_TURN_BUDGET_S: u64 = 86400;
+const MAX_BATCH_BUDGET_S: u64 = 86400;
 const MAX_MODEL_TIMEOUT_S: u64 = 3600;
+const IO_FIX: &str = "check that the file is readable and not open in another program";
 
 #[derive(Debug, Clone)]
 pub struct ConfigError {
@@ -74,6 +76,7 @@ impl ConfigError {
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.code)?;
         if let Some(path) = &self.path {
             write!(f, "{}: ", path.display())?;
         }
@@ -191,16 +194,12 @@ pub struct Config {
     #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default)]
-    pub server: ServerConfig,
-    #[serde(default)]
     pub storage: StorageConfig,
     pub agent: AgentConfig,
     #[serde(default)]
     pub model: BTreeMap<String, ModelConfig>,
     #[serde(default)]
     pub limits: LimitsConfig,
-    #[serde(default)]
-    pub tools: ToolsConfig,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
@@ -210,25 +209,7 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
-    #[serde(default = "default_agent_name")]
-    pub name: String,
     pub model: String,
-    #[serde(default)]
-    pub system_prompt_file: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ServerConfig {
-    pub bind: String,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            bind: "127.0.0.1:8080".to_owned(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -269,7 +250,7 @@ pub struct LimitsConfig {
     pub heavy: usize,
     pub in_flight: usize,
     pub call_timeout_s: u64,
-    pub turn_budget_s: u64,
+    pub batch_budget_s: u64,
 }
 
 impl Default for LimitsConfig {
@@ -279,21 +260,15 @@ impl Default for LimitsConfig {
             heavy: 4,
             in_flight: 512,
             call_timeout_s: 120,
-            turn_budget_s: 600,
+            batch_budget_s: 600,
         }
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ToolsConfig {
-    pub enabled: Vec<String>,
 }
 
 impl Config {
     /// 读取 `<home>/config.toml`。文件不存在时写入模板，再按模板启动。
     pub fn load(home: &Path) -> Result<Loaded, ConfigError> {
-        ensure_home(home)?;
+        prepare_home(home)?;
         let path = home.join(CONFIG_FILE);
         if path.is_dir() {
             return Err(ConfigError::new(
@@ -310,7 +285,13 @@ impl Config {
             write_template(home)?
         };
         let metadata = fs::metadata(&path).map_err(|error| {
-            ConfigError::new("CONFIG_IO", Some(path.clone()), None, error, None)
+            ConfigError::new(
+                "CONFIG_IO",
+                Some(path.clone()),
+                None,
+                error,
+                Some(IO_FIX.to_owned()),
+            )
         })?;
         if metadata.len() > MAX_CONFIG_BYTES {
             return Err(ConfigError::new(
@@ -321,8 +302,24 @@ impl Config {
                 Some("keep config.toml under 1 MiB".to_owned()),
             ));
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|error| ConfigError::new("CONFIG_IO", Some(path), None, error, None))?;
+        let bytes = fs::read(&path).map_err(|error| {
+            ConfigError::new(
+                "CONFIG_IO",
+                Some(path.clone()),
+                None,
+                error,
+                Some(IO_FIX.to_owned()),
+            )
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            ConfigError::new(
+                "CONFIG_ENCODING",
+                Some(path.clone()),
+                None,
+                "config file is not valid UTF-8",
+                Some("save config.toml as UTF-8".to_owned()),
+            )
+        })?;
         let config = Self::parse(&text, home)?;
         let mut warnings = config.warnings();
         warnings.extend(load_warnings(home, &config));
@@ -348,12 +345,23 @@ impl Config {
             ));
         }
         let mut config: Config = toml::from_str(text).map_err(|error| {
+            let message = redact_secrets(text, &single_line(error.message()));
+            let message = match error.span() {
+                Some(span) if !message.starts_with("missing field") => {
+                    let (line, column) = line_column(text, span.start);
+                    format!("line {line}, column {column}: {message}")
+                }
+                _ => message,
+            };
             ConfigError::new(
                 "CONFIG_PARSE",
-                Some(path),
+                Some(path.clone()),
                 None,
-                error,
-                Some("fix the syntax near the reported line".to_owned()),
+                message,
+                Some(
+                    "fix the reported key or value, or delete config.toml to regenerate it"
+                        .to_owned(),
+                ),
             )
         })?;
         config.home = home;
@@ -382,13 +390,6 @@ impl Config {
         }
     }
 
-    pub fn system_prompt_path(&self) -> Option<PathBuf> {
-        self.agent
-            .system_prompt_file
-            .as_ref()
-            .map(|path| self.home.join(path))
-    }
-
     pub fn limits(&self) -> Limits {
         Limits {
             parallel: self.limits.parallel,
@@ -401,8 +402,9 @@ impl Config {
         Duration::from_secs(self.limits.call_timeout_s)
     }
 
-    pub fn turn_budget(&self) -> Duration {
-        Duration::from_secs(self.limits.turn_budget_s)
+    /// 单批工具执行的墙钟上限。一个 turn 可以包含多批。
+    pub fn batch_budget(&self) -> Duration {
+        Duration::from_secs(self.limits.batch_budget_s)
     }
 
     /// 与配置内容相关、与运行环境无关的告警。
@@ -412,20 +414,52 @@ impl Config {
             if model.api_key.is_none() && !is_local(&model.base_url) {
                 warnings.push(Warning {
                     code: "CONFIG_EMPTY_API_KEY",
-                    message: format!("model {name:?} has no api_key; remote calls will fail"),
+                    message: format!("model {name:?} has no api_key; remote calls may fail"),
                     fix: Some(format!(
                         "set model.{name}.api_key or point base_url to a local model"
                     )),
                 });
             }
+            if model.api_key.is_some()
+                && !is_local(&model.base_url)
+                && model.base_url.starts_with("http://")
+            {
+                warnings.push(Warning {
+                    code: "CONFIG_PLAINTEXT_KEY",
+                    message: format!(
+                        "model {name:?} sends api_key over plain http to {}",
+                        model.base_url
+                    ),
+                    fix: Some("use https:// for remote models".to_owned()),
+                });
+            }
+        }
+        if self.limits.call_timeout_s > self.limits.batch_budget_s {
+            warnings.push(Warning {
+                code: "CONFIG_TIMEOUT_UNREACHABLE",
+                message: format!(
+                    "call_timeout_s {} exceeds batch_budget_s {}; the batch budget ends each call first",
+                    self.limits.call_timeout_s, self.limits.batch_budget_s
+                ),
+                fix: Some("raise batch_budget_s or lower call_timeout_s".to_owned()),
+            });
         }
         warnings
     }
 
     fn normalize(&mut self) {
         let mut changes = Vec::new();
-        trim(&mut self.agent.name, "agent.name", &mut changes);
         trim(&mut self.agent.model, "agent.model", &mut changes);
+        if let Some(root) = &mut self.storage.root {
+            let text = root.as_os_str().to_string_lossy().trim().to_owned();
+            if text != root.as_os_str().to_string_lossy() {
+                *root = PathBuf::from(text);
+                changes.push(Normalized {
+                    field: "storage.root".to_owned(),
+                    change: "trimmed",
+                });
+            }
+        }
         for (name, model) in self.model.iter_mut() {
             let field = |key: &str| format!("model.{name}.{key}");
             trim(&mut model.provider, &field("provider"), &mut changes);
@@ -466,10 +500,10 @@ impl Config {
                 "CONFIG_VERSION",
                 "version",
                 format!(
-                    "config version {} is not supported (this build reads {SUPPORTED_VERSION})",
+                    "config version {} is not supported (this build reads 1 to {SUPPORTED_VERSION})",
                     self.version
                 ),
-                "use a config written by this build",
+                "delete config.toml to regenerate it with this build",
             ));
         }
         if self.agent.model.is_empty() {
@@ -548,7 +582,7 @@ impl Config {
                 "CONFIG_LIMIT",
                 "limits.parallel",
                 format!("parallel must be between 1 and {MAX_PARALLEL}"),
-                "pick a per-turn concurrency limit",
+                "pick a per-class concurrency limit",
             ));
         }
         if limits.heavy == 0 || limits.heavy > MAX_HEAVY {
@@ -556,7 +590,7 @@ impl Config {
                 "CONFIG_LIMIT",
                 "limits.heavy",
                 format!("heavy must be between 1 and {MAX_HEAVY}"),
-                "pick a per-turn heavy limit",
+                "pick a per-class heavy limit",
             ));
         }
         if limits.in_flight == 0 || limits.in_flight > MAX_IN_FLIGHT {
@@ -564,7 +598,7 @@ impl Config {
                 "CONFIG_LIMIT",
                 "limits.in_flight",
                 format!("in_flight must be between 1 and {MAX_IN_FLIGHT}"),
-                "pick a global concurrency limit",
+                "pick a global in-flight limit",
             ));
         }
         if limits.in_flight < limits.parallel {
@@ -575,6 +609,14 @@ impl Config {
                 "raise in_flight or lower parallel",
             ));
         }
+        if limits.in_flight < limits.heavy {
+            return Err(self.error(
+                "CONFIG_LIMIT",
+                "limits.in_flight",
+                "in_flight must be at least heavy",
+                "raise in_flight or lower heavy",
+            ));
+        }
         if limits.call_timeout_s == 0 || limits.call_timeout_s > MAX_CALL_TIMEOUT_S {
             return Err(self.error(
                 "CONFIG_LIMIT",
@@ -583,20 +625,12 @@ impl Config {
                 "pick a timeout in seconds",
             ));
         }
-        if limits.turn_budget_s == 0 || limits.turn_budget_s > MAX_TURN_BUDGET_S {
+        if limits.batch_budget_s == 0 || limits.batch_budget_s > MAX_BATCH_BUDGET_S {
             return Err(self.error(
                 "CONFIG_LIMIT",
-                "limits.turn_budget_s",
-                format!("turn_budget_s must be between 1 and {MAX_TURN_BUDGET_S}"),
+                "limits.batch_budget_s",
+                format!("batch_budget_s must be between 1 and {MAX_BATCH_BUDGET_S}"),
                 "pick a budget in seconds",
-            ));
-        }
-        if let Err(message) = validate_bind(&self.server.bind) {
-            return Err(self.error(
-                "CONFIG_FIELD",
-                "server.bind",
-                message,
-                "use host:port, for example 127.0.0.1:8080",
             ));
         }
         if let Some(root) = &self.storage.root {
@@ -608,10 +642,26 @@ impl Config {
                     "remove the field to use <home>/data",
                 ));
             }
+            if root.components().any(|part| part.as_os_str() == "..") {
+                return Err(self.error(
+                    "CONFIG_FIELD",
+                    "storage.root",
+                    "storage.root must not contain ..",
+                    "use an absolute path outside home, or keep the data under home",
+                ));
+            }
+            let data_root = self.data_root();
+            if data_root.exists() && !data_root.is_dir() {
+                return Err(self.error(
+                    "CONFIG_FIELD",
+                    "storage.root",
+                    "storage.root points to a file",
+                    "point storage.root to a directory or remove it",
+                ));
+            }
         }
         Ok(())
     }
-
     fn error(
         &self,
         code: &'static str,
@@ -640,37 +690,137 @@ fn trim(value: &mut String, field: &str, changes: &mut Vec<Normalized>) {
     }
 }
 
+/// 把 span 的字节偏移转成 1 起始的行号与列号（列按字符计）。
+fn line_column(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let offset = (0..=offset)
+        .rev()
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(0);
+    let before = &text.as_bytes()[..offset];
+    let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+    let line_start = before
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let column = text[line_start..offset].chars().count() + 1;
+    (line, column)
+}
+
+/// 把错误文本压成一行。
+fn single_line(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 从错误文本中移除 api_key 的值。解析消息不带原文；这里再兜一层。
+fn redact_secrets(raw: &str, message: &str) -> String {
+    let mut message = message.to_owned();
+    for value in secret_values(raw) {
+        if message.contains(&value) {
+            message = message.replace(&value, "[redacted]");
+        }
+    }
+    message
+}
+
+/// 收集配置中 api_key 的值。支持表、点号和内联表写法。
+fn secret_values(raw: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut rest = raw;
+    while let Some(index) = rest.find("api_key") {
+        rest = &rest[index + "api_key".len()..];
+        let after = rest.trim_start();
+        let Some(after) = after.strip_prefix('=') else {
+            continue;
+        };
+        let after = after.trim_start();
+        let value = if let Some(after) = after.strip_prefix('"') {
+            after.split('"').next().unwrap_or_default()
+        } else if let Some(after) = after.strip_prefix('\'') {
+            after.split('\'').next().unwrap_or_default()
+        } else {
+            after
+                .split(|c: char| c.is_whitespace() || c == ',' || c == '}' || c == '#')
+                .next()
+                .unwrap_or_default()
+        };
+        if value.len() >= 8 {
+            values.push(value.to_owned());
+        }
+    }
+    values
+}
+
 fn validate_base_url(base_url: &str) -> Result<(), String> {
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+    let (scheme, rest) = base_url
+        .split_once("://")
+        .ok_or_else(|| "base_url must start with http:// or https://".to_owned())?;
+    if scheme != "http" && scheme != "https" {
         return Err("base_url must start with http:// or https://".to_owned());
     }
-    let rest = base_url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or_default();
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.starts_with(':') {
+    if rest.is_empty() {
         return Err("base_url has no host".to_owned());
+    }
+    if rest.contains(['?', '#']) {
+        return Err("base_url must not contain a query or fragment".to_owned());
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("base_url has no host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("base_url must not contain credentials; use api_key".to_owned());
     }
     if authority.chars().any(char::is_whitespace) {
         return Err("base_url host contains whitespace".to_owned());
     }
-    Ok(())
-}
-
-fn validate_bind(bind: &str) -> Result<(), String> {
-    let (host, port) = bind
-        .rsplit_once(':')
-        .ok_or_else(|| "bind has no port".to_owned())?;
-    if host.trim().is_empty() {
-        return Err("bind has no host".to_owned());
+    let (host, port) = split_host_port(authority)?;
+    if host.is_empty() {
+        return Err("base_url has no host".to_owned());
     }
-    port.parse::<u16>()
-        .map_err(|_| "bind port is not a number".to_owned())?;
+    if port == Some(0) {
+        return Err("base_url port must be between 1 and 65535".to_owned());
+    }
     Ok(())
 }
 
-fn ensure_home(home: &Path) -> Result<(), ConfigError> {
+fn split_host_port(authority: &str) -> Result<(&str, Option<u16>), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "base_url has an unterminated IPv6 host".to_owned())?;
+        let port = match tail.strip_prefix(':') {
+            Some(port) => Some(parse_port(port)?),
+            None if tail.is_empty() => None,
+            None => return Err("base_url has an invalid host:port".to_owned()),
+        };
+        return Ok((host, port));
+    }
+    match authority.rsplit_once(':') {
+        None => Ok((authority, None)),
+        Some((host, port)) => {
+            if host.contains(':') {
+                return Err(
+                    "base_url must bracket the IPv6 host, for example http://[::1]:8080".to_owned(),
+                );
+            }
+            Ok((host, Some(parse_port(port)?)))
+        }
+    }
+}
+
+fn parse_port(value: &str) -> Result<u16, String> {
+    if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+        return Err("base_url port is not a number".to_owned());
+    }
+    value
+        .parse::<u16>()
+        .map_err(|_| "base_url port must be between 1 and 65535".to_owned())
+}
+
+/// 创建 home 目录。新目录在 Unix 设为 0700。已存在的目录不改权限。
+pub fn prepare_home(home: &Path) -> Result<(), ConfigError> {
     if home.exists() {
         if !home.is_dir() {
             return Err(ConfigError::new(
@@ -684,7 +834,13 @@ fn ensure_home(home: &Path) -> Result<(), ConfigError> {
         return Ok(());
     }
     fs::create_dir_all(home).map_err(|error| {
-        ConfigError::new("CONFIG_HOME", Some(home.to_owned()), None, error, None)
+        ConfigError::new(
+            "CONFIG_HOME",
+            Some(home.to_owned()),
+            None,
+            error,
+            Some("check that the parent directory is writable".to_owned()),
+        )
     })?;
     #[cfg(unix)]
     {
@@ -733,6 +889,39 @@ fn load_warnings(home: &Path, config: &Config) -> Vec<Warning> {
     if let Some(warning) = permission_warning(&config.path()) {
         warnings.push(warning);
     }
+    #[cfg(unix)]
+    if config.data_root().starts_with(home) {
+        if let Some(warning) = home_permission_warning(home) {
+            warnings.push(warning);
+        }
+    }
+    if !config.data_root().starts_with(home) {
+        warnings.push(Warning {
+            code: "CONFIG_DATA_OUTSIDE_HOME",
+            message: format!(
+                "data root {} is outside home; its directory permissions are not managed by this app",
+                config.data_root().display()
+            ),
+            fix: Some(
+                "keep the data under home or restrict the data directory permissions".to_owned(),
+            ),
+        });
+    }
+    #[cfg(windows)]
+    if let Some(profile) = dirs::home_dir() {
+        if outside_profile(home, &profile) {
+            warnings.push(Warning {
+                code: "CONFIG_HOME_SHARED",
+                message: format!(
+                    "home {} is outside the user profile; config.toml is protected by inherited Windows ACLs only",
+                    home.display()
+                ),
+                fix: Some(
+                    "pass --home inside the user profile or restrict the directory ACL".to_owned(),
+                ),
+            });
+        }
+    }
     let lower = home.to_string_lossy().to_lowercase();
     if ["onedrive", "dropbox", "icloud", "google drive"]
         .iter()
@@ -771,6 +960,16 @@ fn load_warnings(home: &Path, config: &Config) -> Vec<Warning> {
     warnings
 }
 
+#[cfg(windows)]
+fn outside_profile(home: &Path, profile: &Path) -> bool {
+    let home = home.to_string_lossy().to_lowercase();
+    let profile = profile.to_string_lossy().to_lowercase();
+    if home == profile {
+        return false;
+    }
+    !(home.starts_with(&format!("{profile}\\")) || home.starts_with(&format!("{profile}/")))
+}
+
 #[cfg(unix)]
 fn permission_warning(path: &Path) -> Option<Warning> {
     use std::os::unix::fs::PermissionsExt;
@@ -788,20 +987,36 @@ fn permission_warning(path: &Path) -> Option<Warning> {
     })
 }
 
+#[cfg(unix)]
+fn home_permission_warning(home: &Path) -> Option<Warning> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(home).ok()?.permissions().mode() & 0o777;
+    if mode & 0o077 == 0 {
+        return None;
+    }
+    Some(Warning {
+        code: "CONFIG_HOME_PERMISSIONS",
+        message: format!(
+            "{} is readable by other users (mode {mode:o})",
+            home.display()
+        ),
+        fix: Some("chmod 700 the home directory".to_owned()),
+    })
+}
+
 fn is_local(base_url: &str) -> bool {
     let rest = base_url.split("://").nth(1).unwrap_or(base_url);
     let authority = rest.split('/').next().unwrap_or(rest);
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host.split(':').next().unwrap_or(host);
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 fn default_version() -> u32 {
     1
-}
-
-fn default_agent_name() -> String {
-    "default".to_owned()
 }
 
 fn default_provider() -> String {

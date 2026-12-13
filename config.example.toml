@@ -2,21 +2,19 @@
 #
 # 位置：--home 指定的目录，或 HIP_HOME，默认 ~/.hip/config.toml。
 # 本文件含明文 api key。不要提交，不要分享。
+# 密钥不会写进日志、错误输出或 `agent-config show`。
 # 日志在 <home>/logs/agent.log，按天轮转，保留 7 份。级别由 HIP_LOG 控制。
+# 删除本文件后重新启动会生成新模板，api_key 需要重填。
 
 version = 1
 
-[server]
-bind = "127.0.0.1:8080"
-
 [storage]
-# 默认 <home>/data
+# 默认 <home>/data。相对路径按 home 解析，也接受绝对路径。
+# 数据根在 home 外时给出权限告警。不要使用 ..
 # root = "./data"
 
 [agent]
-name = "default"
 model = "deepseek"
-# system_prompt_file = "prompts/default.md"
 
 [model.deepseek]
 provider = "openai-compatible"
@@ -27,11 +25,11 @@ api_key = ""
 timeout_s = 120
 
 [limits]
+# parallel 与 heavy 是每类上限。in_flight 是三类合计的全局上限。
 parallel = 32
 heavy = 4
 in_flight = 512
+# 单次工具调用上限。
 call_timeout_s = 120
-turn_budget_s = 600
-
-[tools]
-enabled = []
+# 单批工具执行的墙钟上限。一个 turn 可以包含多批。
+batch_budget_s = 600

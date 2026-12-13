@@ -283,7 +283,7 @@
 - Node 环境变量中没有 api key。
 - 修改 `[web].port` 后重启生效，Node 不缓存旧值。
 
-**落点**：[web.md](web.md) §4。
+**落点**：[web.md](web.md) §4、[config.md](../specs/config.md)。
 
 ### R12 单实例与陈旧运行时文件
 

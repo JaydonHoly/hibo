@@ -8,6 +8,9 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Se
 use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
+/// 工具并发配额。
+///
+/// `parallel` 与 `heavy` 是每类上限。`in_flight` 是三类合计的全局上限。
 pub struct Limits {
     pub parallel: usize,
     pub heavy: usize,
@@ -55,13 +58,35 @@ impl Executor {
         }
     }
 
-    async fn permit(&self, class: &ExecClass) -> OwnedSemaphorePermit {
-        let sem = match class {
-            ExecClass::Parallel => &self.parallel,
-            ExecClass::Heavy => &self.heavy,
-            ExecClass::Exclusive(_) => &self.in_flight,
+    /// 先取类配额，再取全局配额。独占类没有类配额，只受全局配额约束。
+    async fn permit(
+        &self,
+        class: &ExecClass,
+    ) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
+        let class_permit = match class {
+            ExecClass::Parallel => Some(
+                self.parallel
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("semaphore open"),
+            ),
+            ExecClass::Heavy => Some(
+                self.heavy
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("semaphore open"),
+            ),
+            ExecClass::Exclusive(_) => None,
         };
-        sem.clone().acquire_owned().await.expect("semaphore open")
+        let global = self
+            .in_flight
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+        (class_permit, global)
     }
 
     pub async fn execute<F, Fut>(
@@ -83,8 +108,8 @@ impl Executor {
         let work = async {
             for (idx, call) in calls.into_iter().enumerate() {
                 let class = class_of(&call);
-                let permit = match timeout_at(deadline, self.permit(&class)).await {
-                    Ok(permit) => permit,
+                let (permit, global) = match timeout_at(deadline, self.permit(&class)).await {
+                    Ok(permits) => permits,
                     Err(_) => break,
                 };
                 let key = match &class {
@@ -97,6 +122,7 @@ impl Executor {
 
                 set.spawn(async move {
                     let _permit = permit;
+                    let _global = global;
                     let _guard: Option<OwnedMutexGuard<()>> = match key {
                         Some(lock) => Some(lock.lock_owned().await),
                         None => None,
@@ -376,5 +402,64 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(outcomes, vec![Outcome::Cancelled, Outcome::Cancelled]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn global_limit_binds_across_classes() {
+        let executor = Executor::new(
+            Limits {
+                parallel: 4,
+                heavy: 4,
+                in_flight: 2,
+            },
+            Duration::from_secs(2),
+        );
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let run = {
+            let active = active.clone();
+            let peak = peak.clone();
+            move |_call: ToolCall| {
+                let active = active.clone();
+                let peak = peak.clone();
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(json!("done"))
+                }
+            }
+        };
+        let calls = vec![
+            call("p1", json!({})),
+            call("p2", json!({})),
+            call("h1", json!({})),
+            call("h2", json!({})),
+        ];
+        let outcomes = executor
+            .execute(
+                calls,
+                |call| {
+                    if call.id.starts_with('p') {
+                        ExecClass::Parallel
+                    } else {
+                        ExecClass::Heavy
+                    }
+                },
+                CancellationToken::new(),
+                Duration::from_secs(5),
+                run,
+            )
+            .await;
+
+        assert_eq!(outcomes.len(), 4);
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| *outcome == Outcome::Ok(json!("done"))),
+            "{outcomes:?}"
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
     }
 }

@@ -1,4 +1,6 @@
-use agent_runtime::config::{Config, ConfigError, CONFIG_FILE, EXAMPLE, MAX_CONFIG_BYTES};
+use agent_runtime::config::{
+    resolve_home, Config, ConfigError, CONFIG_FILE, EXAMPLE, MAX_CONFIG_BYTES,
+};
 use std::fs;
 use std::path::PathBuf;
 
@@ -32,10 +34,10 @@ model = "m"
 fn example_template_is_valid() {
     let config = parse(EXAMPLE, "example").unwrap();
     assert_eq!(config.version, 1);
-    assert_eq!(config.agent.name, "default");
     assert_eq!(config.agent.model, "deepseek");
     assert_eq!(config.limits.parallel, 32);
     assert_eq!(config.limits.in_flight, 512);
+    assert_eq!(config.batch_budget().as_secs(), 600);
     assert_eq!(config.warnings().len(), 1);
     assert!(config
         .normalized()
@@ -52,7 +54,7 @@ fn first_run_writes_template() {
     assert!(dir.join(CONFIG_FILE).exists());
     assert_eq!(loaded.config.data_root(), dir.join("data"));
     assert_eq!(loaded.config.call_timeout().as_secs(), 120);
-
+    assert_eq!(loaded.config.batch_budget().as_secs(), 600);
     let again = Config::load(&dir).unwrap();
     assert!(!again.created);
 }
@@ -76,6 +78,111 @@ model = "m"
     )
     .unwrap();
     assert_eq!(config.data_root(), dir.join("store"));
+}
+
+#[test]
+fn storage_root_is_trimmed() {
+    let dir = home("root-trim");
+    let config = Config::parse(
+        r#"
+[storage]
+root = "  store  "
+
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(config.data_root(), dir.join("store"));
+    assert!(config
+        .normalized()
+        .iter()
+        .any(|change| change.field == "storage.root"));
+}
+
+#[test]
+fn storage_root_that_is_a_file_is_rejected() {
+    let dir = home("root-file");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("store"), b"x").unwrap();
+    let error = Config::parse(
+        r#"
+[storage]
+root = "store"
+
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("storage.root"));
+}
+
+#[test]
+fn storage_root_with_parent_segment_is_rejected() {
+    let error = parse(
+        r#"
+[storage]
+root = "../data"
+
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#,
+        "parent",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("storage.root"));
+    assert!(error.message().contains(".."), "{error}");
+}
+
+#[test]
+fn data_root_outside_home_warns() {
+    let dir = home("outside");
+    let outside = std::env::temp_dir().join(format!(
+        "agent-runtime-config-outside-{}-data-root",
+        std::process::id()
+    ));
+    let root = outside.to_string_lossy().replace('\\', "/");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(CONFIG_FILE),
+        format!(
+            r#"[storage]
+root = "{root}"
+
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#
+        ),
+    )
+    .unwrap();
+    let loaded = Config::load(&dir).unwrap();
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "CONFIG_DATA_OUTSIDE_HOME"),
+        "{:?}",
+        loaded.warnings
+    );
 }
 
 #[test]
@@ -127,6 +234,15 @@ fn empty_file_is_rejected() {
 }
 
 #[test]
+fn invalid_utf8_is_rejected() {
+    let dir = home("encoding");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(CONFIG_FILE), [0xff, 0xfe, 0x00]).unwrap();
+    let error = Config::load(&dir).unwrap_err();
+    assert_eq!(error.code(), "CONFIG_ENCODING");
+}
+
+#[test]
 fn bom_is_ignored() {
     let text = format!("\u{feff}{EXAMPLE}");
     assert!(parse(&text, "bom").is_ok());
@@ -141,7 +257,7 @@ model = "m"
 
 [model.m]
 base_url = " https://example.com/v1/ "
-model = " m "
+model = "m"
 api_key = " sk-x "
 "#,
         "normalize",
@@ -173,6 +289,59 @@ model = "m"
     )
     .unwrap_err();
     assert_eq!(error.field(), Some("model.m.base_url"));
+}
+
+#[test]
+fn base_url_with_bad_port_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com:99999/v1"
+model = "m"
+"#,
+        "bad-port",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("model.m.base_url"));
+    assert!(error.message().contains("port"), "{error}");
+}
+
+#[test]
+fn base_url_with_credentials_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://user:pass@example.com/v1"
+model = "m"
+"#,
+        "credentials",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("model.m.base_url"));
+    assert!(error.message().contains("credentials"), "{error}");
+}
+
+#[test]
+fn ipv6_base_url_is_valid_and_local() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "http://[::1]:11434/v1"
+model = "llama"
+"#,
+        "ipv6",
+    )
+    .unwrap();
+    assert!(config.warnings().is_empty(), "{:?}", config.warnings());
 }
 
 #[test]
@@ -257,6 +426,29 @@ in_flight = 6000
 }
 
 #[test]
+fn in_flight_must_cover_the_heavy_class() {
+    let error = parse(
+        r#"
+[limits]
+parallel = 8
+heavy = 64
+in_flight = 10
+
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#,
+        "inflight-heavy",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("limits.in_flight"));
+    assert!(error.message().contains("heavy"), "{error}");
+}
+
+#[test]
 fn debug_output_hides_api_key() {
     let config = parse(
         r#"
@@ -274,6 +466,84 @@ api_key = "sk-secret"
     let text = format!("{config:?}");
     assert!(!text.contains("sk-secret"), "{text}");
     assert!(text.contains("***"), "{text}");
+}
+
+#[test]
+fn parse_error_hides_the_api_key() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+api_key = sk-REALSECRET-123456
+"#,
+        "leak",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_PARSE");
+    let text = error.to_string();
+    assert!(!text.contains("sk-REALSECRET"), "{text}");
+    assert!(!error.message().contains("sk-REALSECRET"), "{text}");
+}
+
+#[test]
+fn parse_error_hides_a_typed_api_key() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+api_key = 1234567890123456
+"#,
+        "leak-typed",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_PARSE");
+    let text = error.to_string();
+    assert!(!text.contains("1234567890123456"), "{text}");
+}
+
+#[test]
+fn parse_error_hides_an_inline_table_api_key() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model]
+m = { base_url = "https://example.com", model = "m", api_key = 1234567890123456 }
+"#,
+        "leak-inline",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_PARSE");
+    let text = error.to_string();
+    assert!(!text.contains("1234567890123456"), "{text}");
+}
+
+#[test]
+fn parse_error_reports_a_position() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+api_key = sk-REALSECRET-123456
+"#,
+        "position",
+    )
+    .unwrap_err();
+    assert!(error.message().contains("line "), "{}", error.message());
+    assert!(error.message().contains("column "), "{}", error.message());
 }
 
 #[test]
@@ -324,6 +594,58 @@ model = "llama"
 }
 
 #[test]
+fn plaintext_remote_key_warns() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "http://api.example.com/v1"
+model = "m"
+api_key = "sk-x"
+"#,
+        "plaintext",
+    )
+    .unwrap();
+    let warnings = config.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.code == "CONFIG_PLAINTEXT_KEY"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn timeout_above_batch_budget_warns() {
+    let config = parse(
+        r#"
+[limits]
+call_timeout_s = 600
+batch_budget_s = 30
+
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+api_key = "sk-x"
+"#,
+        "timeout",
+    )
+    .unwrap();
+    let warnings = config.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.code == "CONFIG_TIMEOUT_UNREACHABLE"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn moved_data_root_warns() {
     let dir = home("moved");
     fs::create_dir_all(dir.join("data")).unwrap();
@@ -347,6 +669,54 @@ model = "m"
         .warnings
         .iter()
         .any(|warning| warning.code == "CONFIG_DATA_MOVED"));
+}
+
+#[test]
+fn tilde_paths_expand_and_reject_user_homes() {
+    let home = resolve_home(Some(PathBuf::from("~/probe"))).unwrap();
+    assert!(home.path.is_absolute());
+    assert_eq!(home.path.file_name().unwrap(), "probe");
+
+    let error = resolve_home(Some(PathBuf::from("~other/probe"))).unwrap_err();
+    assert_eq!(error.code(), "CONFIG_HOME");
+}
+
+#[cfg(unix)]
+#[test]
+fn world_readable_home_warns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = home("home-mode-warn");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        dir.join(CONFIG_FILE),
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+"#,
+    )
+    .unwrap();
+    let loaded = Config::load(&dir).unwrap();
+    assert!(loaded
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "CONFIG_HOME_PERMISSIONS"));
+}
+
+#[cfg(unix)]
+#[test]
+fn new_home_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = home("home-mode");
+    agent_runtime::config::prepare_home(&dir).unwrap();
+    let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
 }
 
 #[cfg(unix)]

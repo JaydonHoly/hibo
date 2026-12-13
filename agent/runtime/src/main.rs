@@ -1,40 +1,16 @@
 //! 配置命令行：校验当前配置，或打印实际生效的配置。
+//!
+//! 配置错误总是写到 stderr。日志不可用或过滤关闭时，错误仍然可见。
 
-use agent_runtime::config::{resolve_home, Config, ConfigError, Home, Loaded, CONFIG_FILE};
+use agent_runtime::config::{
+    prepare_home, resolve_home, Config, ConfigError, Home, Loaded, CONFIG_FILE,
+};
 use std::path::PathBuf;
 
 fn main() {
-    match run() {
-        Ok(()) => {}
-        Err(Failure::Logged) => std::process::exit(1),
-        Err(Failure::Plain(message)) => {
-            eprintln!("error: {message}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// 配置错误已经写入日志和控制台，主函数不再重复打印。
-enum Failure {
-    Logged,
-    Plain(String),
-}
-
-impl From<ConfigError> for Failure {
-    fn from(error: ConfigError) -> Self {
-        Self::Plain(error.to_string())
-    }
-}
-
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Self::Plain(message)
-    }
-}
-
-impl From<&str> for Failure {
-    fn from(message: &str) -> Self {
-        Self::Plain(message.to_owned())
+    if let Err(message) = run() {
+        eprintln!("error: {message}");
+        std::process::exit(1);
     }
 }
 
@@ -49,9 +25,11 @@ struct Options {
     command: Command,
 }
 
-fn run() -> Result<(), Failure> {
+fn run() -> Result<(), String> {
     let options = parse_args()?;
-    let home = resolve_home(options.home)?;
+    let home = resolve_home(options.home).map_err(|error| error.to_string())?;
+    // 先建 home，保证首次启动时目录权限由配置层决定，而不是由日志层默认创建。
+    prepare_home(&home.path).map_err(|error| error.to_string())?;
     let logging = agent_log::init(&home.path);
     for warning in &logging.warnings {
         eprintln!("warning: {warning}");
@@ -67,7 +45,7 @@ fn run() -> Result<(), Failure> {
         Ok(loaded) => loaded,
         Err(error) => {
             log_error(&error, &home);
-            return Err(Failure::Logged);
+            return Err(error.to_string());
         }
     };
     log_loaded(&loaded, &home);
@@ -79,7 +57,7 @@ fn run() -> Result<(), Failure> {
     Ok(())
 }
 
-fn parse_args() -> Result<Options, Failure> {
+fn parse_args() -> Result<Options, String> {
     let mut home = None;
     let mut command = Command::Show;
     let mut args = std::env::args().skip(1);
@@ -92,7 +70,7 @@ fn parse_args() -> Result<Options, Failure> {
             }
             "show" => command = Command::Show,
             "validate" => command = Command::Validate,
-            other => return Err(format!("unknown argument: {other}").into()),
+            other => return Err(format!("unknown argument: {other}")),
         }
     }
     Ok(Options { home, command })
@@ -103,7 +81,9 @@ fn print_help() {
         "agent-config [--home <dir>] [show|validate]\n\
          \n\
          show      print the effective configuration (default)\n\
-         validate  check the configuration and exit"
+         validate  check the configuration and exit\n\
+         \n\
+         api_key values are never printed."
     );
 }
 
@@ -153,18 +133,43 @@ fn print_validate(loaded: &Loaded) {
 
 fn print_show(home: &Home, loaded: &Loaded, log: &Option<PathBuf>) {
     let config = &loaded.config;
-    println!("home:   {} ({})", home.path.display(), home.source.label());
-    println!("config: {}", config.path().display());
+    println!("home:    {} ({})", home.path.display(), home.source.label());
+    println!("config:  {}", config.path().display());
     if let Some(path) = log {
-        println!("log:    {}", path.display());
+        println!("log:     {}", path.display());
     }
-    println!("data:   {}", config.data_root().display());
+    println!("data:    {}", config.data_root().display());
+    println!("version: {}", config.version);
+    for (name, model) in &config.model {
+        let selected = if *name == config.agent.model {
+            ", selected"
+        } else {
+            ""
+        };
+        let key = if model.api_key.is_some() {
+            "set"
+        } else {
+            "missing"
+        };
+        println!(
+            "model:   {name} -> {}/{} via {} (api_key {key}, timeout {}s{selected})",
+            model.provider, model.model, model.base_url, model.timeout_s
+        );
+    }
     println!(
-        "agent:  {} (model {})",
-        config.agent.name, config.agent.model
+        "limits:  parallel {}, heavy {}, in_flight {}, call_timeout_s {}, batch_budget_s {}",
+        config.limits.parallel,
+        config.limits.heavy,
+        config.limits.in_flight,
+        config.limits.call_timeout_s,
+        config.limits.batch_budget_s
     );
-    println!(
-        "limits: parallel {}, heavy {}, in_flight {}",
-        config.limits.parallel, config.limits.heavy, config.limits.in_flight
-    );
+    println!("normalized: {}", config.normalized().len());
+    for change in config.normalized() {
+        println!("  {}: {}", change.field, change.change);
+    }
+    println!("warnings: {}", loaded.warnings.len());
+    for warning in &loaded.warnings {
+        println!("  {}: {}", warning.code, warning.message);
+    }
 }

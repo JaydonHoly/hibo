@@ -36,7 +36,7 @@
 - 调用方不绕过 `agent-runtime` 直接写存储。写入路径只有一条。
 - 前端只调 `agent-api`，且必须经过 BFF。浏览器不直连 Rust，不持有 token。
 - BFF 不持有领域状态，不读 `data/`，不调模型。它只做协议转换与 UI 组合。
-- 配置只由 Rust 解析。Node 接收解析后的环境变量，不直接读 `config.toml`。
+- 配置只由 Rust 解析。Node 接收解析后的环境变量，不直接读 `config.toml`。合同见 [config.md](specs/config.md)。
 
 ## 3. 目录
 
@@ -57,11 +57,12 @@ agent/
     lib.rs                 # Registry 实现 Toolbox
     process.rs             # spawn_logged：子进程与日志文件
   runtime/src/
-    config.rs              # 配置定位、加载、校验
+    config.rs              # 配置定位、加载、校验、隐私
     lib.rs                 # Runtime：组装并驱动
     main.rs                # agent-config：校验与打印配置
   runtime/tests/
     config.rs              # 配置加载与校验测试
+    cli.rs                 # agent-config 端到端测试
     turn.rs                # turn 级集成测试
   model/                   # 预留：provider 客户端
   ext/                     # 预留：扩展 supervisor
@@ -74,6 +75,7 @@ docs/
   architecture.md
   specs/
     API.md                 # HTTP/SSE 合同
+    config.md              # 配置 schema、错误码、隐私合同
     logging.md             # 日志合同
   design/
     web.md                 # 双服务拓扑、进程模型、端口、配置
@@ -103,10 +105,10 @@ docs/
     agent.lock       # 单实例排他锁
   extensions/
     <id>/extension.toml
-  prompts/         # 可选，覆盖内置 prompt
+  prompts/         # 预留：覆盖内置 prompt
 ```
 
-`config.toml` 首次启动由模板生成。`storage.root` 相对 home 解析，缺省 `<home>/data`。仓库只保留 `config.example.toml`，不保留真实配置。
+新建 home 在 Unix 上设为 `0700`。`config.toml` 首次启动由模板生成。`storage.root` 相对 home 解析，缺省 `<home>/data`。仓库只保留 `config.example.toml`，不保留真实配置。配置合同见 [config.md](specs/config.md)。
 
 ## 4. 模块关系
 
@@ -187,7 +189,7 @@ flowchart LR
 | --- | --- | --- |
 | 对话记录、冻结步、完成标记 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
 | 会话租约 | `agent-store` | `Store::acquire` / `release` |
-| 进程内并发配额与资源键 | `agent-core::Executor` | 每次 `execute` 调用时构造 |
+| 进程内并发配额与资源键 | `agent-core::Executor` | `Runtime` 持有一个实例；三类合计受 `in_flight` 约束 |
 | 工具注册表 | `agent-tools` | `Toolbox` 端口；支持运行时增删 |
 | 端口实例 | `agent-runtime` | 构造 `Runtime` 后只读 |
 | 进程诊断日志 | `agent-log` | 只追加，按天轮转；不参与恢复 |
@@ -221,4 +223,4 @@ cargo run -p agent-runtime --bin agent-config -- validate
 # pnpm -C test/e2e test
 ```
 
-测试分布：`agent-core` 执行器、`agent-store` 回放与租约、`agent-tools` 注册与进程日志、`agent-runtime` Turn 集成。Web 层用 BFF 单测与 Playwright e2e 覆盖双服务链路。测试不依赖仓库内的固定路径，临时目录在系统临时根下每次新建。
+测试分布：`agent-core` 执行器、`agent-store` 回放与租约、`agent-tools` 注册与进程日志、`agent-runtime` 配置与 Turn 集成、`agent-config` 端到端。Web 层用 BFF 单测与 Playwright e2e 覆盖双服务链路。测试不依赖仓库内的固定路径，临时目录在系统临时根下每次新建。

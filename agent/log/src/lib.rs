@@ -23,7 +23,10 @@ pub struct Logging {
 /// 初始化全局日志。文件不可写时降级为仅控制台，不中断启动。
 pub fn init(home: &Path) -> Logging {
     let mut warnings = Vec::new();
-    let filter = filter_from_env();
+    let (filter, filter_warning) = env_filter(std::env::var("HIP_LOG").ok().as_deref());
+    if let Some(warning) = filter_warning {
+        warnings.push(warning);
+    }
     let console = fmt::layer()
         .with_writer(io::stderr)
         .with_ansi(io::stderr().is_terminal());
@@ -50,10 +53,19 @@ pub fn init(home: &Path) -> Logging {
     Logging { file, warnings }
 }
 
-fn filter_from_env() -> EnvFilter {
-    match std::env::var("HIP_LOG") {
-        Ok(value) if !value.trim().is_empty() => EnvFilter::new(value),
-        _ => EnvFilter::new("info"),
+/// 解析 `HIP_LOG`。非法表达式回退到 `info`，并返回一条警告。
+fn env_filter(value: Option<&str>) -> (EnvFilter, Option<String>) {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => match EnvFilter::try_new(value) {
+            Ok(filter) => (filter, None),
+            Err(error) => (
+                EnvFilter::new("info"),
+                Some(format!(
+                    "HIP_LOG {value:?} is not a valid filter ({error}); using info"
+                )),
+            ),
+        },
+        None => (EnvFilter::new("info"), None),
     }
 }
 
@@ -273,5 +285,17 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn invalid_filter_falls_back_with_warning() {
+        let (_, warning) = env_filter(Some("notalevel=weird"));
+        assert!(warning.is_some(), "invalid filter must warn");
+
+        let (_, warning) = env_filter(Some("debug"));
+        assert!(warning.is_none(), "valid filter must not warn");
+
+        let (_, warning) = env_filter(None);
+        assert!(warning.is_none(), "missing filter must not warn");
     }
 }
