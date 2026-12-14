@@ -67,8 +67,15 @@
 | `context.session_keep_turns` | 整数 | `4` | `1..=64`；会话中保持原文的近期 turn 数 |
 | `context.memory_top_k` | 整数 | `5` | `1..=100`；每轮最多注入的记忆条数 |
 | `context.soft_percent` | 整数 | `80` | `1..=100`；达到可用输入该百分比时触发压缩 |
+| `context.summary_max_tokens` | 整数 | `8000` | `1..=10000000`；单次摘要生成与注入的最大 token |
+| `context.memory_max_tokens` | 整数 | `4000` | `1..=10000000`；注入记忆命中的总 token 上限 |
+| `context.skill_catalog_max_tokens` | 整数 | `4000` | `1..=10000000`；Skill 目录文本的 token 上限 |
+| `context.active_skills_max_tokens` | 整数 | `12000` | `1..=10000000`；激活 Skill 正文的总 token 上限 |
+| `context.session_history_max_tokens` | 整数 | `24000` | `1..=10000000`；会话近期 turn 原文的 token 上限 |
 | `skills.roots` | 字符串数组 | 空 | 空时使用 `<home>/skills`；相对路径按 home 解析 |
 | `skills.trust_project` | 布尔 | `false` | 为 true 时额外加载 `<workspace>/.hip/skills` |
+| `skills.disabled` | 字符串数组 | 空 | 禁用的 Skill 名；名字不得为空或含首尾空白；未知名字在加载 Skill 目录时失败；禁用后目录不列出，加载被拒绝 |
+| `skills.max_active` | 整数 | `8` | `1..=64`；一个会话最多同时激活的 Skill 数量 |
 | `tools.<name>` | 字符串 | 工具声明值 | `model`/`hidden`/`off`；按工具名覆盖访问级别；名字必须是已注册工具 |
 
 约束：
@@ -80,6 +87,9 @@
 - `call_total_timeout_s >= timeout_s`。相等时给 `CONFIG_RETRY_UNREACHABLE` 告警，因为首次等待可能耗尽重试预算。
 - `max_request_body_bytes` 是最后一道字节上限，不是模型 token 窗口。token 预算由 `context_window`、`max_tokens` 与 `[context]` 决定。
 - `context.keep_recent_tokens` 在计算上下文预算时被限制到不超过 `context_window - reserve`。
+- `context.summary_max_tokens`、`context.memory_max_tokens`、`context.skill_catalog_max_tokens`、`context.active_skills_max_tokens` 与 `context.session_history_max_tokens` 在运行时被限制到不超过 `context_window - reserve`。这些值是上限，不保证每轮都使用；前缀总预算不足时按固定顺序降级。
+- `context.memory_max_tokens` 只限制注入总量；条目数仍由 `memory_top_k` 限制。
+- `skills.disabled` 的名字可以是尚未扫描到的 Skill；加载目录时若仍不存在则失败，不静默忽略。
 - `model.<name>.max_tokens` 必须小于 `model.<name>.context_window`。否则配置错误。
 - `skills.trust_project` 默认关闭；项目目录里的 Skill 需要显式开启才加载。
 - 一个 turn 可以包含多次模型调用。`call_total_timeout_s` 只限制单次调用，不限制整个 turn。
@@ -96,7 +106,7 @@
 
 ## 5. 归一化
 
-- 字符串字段去首尾空白。
+- 标量字符串字段去首尾空白。数组元素按各自字段约束校验，不自动裁剪。
 - `base_url` 去尾部 `/`。
 - 空 `api_key` 视为未设置。
 - 空 `agent.system_prompt` 视为未设置。

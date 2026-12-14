@@ -15,6 +15,7 @@ pub struct MediaCaps {
     pub max_image_bytes: usize,
     pub max_audio_bytes: usize,
     pub max_text_bytes: usize,
+    pub max_other_bytes: usize,
     pub max_video_bytes: usize,
 }
 
@@ -26,6 +27,7 @@ impl Default for MediaCaps {
             max_image_bytes: 4 * 1024 * 1024,
             max_audio_bytes: 4 * 1024 * 1024,
             max_text_bytes: 1024 * 1024,
+            max_other_bytes: 1024 * 1024,
             max_video_bytes: 64 * 1024 * 1024,
         }
     }
@@ -94,7 +96,7 @@ impl MediaStore {
             Kind::Audio => caps.max_audio_bytes,
             Kind::Document => caps.max_text_bytes,
             Kind::Video => caps.max_video_bytes,
-            Kind::Other => caps.max_text_bytes,
+            Kind::Other => caps.max_other_bytes,
         };
         if bytes.len() > limit {
             return Err(MediaError::new(format!(
@@ -200,6 +202,7 @@ impl MediaStore {
             .max_image_bytes
             .max(caps.max_audio_bytes)
             .max(caps.max_text_bytes)
+            .max(caps.max_other_bytes)
             .max(caps.max_video_bytes);
         if metadata.len() > max as u64 {
             return Err(MediaError::new(format!(
@@ -476,6 +479,40 @@ mod tests {
             ContentPart::Unsupported { kind, .. } => assert_eq!(kind, "audio"),
             other => panic!("unexpected part: {other:?}"),
         }
+    }
+
+    #[test]
+    fn unsupported_attachment_is_not_bounded_by_text_window_cap() {
+        let root = root("other-cap");
+        let store = MediaStore::open(&root).unwrap();
+        let caps = MediaCaps {
+            max_text_bytes: 4,
+            ..MediaCaps::default()
+        };
+        let part = store
+            .ingest("archive.bin", Some("application/zip"), &[0u8; 4096], &caps)
+            .unwrap();
+        assert!(matches!(part, ContentPart::Unsupported { .. }));
+    }
+
+    #[test]
+    fn ingest_file_uses_other_limit() {
+        let root = root("other-file");
+        let store = MediaStore::open(&root).unwrap();
+        let file = root.join("archive.bin");
+        fs::write(&file, [0u8; 100]).unwrap();
+        let caps = MediaCaps {
+            max_image_bytes: 8,
+            max_audio_bytes: 8,
+            max_text_bytes: 4,
+            max_video_bytes: 8,
+            max_other_bytes: 4096,
+            ..MediaCaps::default()
+        };
+        let part = store
+            .ingest_file(&file, Some("application/zip"), &caps)
+            .unwrap();
+        assert!(matches!(part, ContentPart::Unsupported { .. }));
     }
 
     #[test]

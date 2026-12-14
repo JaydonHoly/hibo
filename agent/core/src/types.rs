@@ -177,6 +177,8 @@ pub struct TurnState {
     pub compaction: Option<Compaction>,
     /// 最近一次模型调用报告的 token 用量；用于校准与预算锚点。
     pub last_usage: Option<Usage>,
+    /// 当前 step 最近一次模型调用的上下文快照。用于审计与恢复时复用同一输入。
+    pub context_snapshot: Option<ContextSnapshot>,
     pub frozen: Option<ModelResponse>,
     pub done: Vec<Observation>,
     /// 本步已开始执行、结果未知的 `call_id`。恢复时这些调用不自动重跑。
@@ -218,6 +220,18 @@ pub struct ContextLimits {
     pub session_keep_turns: usize,
     pub memory_top_k: usize,
     pub soft_percent: u8,
+    /// 单次摘要生成与注入的最大 token。
+    pub summary_max_tokens: u64,
+    /// 注入记忆命中的总 token 上限。
+    pub memory_max_tokens: u64,
+    /// Skill 目录文本的 token 上限。
+    pub skill_catalog_max_tokens: u64,
+    /// 当前会话激活 Skill 正文的总 token 上限。
+    pub active_skills_max_tokens: u64,
+    /// 会话近期 turn 保持原文的总 token 上限。
+    pub session_history_max_tokens: u64,
+    /// 模型请求体的字节上限。用于限制会话前缀中的附件负载。
+    pub max_request_body_bytes: u64,
 }
 
 impl Default for ContextLimits {
@@ -229,6 +243,12 @@ impl Default for ContextLimits {
             session_keep_turns: 4,
             memory_top_k: 5,
             soft_percent: 80,
+            summary_max_tokens: 8_000,
+            memory_max_tokens: 4_000,
+            skill_catalog_max_tokens: 4_000,
+            active_skills_max_tokens: 12_000,
+            session_history_max_tokens: 24_000,
+            max_request_body_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -250,6 +270,21 @@ pub struct ActiveSkill {
 pub struct SessionTurn {
     pub turn: String,
     pub messages: Vec<Message>,
+}
+
+/// 当前 step 实际使用的上下文前缀。事件日志用它重建和审计完整模型输入。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextSnapshot {
+    /// 渲染后的动态上下文块：Skill 目录、会话摘要、记忆命中与降级提示。
+    pub context: String,
+    /// 本步实际注入的激活 Skill 快照。
+    pub skills: Vec<ActiveSkill>,
+    /// 生成快照时目录中可用的 Skill 名。恢复时检测 Skill 禁用状态是否变化。
+    /// 旧日志没有该字段时保持 `None`，存在禁用名单时回退重新装配。
+    #[serde(default)]
+    pub catalog_skills: Option<Vec<String>>,
+    /// 前缀引用的历史 turn id，按注入顺序。
+    pub session_turns: Vec<String>,
 }
 
 /// 会话级上下文视图：摘要、未摘要的近期轮次、激活的 Skill。
@@ -284,6 +319,10 @@ pub struct MemoryRecord {
     pub superseded_by: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 作用域归属：session scope 为会话 id，project scope 为 workspace 路径。
+    /// user scope 为空，对所有会话可见。
+    #[serde(default)]
+    pub scope_ref: Option<String>,
 }
 
 fn default_confidence() -> f32 {
@@ -301,6 +340,7 @@ pub struct MemoryWrite {
     pub ttl_s: Option<u64>,
     pub tags: Vec<String>,
     pub confidence: f32,
+    pub scope_ref: Option<String>,
 }
 
 /// 一次工具调用可用的上下文。由 Turn 构造，工具只读。
@@ -344,6 +384,8 @@ pub enum ToolErrorCode {
     Unavailable,
     /// 进程停止前调用已开始、结果未知。恢复时使用，不自动重跑。
     Uncertain,
+    /// 资源或预算上限。改变参数或先释放资源后重试。
+    Limit,
 }
 
 impl ToolErrorCode {
@@ -358,6 +400,7 @@ impl ToolErrorCode {
             Self::Crash => "crash",
             Self::Unavailable => "unavailable",
             Self::Uncertain => "uncertain",
+            Self::Limit => "limit",
         }
     }
 }
@@ -417,6 +460,10 @@ impl ToolError {
 
     pub fn uncertain(message: impl Into<String>) -> Self {
         Self::new(ToolErrorCode::Uncertain, message)
+    }
+
+    pub fn limit(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Limit, message)
     }
 }
 

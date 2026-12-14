@@ -1,6 +1,7 @@
 use crate::{
-    ActiveSkill, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite, Message, ModelResponse,
-    Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError, TurnState, Usage,
+    ActiveSkill, ContextSnapshot, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite, Message,
+    ModelResponse, Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError, TurnState,
+    Usage,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -102,6 +103,22 @@ pub trait Model: Send + Sync {
         tools: &[ToolSpec],
         cancel: &CancellationToken,
     ) -> Result<ModelResponse, ModelError>;
+
+    /// 用独立系统提示词调用一次模型。摘要等内部调用使用，避免继承 Agent 指令。
+    /// 默认实现忽略覆盖并调用 `complete`，供测试替身复用。
+    async fn complete_with_system(
+        &self,
+        turn_id: &str,
+        thinking: Option<&str>,
+        system_prompt: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        cancel: &CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        let _ = system_prompt;
+        self.complete(turn_id, thinking, messages, tools, cancel)
+            .await
+    }
 }
 
 /// Turn 状态的唯一所有者。实现方负责持久化、租约与恢复。
@@ -137,6 +154,13 @@ pub trait Store: Send + Sync {
         tokens_before: u64,
         usage: Option<Usage>,
     ) -> Result<(), String>;
+    /// 记录当前 step 模型调用的上下文前缀快照。只追加；同一 step 后写覆盖视图。
+    async fn record_context(
+        &self,
+        turn: &str,
+        step: u32,
+        snapshot: &ContextSnapshot,
+    ) -> Result<(), String>;
     /// 会话视图：最新摘要、未摘要的已结束轮次、激活的 Skill。
     async fn session_view(&self, session: &str) -> Result<SessionView, String>;
     /// 保存会话摘要。`covered_turns` 是累计被覆盖的 turn。
@@ -156,7 +180,14 @@ pub trait Store: Send + Sync {
 #[async_trait]
 pub trait Memory: Send + Sync {
     /// 返回与查询相关且未过期、未被取代的记忆，按相关度排序。
-    async fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>, String>;
+    /// `session` 与 `project` 用于隔离 session/project 作用域；user 作用域全局可见。
+    async fn recall(
+        &self,
+        query: &str,
+        session: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, String>;
     async fn remember(&self, write: MemoryWrite) -> Result<MemoryRecord, String>;
     async fn forget(&self, id: &str) -> Result<bool, String>;
 }
@@ -167,6 +198,20 @@ pub trait SkillCatalog: Send + Sync {
     /// 常驻的 Skill 目录文本。没有 Skill 时返回空串。
     fn catalog_prompt(&self) -> String;
     async fn load(&self, name: &str) -> Result<ActiveSkill, String>;
+    /// Skill 是否被配置禁用。禁用属于静态状态，目录不列出，加载被拒绝。
+    fn is_disabled(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// 当前被配置禁用的 Skill 名。用于校验已记录的上下文快照是否失效。
+    fn disabled_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 当前目录中可用的 Skill 名。用于记录与校验上下文快照。
+    fn catalog_names(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[async_trait]

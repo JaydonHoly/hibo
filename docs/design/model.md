@@ -128,10 +128,10 @@ flowchart TD
 | `Incomplete` | `incomplete` | 流未到终止事件、空回答 | 是 |
 | `Server` | `server` | 5xx、供应商过载 | 是 |
 | `Protocol` | `protocol` | 请求无效、响应不符合协议、非 SSE、空回答且被过滤 | 否 |
-| `ContextTooLarge` | `context_too_large` | 请求体超过 `max_request_body_bytes`，或 400/413/422 的 `error.message` 表示上下文超限 | 否 |
+| `ContextTooLarge` | `context_too_large` | 请求体超过 `max_request_body_bytes`，或 413，或 400/422 的错误体表示上下文超限 | 否 |
 | `Cancelled` | `cancelled` | 调用方取消 | 否 |
 
-非 2xx 的错误体最多读取 64 KiB，只用于提取 `error.message`；超出部分不读，避免异常供应商用超大错误体消耗内存。
+非 2xx 的错误体最多读取 64 KiB；超窗分类读取原文（含 `code`/`type`），错误文本只回显 JSON 的 `error.message`（或顶层 `message`/字符串 `error`）。超出部分不读，避免异常供应商用超大错误体消耗内存。
 
 工具参数不是合法 JSON 不属于 `ModelError`。它随 `ModelResponse.tool_calls[].invalid` 返回，属于可恢复的对话内容，不是调用失败。
 
@@ -205,7 +205,7 @@ high = 8192
 | `reasoning` | 是否解析思维内容。关闭时忽略该字段 |
 | `thinking` | `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`；缺省用供应商默认 |
 | `compat.thinking_format` | OpenAI 兼容：`openai` 发 `reasoning_effort`；`deepseek` 发 `thinking.type` + `reasoning_effort`；`qwen` 发 `enable_thinking`；`zai` 发 `thinking.type` |
-| `compat.reasoning_effort_map` | thinking 级别到供应商 effort 的映射；OpenAI 缺项时用级别字符串；Anthropic adaptive 用它生成 `output_config.effort` |
+| `compat.reasoning_effort_map` | thinking 级别到供应商 effort 的映射；OpenAI 缺项时 enabled 级别用级别字符串，`off` 发 `none`；显式配置 `off` 键时以映射值为准；Anthropic adaptive 用它生成 `output_config.effort` |
 | `compat.requires_reasoning_content` | 回放 assistant 时带 `reasoning_content`；缺失补空串。DeepSeek 带 tools 时必须打开 |
 | `compat.requires_non_null_assistant_content` | 纯工具调用的 assistant 用 `""` 而不是 `null` |
 | `compat.supports_usage_in_streaming` | 发 `stream_options.include_usage` |
@@ -243,7 +243,8 @@ Model::complete(turn_id, thinking, messages, tools, cancel)
 - `ContextTooLarge` 不可重试。调用方可以先压缩上下文，再发起一次新的模型调用；这次重跑不受本模块重试预算约束。
 - body 只包含 model id、system prompt、messages、tools。不含 HTTP 头、供应商响应、磁盘文件。
 - 字节上限是便宜的代理指标，不是 token 上限。模型真实窗口由上下文管理模块判断。
-- 供应商返回 400/413/422，且 `error.message` 表示 `context length`、`context window`、`too many tokens` 等超限时，本模块也归一为 `ContextTooLarge`。这样上下文模块漏判 token 窗口时，调用方仍能收到可处理的错误。
+- 供应商返回 413，或返回 400/422 且错误说明表示上下文超限时，本模块归一为 `ContextTooLarge`。错误说明可来自 JSON `message` 字段或纯文本错误体；分类读取原文，但错误文本只回显 JSON 的 `message` 字段。这样上下文模块漏判 token 窗口时，调用方仍能收到可处理的错误。
+- `Model::complete_with_system` 用独立系统提示词调用模型，供摘要等内部调用使用；它不继承 Agent 的系统提示词。默认实现回退到 `complete`。
 
 ## 9. 诊断事件
 

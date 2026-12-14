@@ -1335,10 +1335,17 @@ keep_recent_tokens = 8000
 session_keep_turns = 2
 memory_top_k = 3
 soft_percent = 70
+summary_max_tokens = 6000
+memory_max_tokens = 3000
+skill_catalog_max_tokens = 2000
+active_skills_max_tokens = 9000
+session_history_max_tokens = 18000
 
 [skills]
 roots = ["skills"]
 trust_project = true
+disabled = ["retired"]
+max_active = 3
 "#,
         "context",
     )
@@ -1350,6 +1357,14 @@ trust_project = true
     assert_eq!(limits.session_keep_turns, 2);
     assert_eq!(limits.memory_top_k, 3);
     assert_eq!(limits.soft_percent, 70);
+    assert_eq!(limits.summary_max_tokens, 6000);
+    assert_eq!(limits.memory_max_tokens, 3000);
+    assert_eq!(limits.skill_catalog_max_tokens, 2000);
+    assert_eq!(limits.active_skills_max_tokens, 9000);
+    assert_eq!(limits.session_history_max_tokens, 18000);
+    assert_eq!(limits.max_request_body_bytes, 8 * 1024 * 1024);
+    assert_eq!(config.skills.disabled, vec!["retired".to_owned()]);
+    assert_eq!(config.skills.max_active, 3);
     assert_eq!(config.model().input, vec!["text", "image"]);
     let roots = config.skill_roots(std::path::Path::new("/workspace"));
     assert_eq!(roots.len(), 2);
@@ -1392,4 +1407,60 @@ soft_percent = 0
     )
     .unwrap_err();
     assert_eq!(error.field(), Some("context.soft_percent"));
+}
+
+#[test]
+fn bad_context_component_budget_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[context]
+summary_max_tokens = 0
+"#,
+        "bad-summary-budget",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("context.summary_max_tokens"));
+}
+
+#[test]
+fn bad_skill_limits_are_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[skills]
+max_active = 0
+"#,
+        "bad-max-active",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("skills.max_active"));
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[skills]
+disabled = [" bad "]
+"#,
+        "bad-disabled",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("skills.disabled"));
 }

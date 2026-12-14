@@ -2,10 +2,13 @@
 //!
 //! 目录很小，可以常驻系统上下文；正文只在激活时进入会话，由激活事件保存快照。
 
-use agent_core::{ActiveSkill, ExecClass, SkillCatalog, Store, Tool, ToolCtx, ToolError};
+use agent_core::{
+    estimate_tokens, render_skill, ActiveSkill, ExecClass, SkillCatalog, Store, Tool, ToolCtx,
+    ToolError,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,11 +25,21 @@ struct Skill {
 
 pub struct Skills {
     skills: BTreeMap<String, Skill>,
+    disabled: BTreeSet<String>,
 }
 
 impl Skills {
     /// 扫描根目录下的 `<dir>/SKILL.md`。不存在的根目录跳过。
     pub fn load_roots(roots: &[PathBuf]) -> Result<Self, String> {
+        Self::load_roots_with_disabled(roots, &[])
+    }
+
+    /// 扫描根目录并应用禁用名单。禁用 Skill 不进入目录，加载被拒绝。
+    /// 名单里的未知名字报错，避免拼写错误静默失效。
+    pub fn load_roots_with_disabled(
+        roots: &[PathBuf],
+        disabled: &[String],
+    ) -> Result<Self, String> {
         let mut skills = BTreeMap::new();
         for root in roots {
             if !root.is_dir() {
@@ -55,7 +68,20 @@ impl Skills {
                 skills.entry(skill.name.clone()).or_insert(skill);
             }
         }
-        Ok(Self { skills })
+        let disabled: BTreeSet<String> = disabled
+            .iter()
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .collect();
+        for name in &disabled {
+            if !skills.contains_key(name) {
+                return Err(format!("unknown skill in skills.disabled: {name}"));
+            }
+        }
+        for name in &disabled {
+            skills.remove(name);
+        }
+        Ok(Self { skills, disabled })
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -80,6 +106,9 @@ impl SkillCatalog for Skills {
     }
 
     async fn load(&self, name: &str) -> Result<ActiveSkill, String> {
+        if self.disabled.contains(name) {
+            return Err(format!("skill is disabled: {name}"));
+        }
         let skill = self
             .skills
             .get(name)
@@ -91,6 +120,18 @@ impl SkillCatalog for Skills {
             body: skill.body.clone(),
             path: skill.path.clone(),
         })
+    }
+
+    fn is_disabled(&self, name: &str) -> bool {
+        self.disabled.contains(name)
+    }
+
+    fn disabled_names(&self) -> Vec<String> {
+        self.disabled.iter().cloned().collect()
+    }
+
+    fn catalog_names(&self) -> Vec<String> {
+        self.skills.keys().cloned().collect()
     }
 }
 
@@ -151,11 +192,24 @@ fn fnv_hex(text: &str) -> String {
 pub struct LoadSkillTool {
     skills: Arc<dyn SkillCatalog>,
     store: Arc<dyn Store>,
+    max_active: usize,
+    max_active_tokens: u64,
 }
 
 impl LoadSkillTool {
-    pub fn new(skills: Arc<dyn SkillCatalog>, store: Arc<dyn Store>) -> Self {
-        Self { skills, store }
+    /// `max_active` 与 `max_active_tokens` 限制会话中同时激活的 Skill。
+    pub fn new(
+        skills: Arc<dyn SkillCatalog>,
+        store: Arc<dyn Store>,
+        max_active: usize,
+        max_active_tokens: u64,
+    ) -> Self {
+        Self {
+            skills,
+            store,
+            max_active,
+            max_active_tokens,
+        }
     }
 }
 
@@ -180,8 +234,8 @@ impl Tool for LoadSkillTool {
         })
     }
 
-    fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
-        ExecClass::Parallel
+    fn class(&self, _args: &Value, ctx: &ToolCtx<'_>) -> ExecClass {
+        ExecClass::Exclusive(format!("skill-session:{}", ctx.session))
     }
 
     async fn call(&self, ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, ToolError> {
@@ -191,6 +245,43 @@ impl Tool for LoadSkillTool {
             .load(name)
             .await
             .map_err(|message| ToolError::not_found(message))?;
+        let view = self
+            .store
+            .session_view(ctx.session)
+            .await
+            .map_err(ToolError::io)?;
+        let active_skills: Vec<&ActiveSkill> = view
+            .active_skills
+            .iter()
+            .filter(|active| !self.skills.is_disabled(&active.name))
+            .collect();
+        if let Some(active) = active_skills
+            .iter()
+            .find(|active| active.name == skill.name)
+        {
+            return Ok(json!({
+                "name": active.name,
+                "version": active.version,
+                "status": "already_active"
+            }));
+        }
+        if active_skills.len() >= self.max_active {
+            return Err(ToolError::limit(format!(
+                "active skill count limit {} reached; unload a skill first",
+                self.max_active
+            )));
+        }
+        let active_tokens: u64 = active_skills
+            .iter()
+            .map(|active| 4 + estimate_tokens(&render_skill(active)))
+            .sum();
+        let candidate = 4 + estimate_tokens(&render_skill(&skill));
+        if active_tokens.saturating_add(candidate) > self.max_active_tokens {
+            return Err(ToolError::limit(format!(
+                "active skill token budget {} exceeded; unload a skill first",
+                self.max_active_tokens
+            )));
+        }
         self.store
             .activate_skill(ctx.session, &skill)
             .await
@@ -235,8 +326,8 @@ impl Tool for UnloadSkillTool {
         })
     }
 
-    fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
-        ExecClass::Parallel
+    fn class(&self, _args: &Value, ctx: &ToolCtx<'_>) -> ExecClass {
+        ExecClass::Exclusive(format!("skill-session:{}", ctx.session))
     }
 
     async fn call(&self, ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, ToolError> {
@@ -332,7 +423,7 @@ mod tests {
             Arc::new(Skills::load_roots(std::slice::from_ref(&dir)).unwrap());
         let store = Arc::new(JsonlStore::open(root("store")).unwrap());
         store.seed("t1", "s1", "hi").unwrap();
-        let tool = LoadSkillTool::new(skills, store.clone());
+        let tool = LoadSkillTool::new(skills, store.clone(), 8, 100_000);
         let cancel = tokio_util::sync::CancellationToken::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let ctx = ToolCtx {
@@ -361,6 +452,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_skill_is_hidden_and_rejected() {
+        let dir = root("disabled");
+        write_skill(&dir, "review", "Review body");
+        write_skill(&dir, "plain", "Plain body");
+        let skills =
+            Skills::load_roots_with_disabled(std::slice::from_ref(&dir), &["review".to_owned()])
+                .unwrap();
+        assert_eq!(skills.names(), vec!["plain"]);
+        assert!(!skills.catalog_prompt().contains("review"));
+        assert!(skills.is_disabled("review"));
+        assert!(skills
+            .load("review")
+            .await
+            .unwrap_err()
+            .contains("disabled"));
+        let missing =
+            Skills::load_roots_with_disabled(std::slice::from_ref(&dir), &["missing".to_owned()]);
+        assert!(missing.is_err());
+    }
+
+    #[tokio::test]
+    async fn load_tool_enforces_count_and_token_budget() {
+        let dir = root("limits");
+        write_skill(&dir, "one", "first body");
+        write_skill(&dir, "two", "second body");
+        let skills: Arc<dyn SkillCatalog> =
+            Arc::new(Skills::load_roots(std::slice::from_ref(&dir)).unwrap());
+        let store = Arc::new(JsonlStore::open(root("store-limits")).unwrap());
+        store.seed("t1", "s1", "hi").unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ctx = ToolCtx {
+            turn: "t1",
+            session: "s1",
+            step: 0,
+            call_id: "c1",
+            workspace: &dir,
+            cancel: &cancel,
+            deadline,
+            call_timeout: std::time::Duration::from_secs(5),
+        };
+        let tool = LoadSkillTool::new(skills, store.clone(), 1, 100_000);
+        tool.call(&ctx, &json!({ "name": "one" })).await.unwrap();
+        let error = tool
+            .call(&ctx, &json!({ "name": "two" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, agent_core::ToolErrorCode::Limit);
+        UnloadSkillTool::new(store.clone())
+            .call(&ctx, &json!({ "name": "one" }))
+            .await
+            .unwrap();
+
+        let tiny: Arc<dyn SkillCatalog> =
+            Arc::new(Skills::load_roots(std::slice::from_ref(&dir)).unwrap());
+        let tiny_tool = LoadSkillTool::new(tiny, store, 8, 1);
+        let error = tiny_tool
+            .call(&ctx, &json!({ "name": "one" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, agent_core::ToolErrorCode::Limit);
+    }
+
+    #[tokio::test]
+    async fn disabled_active_skill_does_not_consume_quota() {
+        let dir = root("disabled-quota");
+        write_skill(&dir, "one", "first body");
+        write_skill(&dir, "two", "second body");
+        let store = Arc::new(JsonlStore::open(root("store-disabled-quota")).unwrap());
+        store.seed("t1", "s1", "hi").unwrap();
+        store
+            .activate_skill(
+                "s1",
+                &ActiveSkill {
+                    name: "one".to_owned(),
+                    version: "1".to_owned(),
+                    hash: "h".to_owned(),
+                    body: "first body".to_owned(),
+                    path: "one/SKILL.md".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let skills: Arc<dyn SkillCatalog> = Arc::new(
+            Skills::load_roots_with_disabled(std::slice::from_ref(&dir), &["one".to_owned()])
+                .unwrap(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ctx = ToolCtx {
+            turn: "t1",
+            session: "s1",
+            step: 0,
+            call_id: "c1",
+            workspace: &dir,
+            cancel: &cancel,
+            deadline,
+            call_timeout: std::time::Duration::from_secs(5),
+        };
+        let tool = LoadSkillTool::new(skills, store.clone(), 1, 100_000);
+        let result = tool.call(&ctx, &json!({ "name": "two" })).await.unwrap();
+        assert_eq!(result["status"], "activated");
+
+        let store2 = Arc::new(JsonlStore::open(root("store-disabled-token-quota")).unwrap());
+        store2.seed("t2", "s2", "hi").unwrap();
+        store2
+            .activate_skill(
+                "s2",
+                &ActiveSkill {
+                    name: "one".to_owned(),
+                    version: "1".to_owned(),
+                    hash: "h".to_owned(),
+                    body: "z".repeat(5000),
+                    path: "one/SKILL.md".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let skills2: Arc<dyn SkillCatalog> = Arc::new(
+            Skills::load_roots_with_disabled(std::slice::from_ref(&dir), &["one".to_owned()])
+                .unwrap(),
+        );
+        let ctx2 = ToolCtx {
+            turn: "t2",
+            session: "s2",
+            step: 0,
+            call_id: "c2",
+            workspace: &dir,
+            cancel: &cancel,
+            deadline,
+            call_timeout: std::time::Duration::from_secs(5),
+        };
+        let token_tool = LoadSkillTool::new(skills2, store2, 8, 100);
+        let result = token_tool
+            .call(&ctx2, &json!({ "name": "two" }))
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "activated");
+    }
+
+    #[tokio::test]
     async fn unknown_skill_is_not_found() {
         let dir = root("unknown");
         write_skill(&dir, "review", "body");
@@ -368,7 +600,7 @@ mod tests {
             Arc::new(Skills::load_roots(std::slice::from_ref(&dir)).unwrap());
         let store = Arc::new(JsonlStore::open(root("store2")).unwrap());
         store.seed("t1", "s1", "hi").unwrap();
-        let tool = LoadSkillTool::new(skills, store);
+        let tool = LoadSkillTool::new(skills, store, 8, 100_000);
         let cancel = tokio_util::sync::CancellationToken::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let ctx = ToolCtx {

@@ -42,11 +42,23 @@ impl JsonlMemory {
         fs::create_dir_all(&root)?;
         let path = root.join("memory.jsonl");
         let mut records: Vec<MemoryRecord> = Vec::new();
-        if let Ok(text) = fs::read_to_string(&path) {
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                let Ok(event) = serde_json::from_str::<MemoryEvent>(line) else {
-                    continue;
-                };
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(text) = text {
+            for (index, line) in text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty())
+            {
+                let event = serde_json::from_str::<MemoryEvent>(line).map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("bad memory event on line {}: {error}", index + 1),
+                    )
+                })?;
                 match event {
                     MemoryEvent::Replace { record, supersedes } => {
                         for id in supersedes {
@@ -112,6 +124,10 @@ impl Memory for JsonlMemory {
             .key
             .map(|key| key.trim().to_owned())
             .filter(|key| !key.is_empty());
+        let scope_ref = write
+            .scope_ref
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         let supersedes: Vec<String> = match key.as_deref() {
             Some(key) => state
                 .records
@@ -120,6 +136,9 @@ impl Memory for JsonlMemory {
                     record.scope == scope
                         && record.key.as_deref() == Some(key)
                         && record.superseded_by.is_none()
+                        && (record.scope_ref == scope_ref
+                            || (record.scope_ref.is_none()
+                                && matches!(scope.as_str(), "session" | "project")))
                 })
                 .map(|record| record.id.clone())
                 .collect(),
@@ -141,6 +160,7 @@ impl Memory for JsonlMemory {
             expires_at,
             superseded_by: None,
             tags: write.tags,
+            scope_ref,
         };
         // 单条事件同时落新记录和取代关系；失败时内存不变。
         self.append(&MemoryEvent::Replace {
@@ -157,7 +177,13 @@ impl Memory for JsonlMemory {
         Ok(record)
     }
 
-    async fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>, String> {
+    async fn recall(
+        &self,
+        query: &str,
+        session: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, String> {
         let now = now_ms();
         let terms = query_terms(query);
         if terms.is_empty() || limit == 0 {
@@ -169,6 +195,18 @@ impl Memory for JsonlMemory {
             .iter()
             .filter(|record| record.superseded_by.is_none())
             .filter(|record| record.expires_at.map(|at| at > now).unwrap_or(true))
+            .filter(|record| match record.scope.as_str() {
+                "user" => true,
+                // 旧日志没有 scope_ref。保留旧版全局可见语义，新记录按作用域归属隔离。
+                "session" => {
+                    record.scope_ref.is_none() || record.scope_ref.as_deref() == Some(session)
+                }
+                "project" => {
+                    record.scope_ref.is_none()
+                        || (project.is_some() && record.scope_ref.as_deref() == project)
+                }
+                _ => false,
+            })
             .filter_map(|record| {
                 let haystack = format!(
                     "{} {} {}",
@@ -294,6 +332,16 @@ impl agent_core::Tool for RememberTool {
                 .to_owned(),
             None => "user".to_owned(),
         };
+        let scope_ref = match scope.as_str() {
+            "user" => None,
+            "session" => Some(ctx.session.to_owned()),
+            "project" => Some(ctx.workspace.display().to_string()),
+            other => {
+                return Err(agent_core::ToolError::invalid_args(format!(
+                    "scope must be user, project, or session; got {other:?}"
+                )))
+            }
+        };
         let kind = match object.get("kind") {
             Some(value) => value
                 .as_str()
@@ -321,6 +369,7 @@ impl agent_core::Tool for RememberTool {
                 ttl_s,
                 tags: Vec::new(),
                 confidence: 1.0,
+                scope_ref,
             })
             .await
             .map_err(agent_core::ToolError::io)?;
@@ -451,6 +500,7 @@ mod tests {
             ttl_s: None,
             tags: Vec::new(),
             confidence: 1.0,
+            scope_ref: None,
         }
     }
 
@@ -465,7 +515,10 @@ mod tests {
             .remember(write("the project uses bun", Some("package_manager")))
             .await
             .unwrap();
-        let hits = memory.recall("which package manager", 5).await.unwrap();
+        let hits = memory
+            .recall("which package manager", "s1", None, 5)
+            .await
+            .unwrap();
         let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
         assert!(texts.contains(&"the project uses bun"));
         assert!(
@@ -481,7 +534,7 @@ mod tests {
         let mut input = write("temporary note about zebra", None);
         input.ttl_s = Some(0);
         memory.remember(input).await.unwrap();
-        let hits = memory.recall("zebra", 5).await.unwrap();
+        let hits = memory.recall("zebra", "s1", None, 5).await.unwrap();
         assert!(hits.is_empty());
         let record = memory
             .remember(write("durable note about zebra", None))
@@ -502,7 +555,7 @@ mod tests {
                 .unwrap();
         }
         let memory = JsonlMemory::open(&dir).unwrap();
-        let hits = memory.recall("alpha", 5).await.unwrap();
+        let hits = memory.recall("alpha", "s1", None, 5).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text, "alpha beta preference");
     }
@@ -531,8 +584,93 @@ mod tests {
             call_timeout: std::time::Duration::from_secs(5),
         };
         tool.call(&ctx, &args).await.unwrap();
-        let hits = memory.recall("tabs", 5).await.unwrap();
+        let hits = memory.recall("tabs", "s1", None, 5).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source, "turn:t1:step:2:call:c1");
+    }
+
+    #[tokio::test]
+    async fn scopes_isolate_sessions_and_projects() {
+        let memory = JsonlMemory::open(root("scopes")).unwrap();
+        let remember = |scope: &str, scope_ref: Option<&str>, text: &str| {
+            let mut input = write(text, None);
+            input.scope = scope.to_owned();
+            input.scope_ref = scope_ref.map(str::to_owned);
+            input
+        };
+        memory
+            .remember(remember("session", Some("s1"), "zebra session one"))
+            .await
+            .unwrap();
+        memory
+            .remember(remember("session", Some("s2"), "zebra session two"))
+            .await
+            .unwrap();
+        memory
+            .remember(remember("project", Some("/w1"), "zebra project one"))
+            .await
+            .unwrap();
+        memory
+            .remember(remember("project", Some("/w2"), "zebra project two"))
+            .await
+            .unwrap();
+        let hits = memory.recall("zebra", "s1", Some("/w1"), 10).await.unwrap();
+        let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
+        assert!(texts.contains(&"zebra session one"));
+        assert!(texts.contains(&"zebra project one"));
+        assert!(!texts.contains(&"zebra session two"));
+        assert!(!texts.contains(&"zebra project two"));
+    }
+
+    #[tokio::test]
+    async fn legacy_scoped_records_stay_visible_and_are_superseded() {
+        let dir = root("legacy-scope");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = MemoryRecord {
+            id: "m-1-1".to_owned(),
+            scope: "session".to_owned(),
+            kind: "fact".to_owned(),
+            key: Some("lang".to_owned()),
+            text: "legacy zebra fact".to_owned(),
+            source: "test".to_owned(),
+            created_at: 1,
+            updated_at: 1,
+            confidence: 1.0,
+            expires_at: None,
+            superseded_by: None,
+            tags: Vec::new(),
+            scope_ref: None,
+        };
+        let event = MemoryEvent::Replace {
+            record: legacy,
+            supersedes: Vec::new(),
+        };
+        fs::write(
+            dir.join("memory.jsonl"),
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+        let memory = JsonlMemory::open(&dir).unwrap();
+        let hits = memory.recall("zebra", "s1", None, 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        let mut input = write("new zebra fact", Some("lang"));
+        input.scope = "session".to_owned();
+        input.scope_ref = Some("s1".to_owned());
+        memory.remember(input).await.unwrap();
+        let hits = memory.recall("zebra", "s1", None, 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "new zebra fact");
+    }
+
+    #[tokio::test]
+    async fn corrupt_memory_log_is_reported() {
+        let dir = root("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("memory.jsonl"), "{not json}\n").unwrap();
+        let error = match JsonlMemory::open(&dir) {
+            Ok(_) => panic!("corrupt memory log must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }

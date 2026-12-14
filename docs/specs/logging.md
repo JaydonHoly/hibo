@@ -50,6 +50,12 @@
 | `model.retry` | Rust | warn | turn_id, protocol, model, attempt, code, status, delay_ms |
 | `model.error` | Rust | error | turn_id, protocol, model, attempts, code, status, retryable, elapsed_ms |
 | `model.done` | Rust | debug | turn_id, protocol, model, attempts, elapsed_ms, text_len, tool_calls, stop_reason |
+| `context.usage` | Rust | debug | turn_id, step, estimated, input_tokens, output_tokens, ratio |
+| `context.warning` | Rust | warn | turn_id, step, projected, available, ratio, reason（可选） |
+| `context.compact` | Rust | warn | turn_id, step, kept_from_step, projected, available, payload, body_limit |
+| `context.degrade` | Rust | warn | turn_id, step, 各组件截断/省略计数与名称、notices_omitted |
+| `context.memory_failed` | Rust | warn | turn_id, step, error |
+| `context.exhausted` | Rust | warn | turn_id, step, reason, projected, available；请求体分支另带 payload, body_limit |
 
 `code` 稳定，可供脚本匹配。`message` 只供人读。配置/校验错误另有 `field` 与 `fix`；`model.error` 用 `code`、`status`、`retryable` 定位，不带 `field`/`fix`。取消不是失败；`model.error` 在 `code=cancelled` 时降为 `debug`。
 

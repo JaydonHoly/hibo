@@ -189,16 +189,25 @@ fn print_show(home: &Home, loaded: &Loaded, log: &Option<PathBuf>) {
         config.limits.batch_budget_s
     );
     println!(
-        "context: keep_recent_tokens {}, session_keep_turns {}, memory_top_k {}, soft_percent {}",
+        "context: keep_recent_tokens {}, session_keep_turns {}, memory_top_k {}, soft_percent {}, \
+         summary_max_tokens {}, memory_max_tokens {}, skill_catalog_max_tokens {}, \
+         active_skills_max_tokens {}, session_history_max_tokens {}",
         config.context.keep_recent_tokens,
         config.context.session_keep_turns,
         config.context.memory_top_k,
-        config.context.soft_percent
+        config.context.soft_percent,
+        config.context.summary_max_tokens,
+        config.context.memory_max_tokens,
+        config.context.skill_catalog_max_tokens,
+        config.context.active_skills_max_tokens,
+        config.context.session_history_max_tokens
     );
     println!(
-        "skills:  roots {}, trust_project {}",
+        "skills:  roots {}, trust_project {}, disabled {}, max_active {}",
         config.skills.roots.len(),
-        config.skills.trust_project
+        config.skills.trust_project,
+        config.skills.disabled.len(),
+        config.skills.max_active
     );
     println!("normalized: {}", config.normalized().len());
     for change in config.normalized() {

@@ -119,12 +119,26 @@ session_keep_turns = 4
 memory_top_k = 5
 # 达到可用输入的该百分比时触发压缩。
 soft_percent = 80
+# 单次摘要生成与注入的最大 token。
+summary_max_tokens = 8000
+# 注入记忆命中的总 token 上限。
+memory_max_tokens = 4000
+# Skill 目录文本的 token 上限。
+skill_catalog_max_tokens = 4000
+# 当前会话激活 Skill 正文的总 token 上限。
+active_skills_max_tokens = 12000
+# 会话近期 turn 保持原文的总 token 上限。
+session_history_max_tokens = 24000
 
 [skills]
 # Skill 根目录；相对路径按 home 解析。留空使用 <home>/skills。
 # roots = ["skills"]
 # 为 true 时额外加载 <workspace>/.hip/skills。
 trust_project = false
+# 禁用的 Skill 名。名字不得为空或含首尾空白；禁用后目录不列出，加载被拒绝。
+# disabled = []
+# 一个会话最多同时激活的 Skill 数量。
+max_active = 8
 
 # [tools]
 # 按工具名覆盖访问级别，缺省用工具自己的声明（内置工具都是 model）。

@@ -2,8 +2,8 @@
 //! 单写者由租约保证。每次追加后 sync_data。
 //! 事件是唯一事实来源；内存里不保存跨请求状态。
 use agent_core::{
-    ActiveSkill, Compaction, ContentPart, EndReason, Lease, Message, ModelResponse, Observation,
-    Outcome, SessionView, Store, TurnState, Usage,
+    ActiveSkill, Compaction, ContentPart, ContextSnapshot, EndReason, Lease, Message,
+    ModelResponse, Observation, Outcome, SessionView, Store, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,11 @@ enum Event {
         #[serde(default)]
         usage: Option<Usage>,
     },
+    /// 当前 step 模型调用的上下文前缀快照。同一 step 以最后一条为准。
+    Context {
+        step: u32,
+        snapshot: ContextSnapshot,
+    },
 }
 
 /// 会话日志事件。turn 日志仍是执行与恢复的事实源；这里记录会话级索引与摘要。
@@ -104,6 +109,7 @@ struct TurnData {
     step_starts: Vec<usize>,
     compaction: Option<Compaction>,
     last_usage: Option<Usage>,
+    context_snapshot: Option<ContextSnapshot>,
     step: u32,
     frozen: Option<ModelResponse>,
     attempts: Vec<String>,
@@ -164,12 +170,18 @@ impl TurnData {
                     self.messages.push(Message::Tool { call_id, outcome });
                 }
             }
+            Event::Context { step, snapshot } => {
+                if self.step == step {
+                    self.context_snapshot = Some(snapshot);
+                }
+            }
             Event::Advance { step } => {
                 if self.step == step {
                     self.step += 1;
                     self.frozen = None;
                     self.attempts.clear();
                     self.done.clear();
+                    self.context_snapshot = None;
                 }
             }
             Event::End { reason, text } => {
@@ -191,6 +203,7 @@ impl TurnData {
                     tokens_before,
                     usage,
                 });
+                self.context_snapshot = None;
             }
         }
     }
@@ -538,6 +551,7 @@ impl Store for JsonlStore {
             step_starts: data.step_starts,
             compaction: data.compaction,
             last_usage: data.last_usage,
+            context_snapshot: data.context_snapshot,
             frozen: data.frozen,
             attempts: data.attempts,
             done: data.done,
@@ -672,6 +686,25 @@ impl Store for JsonlStore {
                 summary: summary.to_owned(),
                 tokens_before,
                 usage,
+            },
+        )
+    }
+
+    async fn record_context(
+        &self,
+        turn: &str,
+        step: u32,
+        snapshot: &ContextSnapshot,
+    ) -> Result<(), String> {
+        let data = self.fold(turn)?;
+        if data.step != step {
+            return Err(format!("step mismatch: expected {}, got {step}", data.step));
+        }
+        self.write_event(
+            turn,
+            &Event::Context {
+                step,
+                snapshot: snapshot.clone(),
             },
         )
     }
@@ -1062,6 +1095,30 @@ mod tests {
             other => panic!("unexpected message: {other:?}"),
         }
     }
+    #[tokio::test]
+    async fn context_snapshot_is_replayed_and_cleared_by_compaction() {
+        let store = JsonlStore::open(root("snapshot")).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let snapshot = ContextSnapshot {
+            context: "Session summary:\nold".to_owned(),
+            skills: vec![ActiveSkill {
+                name: "review".to_owned(),
+                version: "1".to_owned(),
+                hash: "h".to_owned(),
+                body: "Check tests.".to_owned(),
+                path: "skills/review/SKILL.md".to_owned(),
+            }],
+            catalog_skills: Some(vec!["review".to_owned()]),
+            session_turns: vec!["t0".to_owned()],
+        };
+        store.record_context("t1", 0, &snapshot).await.unwrap();
+        let state = store.load("t1").await.unwrap();
+        assert_eq!(state.context_snapshot.as_ref(), Some(&snapshot));
+        store.compact("t1", 0, 1, "summary", 1, None).await.unwrap();
+        let state = store.load("t1").await.unwrap();
+        assert!(state.context_snapshot.is_none());
+    }
+
     #[tokio::test]
     async fn path_like_ids_are_rejected() {
         let store = JsonlStore::open(root("bad-id")).unwrap();

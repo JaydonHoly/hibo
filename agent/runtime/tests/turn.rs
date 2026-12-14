@@ -975,12 +975,18 @@ impl Model for Mixed {
 
 fn small_context() -> ContextLimits {
     ContextLimits {
-        window_tokens: 20,
+        window_tokens: 36,
         reserve_tokens: 0,
         keep_recent_tokens: 1,
         session_keep_turns: 4,
         memory_top_k: 5,
         soft_percent: 100,
+        summary_max_tokens: 1000,
+        memory_max_tokens: 1000,
+        skill_catalog_max_tokens: 1000,
+        active_skills_max_tokens: 1000,
+        session_history_max_tokens: 1000,
+        max_request_body_bytes: 1_000_000,
     }
 }
 
@@ -1145,6 +1151,255 @@ async fn session_summary_and_recent_turns_feed_the_next_turn() {
 }
 
 #[tokio::test]
+async fn prefix_budget_drops_memory_with_notice() {
+    let store = fresh_store();
+    let memory = Arc::new(agent_memory::JsonlMemory::open(temp_dir("memory-budget")).unwrap());
+    memory
+        .remember(MemoryWrite {
+            scope: "user".to_owned(),
+            kind: "fact".to_owned(),
+            key: None,
+            text: format!("zebra {}", "x".repeat(500)),
+            source: "test".to_owned(),
+            ttl_s: None,
+            tags: Vec::new(),
+            confidence: 1.0,
+            scope_ref: None,
+        })
+        .await
+        .unwrap();
+    let model = Arc::new(Scripted::new(vec![answer("done")]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new()).with_memory(memory);
+    store.seed("t1", "s1", "tell me about zebra").unwrap();
+    let mut turn = ctx("t1", "s1");
+    turn.context.memory_max_tokens = 10;
+    run(&turn, &runtime).await.unwrap();
+    let context_text = model
+        .last_messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::Context(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!context_text.contains("xxxxxxxxxx"), "{context_text}");
+    assert!(
+        context_text.contains("memory records omitted"),
+        "{context_text}"
+    );
+}
+
+#[tokio::test]
+async fn session_summary_triggers_on_token_budget() {
+    let store = fresh_store();
+    let model = Arc::new(Scripted::new(vec![
+        answer("first answer"),
+        answer("SESSION SUMMARY"),
+        answer("second answer"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    store.seed("t1", "s1", "first question").unwrap();
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    store.seed("t2", "s1", "second question").unwrap();
+    let mut second = ctx("t2", "s1");
+    second.context.session_history_max_tokens = 5;
+    run(&second, &runtime).await.unwrap();
+    assert_eq!(model.calls(), 3, "first answer, summary, second answer");
+    let view = store.session_view("s1").await.unwrap();
+    assert_eq!(view.summary.as_deref(), Some("SESSION SUMMARY"));
+    assert_eq!(view.covered_turns, vec!["t1".to_owned()]);
+}
+
+#[tokio::test]
+async fn oversized_pinned_input_ends_without_model_call() {
+    let store = fresh_store();
+    store.seed("t1", "s1", &"x".repeat(1000)).unwrap();
+    let model = Arc::new(Scripted::new(Vec::new()));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    let mut turn = ctx("t1", "s1");
+    turn.context.window_tokens = 10;
+    turn.context.reserve_tokens = 0;
+    turn.context.summary_max_tokens = 10;
+    turn.context.memory_max_tokens = 10;
+    turn.context.skill_catalog_max_tokens = 10;
+    turn.context.active_skills_max_tokens = 10;
+    turn.context.session_history_max_tokens = 10;
+    run(&turn, &runtime).await.unwrap();
+    assert_eq!(model.calls(), 0, "preflight must not call the provider");
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::ContextExhausted));
+    assert!(state
+        .final_text
+        .as_deref()
+        .is_some_and(|text| text.contains("context window")));
+}
+
+#[tokio::test]
+async fn oversized_request_body_ends_locally_with_body_notice() {
+    let store = fresh_store();
+    store.seed("t1", "s1", &"x".repeat(900)).unwrap();
+    let model = Arc::new(Scripted::new(Vec::new()));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    let mut turn = ctx("t1", "s1");
+    turn.context.window_tokens = 10_000;
+    turn.context.reserve_tokens = 0;
+    turn.context.max_request_body_bytes = 1_000;
+    run(&turn, &runtime).await.unwrap();
+    assert_eq!(model.calls(), 0);
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::ContextExhausted));
+    assert!(state
+        .final_text
+        .as_deref()
+        .is_some_and(|text| text.contains("request body")));
+}
+
+#[tokio::test]
+async fn fixed_prompt_and_tools_count_toward_request_body_preflight() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Scripted::new(Vec::new()));
+    let tools: Vec<Arc<dyn Tool>> = (0..20)
+        .map(|index| Delayed::new(&format!("tool_{index:02}"), 0, Ok(json!(1))) as Arc<dyn Tool>)
+        .collect();
+    let runtime = runtime(store.clone(), model.clone(), tools);
+    let mut turn = ctx("t1", "s1");
+    turn.context.window_tokens = 10_000;
+    turn.context.reserve_tokens = 0;
+    turn.context.max_request_body_bytes = 2_000;
+    turn.system_tokens = 50;
+    run(&turn, &runtime).await.unwrap();
+    assert_eq!(model.calls(), 0);
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::ContextExhausted));
+    assert!(state
+        .final_text
+        .as_deref()
+        .is_some_and(|text| text.contains("request body")));
+}
+
+#[tokio::test]
+async fn oversized_newest_step_is_compacted_without_provider_error() {
+    let store = fresh_store();
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "a")]),
+        batch(vec![call("c2", "b")]),
+        answer("SUMMARY ONE"),
+        answer("SUMMARY TWO"),
+        answer("done"),
+    ]));
+    let runtime = runtime(
+        store.clone(),
+        model.clone(),
+        vec![
+            Delayed::new("a", 1, Ok(json!("small"))),
+            Delayed::new("b", 1, Ok(json!("z".repeat(4000)))),
+        ],
+    );
+    let mut turn = ctx("t1", "s1");
+    turn.context.window_tokens = 200;
+    turn.context.reserve_tokens = 0;
+    turn.context.keep_recent_tokens = 1;
+    turn.context.soft_percent = 100;
+    turn.context.summary_max_tokens = 1000;
+    turn.context.memory_max_tokens = 1000;
+    turn.context.skill_catalog_max_tokens = 1000;
+    turn.context.active_skills_max_tokens = 1000;
+    turn.context.session_history_max_tokens = 1000;
+    store.seed("t1", "s1", "go").unwrap();
+    run(&turn, &runtime).await.unwrap();
+    assert_eq!(model.calls(), 5, "two batches, two summaries, final answer");
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::Complete));
+    assert_eq!(
+        state.compaction.as_ref().map(|item| item.kept_from_step),
+        Some(2)
+    );
+    assert_eq!(
+        state.compaction.as_ref().map(|item| item.summary.as_str()),
+        Some("SUMMARY TWO")
+    );
+}
+
+#[tokio::test]
+async fn batch_observation_budget_bounds_cumulative_output() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "go").unwrap();
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "big")]),
+        answer("done"),
+    ]));
+    let runtime = runtime(
+        store.clone(),
+        model.clone(),
+        vec![Delayed::new("big", 1, Ok(json!("z".repeat(200_000))))],
+    );
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    let state = store.load("t1").await.unwrap();
+    let observation = state
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let Outcome::Err(message) = observation else {
+        panic!("oversized batch must produce a limit error");
+    };
+    assert!(message.contains("limit"), "{message}");
+    assert!(message.contains("batch observation budget"), "{message}");
+}
+
+#[tokio::test]
+async fn context_snapshot_is_reused_after_model_failure() {
+    let store = fresh_store();
+    let memory = Arc::new(agent_memory::JsonlMemory::open(temp_dir("memory-snapshot")).unwrap());
+    let remember = |text: &str| MemoryWrite {
+        scope: "user".to_owned(),
+        kind: "fact".to_owned(),
+        key: None,
+        text: text.to_owned(),
+        source: "test".to_owned(),
+        ttl_s: None,
+        tags: Vec::new(),
+        confidence: 1.0,
+        scope_ref: None,
+    };
+    memory.remember(remember("zebra one")).await.unwrap();
+    let model = Arc::new(Mixed::new(vec![
+        Err(ModelError::new(ModelErrorKind::Network, "offline")),
+        Ok(answer("done")),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new()).with_memory(memory.clone());
+    store.seed("t1", "s1", "about zebra").unwrap();
+    let result = run(&ctx("t1", "s1"), &runtime).await;
+    assert!(result.is_err());
+    let state = store.load("t1").await.unwrap();
+    assert!(state.context_snapshot.is_some());
+
+    memory.remember(remember("zebra two")).await.unwrap();
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    let calls = model.messages.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0], calls[1],
+        "resume must reuse the recorded snapshot"
+    );
+    let context = calls[1]
+        .iter()
+        .filter_map(|message| match message {
+            Message::Context(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(context.contains("zebra one"));
+    assert!(!context.contains("zebra two"));
+}
+
+#[tokio::test]
 async fn memory_and_active_skills_are_injected_into_context() {
     let store = fresh_store();
     let memory = Arc::new(agent_memory::JsonlMemory::open(temp_dir("memory")).unwrap());
@@ -1158,6 +1413,7 @@ async fn memory_and_active_skills_are_injected_into_context() {
             ttl_s: None,
             tags: Vec::new(),
             confidence: 1.0,
+            scope_ref: None,
         })
         .await
         .unwrap();

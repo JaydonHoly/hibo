@@ -213,10 +213,13 @@ flowchart LR
   HB -->|续租失败| BUSY
   ACQ --> LOAD["Store.load 回放"]
   LOAD --> PREFIX["会话摘要 + 近期 turn + Skill + 记忆前缀"]
-  PREFIX --> BUDGET["token 预算"]
-  BUDGET -->|超软阈值| COMPACT["摘要旧 step 并写 Compaction 事件"]
+  PREFIX --> BUDGET["token 与请求体预算；前缀降级"]
+  BUDGET -->|"超软阈值 / 请求体超限"| COMPACT["摘要旧 step 并写 Compaction 事件"]
   COMPACT --> BUDGET
-  BUDGET --> MODEL["Model.complete"]
+  BUDGET -->|预算内| SNAP["准备/复用并记录上下文快照"]
+  LOAD -->|"当前 step 有快照"| SNAP
+  SNAP --> MODEL["Model.complete"]
+  BUDGET -->|无法再降| LOCAL["Store.end（context_exhausted，本地）"]
   LOAD -->|已终止| REL["Store.release 释放租约"]
   MODEL -->|供应商错误| MERR["TurnError::Model"]
   MODEL -->|context_too_large| COMPACT
@@ -237,6 +240,7 @@ flowchart LR
   BUSY -.-> REL
   MERR -.-> REL
   INC -.-> REL
+  LOCAL -.-> REL
   ENDS -.-> REL
   FIN -.-> REL
 ```
@@ -245,7 +249,7 @@ flowchart LR
 
 | 状态 | 所有者 | 访问方式 |
 | --- | --- | --- |
-| 对话记录、冻结步、完成标记、压缩视图 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
+| 对话记录、冻结步、完成标记、压缩视图、上下文快照 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
 | 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill` |
 | 会话租约 | `agent-store` | `Store::acquire` / `renew` / `release` |
 | 长期记忆记录 | `agent-memory` | `Memory` 端口；`data/memory`；显式写入、TTL、取代标记 |
@@ -266,7 +270,7 @@ flowchart LR
 
 新增一层时先改本文件，再写代码。
 
-- **上下文管理**：`agent-core::context` 负责 token 估算、预算分类、压缩切点与摘要提示；`turn.rs` 编排会话前缀、压缩与溢出终止；事件归 `agent-store`。设计见 [context.md](design/context.md)。
+- **上下文管理**：`agent-core::context` 负责 token 估算、预算分类、前缀降级、压缩切点与摘要提示；`turn.rs` 编排会话前缀、上下文快照、压缩与本地预检；事件归 `agent-store`。设计见 [context.md](design/context.md)。
 - **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、总时限、输入上限、重试、取消与结构化诊断事件。模型能力与端点兼容项由 `ModelSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。

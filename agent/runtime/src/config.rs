@@ -229,6 +229,11 @@ pub struct ContextConfig {
     pub session_keep_turns: usize,
     pub memory_top_k: usize,
     pub soft_percent: u8,
+    pub summary_max_tokens: u64,
+    pub memory_max_tokens: u64,
+    pub skill_catalog_max_tokens: u64,
+    pub active_skills_max_tokens: u64,
+    pub session_history_max_tokens: u64,
 }
 
 impl Default for ContextConfig {
@@ -239,17 +244,37 @@ impl Default for ContextConfig {
             session_keep_turns: defaults.session_keep_turns,
             memory_top_k: defaults.memory_top_k,
             soft_percent: defaults.soft_percent,
+            summary_max_tokens: defaults.summary_max_tokens,
+            memory_max_tokens: defaults.memory_max_tokens,
+            skill_catalog_max_tokens: defaults.skill_catalog_max_tokens,
+            active_skills_max_tokens: defaults.active_skills_max_tokens,
+            session_history_max_tokens: defaults.session_history_max_tokens,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SkillsConfig {
     /// 相对 home 或绝对路径的 Skill 根目录。空时使用 `<home>/skills`。
     pub roots: Vec<String>,
     /// 为 true 时额外加载 `<workspace>/.hip/skills`。
     pub trust_project: bool,
+    /// 禁用的 Skill 名。禁用后目录不列出，加载被拒绝。
+    pub disabled: Vec<String>,
+    /// 一个会话最多同时激活的 Skill 数量。
+    pub max_active: usize,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            trust_project: false,
+            disabled: Vec::new(),
+            max_active: 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -460,16 +485,20 @@ impl Config {
             .unwrap_or(default_reserve)
             .min(window.saturating_sub(1))
             .max(1);
+        let available = window.saturating_sub(reserve).max(1);
         ContextLimits {
             window_tokens: window,
             reserve_tokens: reserve,
-            keep_recent_tokens: self
-                .context
-                .keep_recent_tokens
-                .min(window.saturating_sub(reserve).max(1)),
+            keep_recent_tokens: self.context.keep_recent_tokens.min(available),
             session_keep_turns: self.context.session_keep_turns,
             memory_top_k: self.context.memory_top_k,
             soft_percent: self.context.soft_percent,
+            summary_max_tokens: self.context.summary_max_tokens.min(available),
+            memory_max_tokens: self.context.memory_max_tokens.min(available),
+            skill_catalog_max_tokens: self.context.skill_catalog_max_tokens.min(available),
+            active_skills_max_tokens: self.context.active_skills_max_tokens.min(available),
+            session_history_max_tokens: self.context.session_history_max_tokens.min(available),
+            max_request_body_bytes: model.max_request_body_bytes,
         }
     }
 
@@ -662,6 +691,52 @@ impl Config {
                 "context.soft_percent",
                 "soft_percent must be between 1 and 100",
                 "pick a soft threshold percent",
+            ));
+        }
+        for (field, value) in [
+            ("summary_max_tokens", self.context.summary_max_tokens),
+            ("memory_max_tokens", self.context.memory_max_tokens),
+            (
+                "skill_catalog_max_tokens",
+                self.context.skill_catalog_max_tokens,
+            ),
+            (
+                "active_skills_max_tokens",
+                self.context.active_skills_max_tokens,
+            ),
+            (
+                "session_history_max_tokens",
+                self.context.session_history_max_tokens,
+            ),
+        ] {
+            if value == 0 || value > 10_000_000 {
+                return Err(self.error(
+                    "CONFIG_LIMIT",
+                    &format!("context.{field}"),
+                    format!("{field} must be between 1 and 10000000"),
+                    "pick a token budget for this context component",
+                ));
+            }
+        }
+        if self.skills.max_active == 0 || self.skills.max_active > 64 {
+            return Err(self.error(
+                "CONFIG_LIMIT",
+                "skills.max_active",
+                "max_active must be between 1 and 64",
+                "pick the maximum number of active skills",
+            ));
+        }
+        if self
+            .skills
+            .disabled
+            .iter()
+            .any(|name| name.trim().is_empty() || name.trim() != name)
+        {
+            return Err(self.error(
+                "CONFIG_FIELD",
+                "skills.disabled",
+                "disabled skill names must be non-empty without surrounding whitespace",
+                "remove empty names or trim whitespace",
             ));
         }
         if self.agent.model.is_empty() {

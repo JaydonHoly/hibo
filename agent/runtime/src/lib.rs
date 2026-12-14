@@ -52,9 +52,12 @@ pub fn build_tools_with(
 ) -> std::io::Result<agent_tools::StandardTools> {
     let mut extra: Vec<Arc<dyn Tool>> = Vec::new();
     if let Some(skills) = skills {
+        let limits = config.context_limits();
         extra.push(Arc::new(agent_skills::LoadSkillTool::new(
             skills,
             store.clone(),
+            config.skills.max_active,
+            limits.active_skills_max_tokens,
         )));
         extra.push(Arc::new(agent_skills::UnloadSkillTool::new(store)));
     }
@@ -80,7 +83,11 @@ pub fn build_skills(
     config: &Config,
     workspace: &Path,
 ) -> Result<Arc<agent_skills::Skills>, String> {
-    agent_skills::Skills::load_roots(&config.skill_roots(workspace)).map(Arc::new)
+    agent_skills::Skills::load_roots_with_disabled(
+        &config.skill_roots(workspace),
+        &config.skills.disabled,
+    )
+    .map(Arc::new)
 }
 
 /// 按模型能力与请求体上限生成附件接入上限。base64 会膨胀约 4/3，
@@ -90,11 +97,17 @@ pub fn build_media_caps(config: &Config) -> agent_media::MediaCaps {
     let defaults = agent_media::MediaCaps::default();
     let budget = config.model().max_request_body_bytes as usize;
     let inline = (budget.saturating_sub(64 * 1024) / 2).max(1024);
+    // 非 ASCII 字符按 1 字符 1 token 估算；最坏 2 字节 UTF-8 字符对应 1 token。
+    // 3/2 倍窗口字节留出四分之一给系统提示、工具声明与对话文本。
+    let context_text_bytes = usize::try_from(model.context_window.saturating_mul(3) / 2)
+        .unwrap_or(usize::MAX)
+        .min(defaults.max_text_bytes);
     agent_media::MediaCaps {
         image: model.accepts("image"),
         audio: model.accepts("audio"),
         max_image_bytes: defaults.max_image_bytes.min(inline),
         max_audio_bytes: defaults.max_audio_bytes.min(inline),
+        max_text_bytes: context_text_bytes.min(inline),
         ..defaults
     }
 }
@@ -151,6 +164,26 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_caps_follow_context_window() {
+        let config = Config::parse(
+            r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+context_window = 100
+max_request_body_bytes = 8388608
+"#,
+            std::env::temp_dir().join("agent-runtime-media-caps"),
+        )
+        .unwrap();
+        let caps = build_media_caps(&config);
+        assert!(caps.max_text_bytes <= 150, "{}", caps.max_text_bytes);
+    }
 
     #[test]
     fn build_model_uses_the_selected_entry_and_hides_the_key() {

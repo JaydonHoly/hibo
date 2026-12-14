@@ -80,7 +80,7 @@ flowchart LR
 
 | 能力 | 行为 |
 | --- | --- |
-| 分类 | `Parallel`、`Heavy`、`Exclusive(key)`。类配额与全局 `in_flight` 同时生效。 |
+| 分类 | `Parallel`、`Heavy`、`Exclusive(key)`。类配额与全局 `in_flight` 同时生效。Skill 加载与卸载使用 `Exclusive("skill-session:<session>")`。 |
 | 键互斥 | 同一键在任务内串行。键由工具给出；写文件用绝对路径，不解析 `..` 与符号链接。 |
 | 时限 | 单调用 `call_timeout`；批墙钟 `budget`。工具拿 `deadline` 与 `call_timeout` 的较小值。 |
 | 取消 | turn token → 子 token → 工具。进程类工具在超时或取消后杀树。 |
@@ -101,8 +101,8 @@ flowchart LR
 | `grep` | Parallel | 正则、文件名通配、跳过 `.git` 与二进制；最多 100 条 |
 | `job_output` | Parallel | 状态 + 分页输出，单次最多 48 KiB |
 | `job_cancel` | Parallel | 杀掉 job 进程树 |
-| `load_skill` | Parallel | 按名字加载 Skill 正文快照并写会话激活事件 |
-| `unload_skill` | Parallel | 停用一个已激活的 Skill |
+| `load_skill` | Exclusive(skill-session:session) | 按名字加载 Skill 正文快照并写会话激活事件 |
+| `unload_skill` | Exclusive(skill-session:session) | 停用一个已激活的 Skill |
 | `remember` | Parallel | 显式写入长期记忆；出处记录 turn/step/call |
 | `forget` | Parallel | 按 id 删除长期记忆 |
 
@@ -113,7 +113,7 @@ flowchart LR
 - 参数严格校验，未知参数直接失败。
 - 路径接受绝对路径或相对默认目录的路径。不做检查。
 - 文本按 UTF-8 lossy 处理。二进制返回 `invalid_args`。
-- 错误码稳定：`invalid_args`、`not_found`、`io`、`timeout`、`cancelled`、`busy`、`crash`、`unavailable`、`uncertain`。
+- 错误码稳定：`invalid_args`、`not_found`、`io`、`timeout`、`cancelled`、`busy`、`crash`、`unavailable`、`uncertain`、`limit`。
 - 工具名必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。`Registry::add` 拒绝非法名与重名。
 
 自定义工具用 `standard_with_tools` 与内置工具一起注册。所有经过 `Registry` 的工具输出都在 128 KiB 内联上限之上落 artifact；观察里只保留引用与 4 KiB 预览。上限按 JSON 序列化后的字节算，换行与反斜杠会翻倍，所以给 48 KiB 的单页留了余量。`read_file` 的单页低于该上限，避免“读文件得到一个指向刚读内容的引用”。
@@ -191,6 +191,7 @@ data/jobs/<id>/
 | 进程启动失败 | `io` 错误；命令不存在时由 shell 返回 |
 | 进程挂起 | 超时或取消时由 Job Object / 进程组杀树 |
 | 输出过大 | 超过 128 KiB 的结果落 artifact；观察里只有引用与 4 KiB 预览 |
+| 单批累计观察过大 | 超过 40000 token 的后续观察改为 `limit` 错误，提示缩小批次或分页读取 |
 | `read_file` 大页 | 单页 48 KiB 上限，返回 `next_line`，不会二次落盘 |
 | 崩溃后重跑 | 执行前写 `attempt`。恢复时返回 `uncertain`，由模型决定 |
 | 部分写 | 临时文件 + 原子替换；失败不留半截 |
