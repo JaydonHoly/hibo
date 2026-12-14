@@ -1,36 +1,295 @@
+//! 子进程原语：启动、并发采集输出、杀进程树。
+//!
+//! 前台调用与后台 job 共用 [`spawn`] 和 [`capture`]。
+//! 输出边读边写文件，超过上限后继续排空但不写，避免子进程被管道阻塞。
+
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-/// 启动子进程，把 stdout 与 stderr 追加到 `log`。
-///
-/// 子进程进入独立进程组，取消调用方不会连带杀掉它。进程退出不自动回收日志。
-pub fn spawn_logged(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    log: &Path,
-) -> std::io::Result<Child> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)?;
+/// 子进程退出后，等待输出管道排空的宽限。
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// 平台 shell。命令串原样交给它，行为和终端一致。
+pub fn shell_argv(command: &str) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let program = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
+        (program, vec!["/C".to_owned(), command.to_owned()])
+    }
+    #[cfg(not(windows))]
+    {
+        let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        (program, vec!["-c".to_owned(), command.to_owned()])
+    }
+}
+
+/// 启动子进程。stdin 为空，stdout/stderr 走管道，独立进程组。
+pub fn spawn(program: &str, args: &[String], cwd: &Path) -> std::io::Result<Child> {
     let mut command = Command::new(program);
     command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(file.try_clone()?))
-        .stderr(Stdio::from(file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(false);
 
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
-    command.creation_flags(0x0000_0200);
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
 
     command.spawn()
+}
+
+/// 采集结果。
+pub struct Capture {
+    pub status: CaptureStatus,
+    pub exit_code: Option<i32>,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub duration: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStatus {
+    Exited,
+    TimedOut,
+    Cancelled,
+}
+
+/// 读取子进程输出，写入 `log`，直到退出、超时或取消。
+///
+/// 后置：返回时直接子进程已退出，进程树在超时或取消时被杀。
+pub async fn capture(
+    mut child: Child,
+    log: &Path,
+    limit: u64,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> std::io::Result<Capture> {
+    let file = tokio::fs::File::create(log).await?;
+    let writer = Arc::new(Mutex::new(LogWriter::new(file, limit)));
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stdout is not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stderr is not piped"))?;
+
+    let pid = child.id();
+    #[cfg(windows)]
+    let job = match crate::winjob::JobObject::new() {
+        Ok(job) if job.assign(&child).is_ok() => Some(job),
+        _ => None,
+    };
+    let mut guard = KillGuard {
+        pid,
+        armed: pid.is_some(),
+        #[cfg(windows)]
+        job,
+    };
+
+    let out_task = tokio::spawn(pump(stdout, writer.clone()));
+    let err_task = tokio::spawn(pump(stderr, writer.clone()));
+    let started = Instant::now();
+
+    let stop = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Stop::Cancelled,
+        _ = tokio::time::sleep(timeout) => Stop::TimedOut,
+        status = child.wait() => Stop::Exited(status?),
+    };
+
+    let status = match stop {
+        Stop::Exited(status) => {
+            guard.armed = false;
+            status
+        }
+        Stop::Cancelled | Stop::TimedOut => {
+            #[cfg(windows)]
+            if !guard.kill() {
+                kill_tree(guard.pid).await;
+            }
+            #[cfg(unix)]
+            kill_tree(guard.pid).await;
+            guard.armed = false;
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            let status = if matches!(stop, Stop::Cancelled) {
+                CaptureStatus::Cancelled
+            } else {
+                CaptureStatus::TimedOut
+            };
+            return finish(writer, out_task, err_task, status, None, started).await;
+        }
+    };
+
+    finish(
+        writer,
+        out_task,
+        err_task,
+        CaptureStatus::Exited,
+        status.code(),
+        started,
+    )
+    .await
+}
+
+enum Stop {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+async fn finish(
+    writer: Arc<Mutex<LogWriter>>,
+    out_task: tokio::task::JoinHandle<()>,
+    err_task: tokio::task::JoinHandle<()>,
+    status: CaptureStatus,
+    exit_code: Option<i32>,
+    started: Instant,
+) -> std::io::Result<Capture> {
+    for mut task in [out_task, err_task] {
+        if tokio::time::timeout(DRAIN_GRACE, &mut task).await.is_err() {
+            task.abort();
+        }
+    }
+    {
+        let mut writer = writer.lock().await;
+        writer.flush().await?;
+    }
+    let writer = writer.lock().await;
+    Ok(Capture {
+        status,
+        exit_code,
+        total_bytes: writer.total,
+        truncated: writer.total > writer.limit,
+        duration: started.elapsed(),
+    })
+}
+
+struct LogWriter {
+    file: tokio::fs::File,
+    written: u64,
+    total: u64,
+    limit: u64,
+}
+
+impl LogWriter {
+    fn new(file: tokio::fs::File, limit: u64) -> Self {
+        Self {
+            file,
+            written: 0,
+            total: 0,
+            limit,
+        }
+    }
+
+    async fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.total = self.total.saturating_add(bytes.len() as u64);
+        if self.written < self.limit {
+            let room = (self.limit - self.written) as usize;
+            let take = room.min(bytes.len());
+            self.file.write_all(&bytes[..take]).await?;
+            self.written += take as u64;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush().await
+    }
+}
+
+async fn pump<R: AsyncRead + Unpin>(mut reader: R, writer: Arc<Mutex<LogWriter>>) {
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut writer = writer.lock().await;
+                if writer.push(&buffer[..read]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// 杀进程树。超时或取消时使用。
+pub async fn kill_tree(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+/// 采集 future 被 drop 时兜底杀树，避免 executor 提前放弃后留下进程。
+struct KillGuard {
+    pid: Option<u32>,
+    armed: bool,
+    #[cfg(windows)]
+    job: Option<crate::winjob::JobObject>,
+}
+
+impl KillGuard {
+    /// 立即杀掉整棵树。Windows 走 Job Object，其他平台走进程组。
+    /// 返回是否由 Job Object 处理。
+    fn kill(&mut self) -> bool {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            // 关闭句柄触发 KILL_ON_JOB_CLOSE，内核终止整棵树。
+            drop(job);
+            self.armed = false;
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+            self.armed = false;
+            return true;
+        }
+        self.armed = false;
+        false
+    }
+}
+
+impl Drop for KillGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.kill();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -46,27 +305,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn logs_output_and_exit_code() {
-        let root = dir("spawn");
-        let log = root.join("job.log");
-        let (program, args) = if cfg!(windows) {
-            (
-                "cmd",
-                vec!["/C".to_owned(), "echo hello-job & exit 7".to_owned()],
-            )
+    async fn captures_output_and_exit_code() {
+        let root = dir("capture");
+        let log = root.join("out.log");
+        let command = if cfg!(windows) {
+            "echo hello-capture & exit 7"
         } else {
-            (
-                "sh",
-                vec!["-c".to_owned(), "echo hello-job; exit 7".to_owned()],
-            )
+            "echo hello-capture; exit 7"
         };
+        let (program, args) = shell_argv(command);
+        let child = spawn(&program, &args, &root).unwrap();
+        let capture = capture(
+            child,
+            &log,
+            1024,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
-        let mut child = spawn_logged(program, &args, &root, &log).unwrap();
-        let status = child.wait().await.unwrap();
-        assert_eq!(status.code(), Some(7));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
+        assert_eq!(capture.status, CaptureStatus::Exited);
+        assert_eq!(capture.exit_code, Some(7));
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains("hello-job"), "log was: {text:?}");
+        assert!(text.contains("hello-capture"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_the_child() {
+        let root = dir("timeout");
+        let log = root.join("out.log");
+        let command = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let (program, args) = shell_argv(command);
+        let child = spawn(&program, &args, &root).unwrap();
+        let started = Instant::now();
+        let capture = capture(
+            child,
+            &log,
+            1024,
+            Duration::from_millis(100),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(capture.status, CaptureStatus::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

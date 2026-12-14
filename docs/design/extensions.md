@@ -36,7 +36,7 @@ concurrency = 4
 timeout_s = 60
 
 [[tools]]
-name = "demo.lookup"
+name = "demo_lookup"
 class = "parallel"      # parallel | exclusive | heavy
 description = "按关键字查询"
 ```
@@ -44,6 +44,7 @@ description = "按关键字查询"
 约束：
 
 - `id` 唯一，只含小写字母、数字、连字符。
+- 工具名必须匹配 `^[A-Za-z0-9_-]{1,64}$`。这个名字直接进入供应商的 tools 声明，点号和空格会被拒绝。
 - `protocol` 是协议版本。宿主只加载支持的主版本；不匹配时拒绝并记录。
 - `class` 决定执行配额。`exclusive` 工具必须声明 `key_arg`，用参数值做互斥键。
 - `command` 是相对扩展目录的路径或 PATH 中的可执行名。不接受 shell 字符串。
@@ -75,14 +76,16 @@ spawn → initialize → tools/list → ready
                            重新 spawn
 ```
 
-- 宿主在 turn 开始前读取工具快照；turn 内不切换版本。
+- 宿主在每次模型调用前读取当前工具清单；扩展重载在下一步生效，不切换在途调用。
 - 重载时先启动新进程并握手，成功后再切换注册表；失败保留旧进程。
 - 在途调用按 `call_id` 排空，超时后返回可重试错误。
 - 扩展内存状态不跨重载保留。需要持久化时由扩展自己写文件，或后续接入宿主 KV。
 
 ### 2.4 注册表
 
-`Toolbox::specs()` 与 `class_of()` 从只读快照读取，`run()` 按名称路由。注册表支持运行时增删，turn 循环不感知进程重启。
+`Toolbox::specs()` 与 `class_of()` 每次调用读取当前注册表，`run()` 按名称路由。注册表支持运行时增删，下一步模型调用即可看到新清单。
+
+当前内置注册表在组装后只读；扩展 supervisor 落地时改成可换入换出的注册表，读取点不变。
 
 工具名冲突时拒绝加载新扩展，保留旧版本，并记录错误。禁止同名覆盖。
 

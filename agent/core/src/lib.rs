@@ -9,9 +9,9 @@ mod turn;
 mod types;
 
 pub use executor::{Executor, KeyedLock, Limits};
-pub use ports::{Model, ModelError, ModelErrorKind, Store, Tool, ToolSpec, Toolbox};
+pub use ports::{resolve_path, Model, ModelError, ModelErrorKind, Store, Tool, ToolSpec, Toolbox};
 pub use turn::{run_turn, Deps, TurnCtx, TurnError};
 pub use types::{
     ExecClass, Lease, Message, ModelResponse, Observation, Outcome, ThinkingBlock, ToolCall,
-    TurnState, Usage,
+    ToolCtx, ToolError, ToolErrorCode, TurnState, Usage,
 };

@@ -1,7 +1,10 @@
-use crate::{ExecClass, Lease, Message, ModelResponse, Observation, ToolCall, TurnState};
+use crate::{
+    ExecClass, Lease, Message, ModelResponse, Observation, ToolCall, ToolCtx, ToolError, TurnState,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -110,6 +113,8 @@ pub trait Store: Send + Sync {
     async fn release(&self, lease: &Lease) -> Result<(), String>;
     async fn load(&self, turn: &str) -> Result<TurnState, String>;
     async fn freeze(&self, turn: &str, step: u32, response: &ModelResponse) -> Result<(), String>;
+    /// 在执行前登记本批将要执行的调用。恢复时据此区分“没跑”和“可能跑了”。
+    async fn attempt(&self, turn: &str, step: u32, calls: &[String]) -> Result<(), String>;
     async fn append(
         &self,
         turn: &str,
@@ -127,8 +132,8 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     /// 参数 JSON Schema。没有参数时返回 `{"type":"object"}`。
     fn parameters(&self) -> Value;
-    fn class(&self, args: &Value) -> ExecClass;
-    async fn call(&self, args: &Value) -> Result<Value, String>;
+    fn class(&self, args: &Value, ctx: &ToolCtx<'_>) -> ExecClass;
+    async fn call(&self, ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, ToolError>;
 }
 
 /// 工具集合端口。Turn 循环只从这里取声明、取执行类、执行。
@@ -136,9 +141,20 @@ pub trait Tool: Send + Sync {
 pub trait Toolbox: Send + Sync {
     /// 当前可用的工具声明，按名字排序。
     fn specs(&self) -> Vec<ToolSpec>;
-    fn class_of(&self, call: &ToolCall) -> ExecClass;
+    fn class_of(&self, call: &ToolCall, ctx: &ToolCtx<'_>) -> ExecClass;
     /// 只接受可执行的调用。`ToolCall.invalid` 为 `Some` 时调用方应先写错误观察。
-    async fn run(&self, call: ToolCall) -> Result<Value, String>;
+    async fn run(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError>;
+}
+
+/// 默认目录解析：相对路径按 `workspace` 拼接，绝对路径原样返回。
+/// 这是工具共用的约定，不是权限检查。
+pub fn resolve_path(workspace: &Path, path: &str) -> std::path::PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    }
 }
 
 #[cfg(test)]

@@ -1,10 +1,12 @@
 use crate::{
-    Executor, Model, ModelError, ModelErrorKind, Observation, Outcome, Store, ToolCall, Toolbox,
+    Executor, Model, ModelError, ModelErrorKind, Observation, Outcome, Store, ToolCall, ToolCtx,
+    ToolError, Toolbox,
 };
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// 一次 turn 所需的全部端口。由 runtime 组装，循环只读。
@@ -22,6 +24,10 @@ pub struct TurnCtx {
     pub owner: String,
     pub cancel: CancellationToken,
     pub budget: Duration,
+    /// 单次工具调用上限。
+    pub call_timeout: Duration,
+    /// 默认目录：相对路径基准与 shell 的 cwd。不是权限边界。
+    pub workspace: PathBuf,
     /// 覆盖模型默认 thinking 级别；`None` 用配置默认值。
     pub thinking: Option<String>,
 }
@@ -165,20 +171,73 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
             .collect();
 
         if !pending.is_empty() {
+            let attempted = |call: &ToolCall| state.attempts.iter().any(|id| id == &call.id);
             let runnable: Vec<ToolCall> = pending
                 .iter()
-                .filter(|call| call.invalid.is_none())
+                .filter(|call| call.invalid.is_none() && !attempted(call))
                 .cloned()
                 .collect();
 
             let mut outcomes = HashMap::new();
             if !runnable.is_empty() {
+                // 先登记，再执行。崩溃后这些调用只报不确定，不自动重跑。
+                let calls: Vec<String> = runnable.iter().map(|call| call.id.clone()).collect();
+                deps.store
+                    .attempt(&ctx.turn, state.step, &calls)
+                    .await
+                    .map_err(TurnError::Store)?;
+
+                let deadline = Instant::now() + ctx.budget;
+                let call_timeout = ctx.call_timeout;
+                let step = state.step;
+
                 let class_tools = deps.tools.clone();
+                let class_turn = ctx.turn.clone();
+                let class_session = ctx.session.clone();
+                let class_workspace = ctx.workspace.clone();
+                let class_cancel = ctx.cancel.child_token();
+                let class_of = move |call: &ToolCall| {
+                    let call_ctx = ToolCtx {
+                        turn: &class_turn,
+                        session: &class_session,
+                        step,
+                        call_id: &call.id,
+                        workspace: &class_workspace,
+                        cancel: &class_cancel,
+                        deadline,
+                        call_timeout,
+                    };
+                    class_tools.class_of(call, &call_ctx)
+                };
+
                 let run_tools = deps.tools.clone();
-                let class_of = move |call: &ToolCall| class_tools.class_of(call);
+                let run_turn = ctx.turn.clone();
+                let run_session = ctx.session.clone();
+                let run_workspace = ctx.workspace.clone();
+                let run_cancel = ctx.cancel.child_token();
                 let run = move |call: ToolCall| {
                     let tools = run_tools.clone();
-                    async move { tools.run(call).await }
+                    let turn = run_turn.clone();
+                    let session = run_session.clone();
+                    let workspace = run_workspace.clone();
+                    let cancel = run_cancel.clone();
+                    async move {
+                        let call_id = call.id.clone();
+                        let call_ctx = ToolCtx {
+                            turn: &turn,
+                            session: &session,
+                            step,
+                            call_id: &call_id,
+                            workspace: &workspace,
+                            cancel: &cancel,
+                            deadline,
+                            call_timeout,
+                        };
+                        tools
+                            .run(&call_ctx, call)
+                            .await
+                            .map_err(|error| error.to_string())
+                    }
                 };
 
                 let results = deps
@@ -197,15 +256,22 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 }
             }
 
-            // 保持模型给出的调用顺序。无效参数只写错误观察，不执行工具。
+            // 保持模型给出的调用顺序。无效参数只写错误观察；已开始的调用只报不确定。
             let observations: Vec<Observation> = pending
                 .into_iter()
                 .map(|call| {
-                    let outcome = match call.invalid {
-                        Some(reason) => Outcome::Err(reason),
-                        None => outcomes
-                            .remove(&call.id)
-                            .unwrap_or_else(|| Outcome::Err("tool result missing".to_owned())),
+                    let outcome = if let Some(reason) = call.invalid {
+                        Outcome::Err(ToolError::invalid_args(reason).to_string())
+                    } else if attempted(&call) {
+                        Outcome::Err(ToolError::uncertain(
+                            "tool call started before the process stopped; the result is unknown. \
+                             Check the state before running it again",
+                        )
+                        .to_string())
+                    } else {
+                        outcomes.remove(&call.id).unwrap_or_else(|| {
+                            Outcome::Err(ToolError::io("tool result missing").to_string())
+                        })
                     };
                     Observation {
                         call_id: call.id,

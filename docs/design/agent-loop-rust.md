@@ -4,6 +4,8 @@
 
 本文把并发设计落到 Rust 实现。批执行器、turn 循环与进程日志在 Rust 1.95、tokio 1.54 上编译并测试通过（41 个测试），代码在 [agent/core](../../agent/core/src/lib.rs)。job runner 部分给出骨架，未编译。
 
+工具执行与后台 job 的当前实现见 [tools.md](tools.md)。本文的类型与代码片段是设计草案，签名以代码为准。
+
 仓库同时使用两套工具链：Rust 后端与 Node Web 前端。目录与职责见 [architecture](../architecture.md) 与 [web 设计](web.md)。本文只覆盖 Rust 侧。
 
 ## 1. Workspace
@@ -337,6 +339,8 @@ impl Executor {
 | `process_keeps_running_and_writes_log` | 子进程写日志，退出码 7 正确回传 |
 
 ## 6. 后台工具
+
+> 当前实现见 [tools.md](tools.md)。单进程形态不启动 supervisor，也不建队列：后台 job 由 app 进程内的 JobManager 管理，只跨 turn 存活。本节描述支持跨 worker 存活的目标形态，当前未实现。
 
 ### 6.1 语义
 

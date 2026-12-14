@@ -1,6 +1,6 @@
 use agent_core::{
     ExecClass, Limits, Message, Model, ModelError, ModelErrorKind, ModelResponse, Observation,
-    Outcome, Store, Tool, ToolCall, ToolSpec, TurnCtx, TurnError,
+    Outcome, Store, Tool, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -173,14 +173,16 @@ impl Tool for Delayed {
         json!({ "type": "object" })
     }
 
-    fn class(&self, _args: &Value) -> ExecClass {
+    fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
         ExecClass::Parallel
     }
 
-    async fn call(&self, _args: &Value) -> Result<Value, String> {
+    async fn call(&self, _ctx: &ToolCtx<'_>, _args: &Value) -> Result<Value, ToolError> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
-        self.result.clone()
+        self.result
+            .clone()
+            .map_err(|message| ToolError::io(message))
     }
 }
 
@@ -222,6 +224,8 @@ fn ctx(turn: &str, session: &str) -> TurnCtx {
         owner: "worker-1".to_owned(),
         cancel: CancellationToken::new(),
         budget: Duration::from_secs(5),
+        call_timeout: Duration::from_secs(2),
+        workspace: std::env::temp_dir(),
         thinking: None,
     }
 }
@@ -237,7 +241,7 @@ fn fresh_store() -> Arc<JsonlStore> {
 fn runtime(store: Arc<JsonlStore>, model: Arc<dyn Model>, tools: Vec<Arc<dyn Tool>>) -> Runtime {
     let mut registry = Registry::new();
     for tool in tools {
-        registry.add(tool);
+        registry.add(tool).unwrap();
     }
     Runtime::new(
         store,
@@ -365,7 +369,7 @@ async fn tool_error_is_an_observation() {
             Message::Tool {
                 outcome: Outcome::Err(message),
                 ..
-            } if message == "boom"
+            } if message.contains("boom")
         )
     });
     assert!(failed, "error must reach the transcript");
@@ -421,6 +425,90 @@ async fn invalid_tool_arguments_are_fed_back_without_running_the_tool() {
         "the model must receive the parse error"
     );
     assert_eq!(state.final_text.as_deref(), Some("fixed"));
+}
+
+#[tokio::test]
+async fn attempted_calls_are_uncertain_and_not_rerun() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    store
+        .freeze("t1", 0, &batch(vec![call("c1", "a")]))
+        .await
+        .unwrap();
+    store.attempt("t1", 0, &["c1".to_owned()]).await.unwrap();
+
+    let model = Arc::new(Scripted::new(vec![answer("done")]));
+    let tool = Delayed::new("a", 5, Ok(json!(1)));
+    run(
+        &ctx("t1", "s1"),
+        &runtime(store.clone(), model.clone(), vec![tool.clone()]),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(tool.runs(), 0, "an attempted call must not run again");
+    assert_eq!(model.calls(), 1);
+    let state = store.load("t1").await.unwrap();
+    let reason = state
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                call_id,
+                outcome: Outcome::Err(reason),
+            } if call_id == "c1" => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("uncertain observation");
+    assert!(reason.contains("uncertain"), "{reason}");
+    assert_eq!(state.final_text.as_deref(), Some("done"));
+}
+
+#[tokio::test]
+async fn shell_tool_runs_through_the_turn() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let root = std::env::temp_dir().join(format!("agent-runtime-shell-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("work")).unwrap();
+    let tools = agent_tools::standard(&root.join("data")).unwrap();
+
+    let command = "echo shell-through-turn";
+    let mut shell_call = call("c1", "shell");
+    shell_call.args = json!({ "command": command });
+    let model = Arc::new(Scripted::new(vec![batch(vec![shell_call]), answer("done")]));
+
+    let runtime = Runtime::new(
+        store.clone(),
+        model,
+        tools.toolbox.clone(),
+        Limits {
+            parallel: 8,
+            heavy: 2,
+            in_flight: 16,
+        },
+        Duration::from_secs(5),
+    );
+    let mut ctx = ctx("t1", "s1");
+    ctx.workspace = root.join("work");
+    runtime.run_turn(&ctx).await.unwrap();
+    tools.shutdown().await;
+
+    let state = store.load("t1").await.unwrap();
+    let result = state
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                call_id,
+                outcome: Outcome::Ok(value),
+            } if call_id == "c1" => Some(value.to_string()),
+            _ => None,
+        })
+        .expect("shell observation");
+    assert!(result.contains("shell-through-turn"), "{result}");
+    assert_eq!(state.final_text.as_deref(), Some("done"));
 }
 
 #[tokio::test]

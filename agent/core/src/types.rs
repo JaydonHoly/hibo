@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecClass {
@@ -107,5 +110,128 @@ pub struct TurnState {
     pub messages: Vec<Message>,
     pub frozen: Option<ModelResponse>,
     pub done: Vec<Observation>,
+    /// 本步已开始执行、结果未知的 `call_id`。恢复时这些调用不自动重跑。
+    pub attempts: Vec<String>,
     pub final_text: Option<String>,
 }
+
+/// 一次工具调用可用的上下文。由 Turn 构造，工具只读。
+///
+/// `workspace` 只是默认目录：相对路径的基准、`shell` 的 cwd。
+/// 它不是权限边界，工具不检查路径。
+pub struct ToolCtx<'a> {
+    pub turn: &'a str,
+    pub session: &'a str,
+    pub step: u32,
+    pub call_id: &'a str,
+    pub workspace: &'a Path,
+    pub cancel: &'a CancellationToken,
+    pub deadline: Instant,
+    /// 单次调用上限。工具取它与剩余批预算的较小值。
+    pub call_timeout: Duration,
+}
+
+impl ToolCtx<'_> {
+    /// 调用身份。后台 job 目录与 artifact 文件用它做幂等键。
+    pub fn idem_key(&self) -> String {
+        format!("{}-{}-{}", self.turn, self.step, self.call_id)
+    }
+
+    /// 距批墙钟的剩余时间。已经到点时为 0。
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+/// 工具失败分类。调用方按 `code` 决定提示与重试。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolErrorCode {
+    InvalidArgs,
+    NotFound,
+    Io,
+    Timeout,
+    Cancelled,
+    Busy,
+    Crash,
+    Unavailable,
+    /// 进程停止前调用已开始、结果未知。恢复时使用，不自动重跑。
+    Uncertain,
+}
+
+impl ToolErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArgs => "invalid_args",
+            Self::NotFound => "not_found",
+            Self::Io => "io",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::Busy => "busy",
+            Self::Crash => "crash",
+            Self::Unavailable => "unavailable",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolError {
+    pub code: ToolErrorCode,
+    pub message: String,
+    /// 同一调用原样重试可能成功的标记。执行器不自动重试。
+    pub retryable: bool,
+}
+
+impl ToolError {
+    pub fn new(code: ToolErrorCode, message: impl Into<String>) -> Self {
+        let retryable = matches!(
+            code,
+            ToolErrorCode::Timeout | ToolErrorCode::Busy | ToolErrorCode::Unavailable
+        );
+        Self {
+            code,
+            message: message.into(),
+            retryable,
+        }
+    }
+
+    pub fn invalid_args(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::InvalidArgs, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::NotFound, message)
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Io, message)
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Timeout, message)
+    }
+
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Cancelled, message)
+    }
+
+    pub fn busy(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Busy, message)
+    }
+
+    pub fn crash(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Crash, message)
+    }
+
+    pub fn uncertain(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Uncertain, message)
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for ToolError {}

@@ -5,7 +5,6 @@ use agent_core::{Store, TurnCtx};
 use agent_runtime::config::{prepare_home, resolve_home, Config};
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
-use agent_tools::Registry;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let model = agent_runtime::build_model(&config)?;
     let store = Arc::new(JsonlStore::open(config.data_root())?);
+    let tools = agent_tools::standard(&config.data_root())?;
     let id = format!(
         "live-{}-{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new(
         store.clone(),
         Arc::new(model),
-        Arc::new(Registry::new()),
+        tools.toolbox.clone(),
         config.limits(),
         config.call_timeout(),
     );
@@ -56,10 +56,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         owner: "live".to_owned(),
         cancel: CancellationToken::new(),
         budget: config.batch_budget(),
+        call_timeout: config.call_timeout(),
+        workspace: std::env::current_dir()?,
         thinking,
     };
 
-    if let Err(error) = runtime.run_turn(&ctx).await {
+    let result = runtime.run_turn(&ctx).await;
+    tools.shutdown().await;
+    if let Err(error) = result {
         eprintln!("error: {error}");
         std::process::exit(1);
     }

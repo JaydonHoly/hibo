@@ -3,11 +3,26 @@ name = "agent-tools"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "工具集合与进程执行原语"
+description = "工具集合、进程执行与后台 job"
 
 [dependencies]
 agent-core.workspace = true
 async-trait.workspace = true
+regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+walkdir.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

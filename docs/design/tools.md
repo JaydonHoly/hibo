@@ -1,0 +1,215 @@
+# 工具执行
+
+本文规定工具执行层：执行器、工具集、前后台进程、输出落盘与失败语义。它覆盖单进程形态。多 worker 的 supervisor 与 runner 仍属预留。
+
+相关合同见 [architecture](../architecture.md)、[API](../specs/API.md)。模型端口见 [model](model.md)。
+
+## 1. 边界
+
+用户已定：工具执行不设权限审查。路径、命令、写入范围全部开放。需要判断的事情交给模型。
+
+| 层 | 负责 | 不负责 |
+| --- | --- | --- |
+| Turn 循环 | 决定跑哪些调用、冻结、写观察、顺序 | 工具语义、并发、IO |
+| Executor | 配额、键互斥、时限、取消、结果归并、panic 归一 | 重试、路径策略、审批 |
+| 工具集 | 参数校验、进程采集、原子写、输出整形、幂等 | 调度、持久化、跨批决策 |
+| JobManager | 后台进程、状态、输出分页、对账 | 前台调用、turn 取消树 |
+| 模型 | 判断重跑、覆盖、命令风险、输出可信度 | 执行 | 
+
+四条约束：
+
+- 执行器不自动重试。它只返回 `retryable`。
+- 运行时只保证执行不失控：时限、取消、进程树、panic 隔离、原子写、有界输出。
+- 目录只是默认目录：相对路径基准与 `shell` 的 cwd。它不是权限边界。
+- 工具数量最小。每个工具只做一件事。
+
+## 2. 模块关系
+
+```mermaid
+graph TD
+  T["Turn 循环"] --> E["Executor"]
+  E --> TB["Toolbox / Registry"]
+  TB --> SH["shell"]
+  TB --> RF["read_file"]
+  TB --> WF["write_file"]
+  TB --> EF["edit_file"]
+  TB --> GR["grep"]
+  TB --> JO["job_output / job_cancel"]
+  SH --> CAP["进程采集 capture"]
+  SH --> JM["JobManager"]
+  JO --> JM
+  CAP --> ART["Artifacts（data/artifacts）"]
+  JM --> JD["Job 目录（data/jobs）"]
+  JM --> CAP
+  CAP --> WIN["Job Object（Windows）"]
+```
+
+异常分支：
+
+- `Toolbox.run` 遇到未知工具返回 `not_found`，不进入进程层。
+- `capture` 超时或取消时杀进程树，保留已产生的输出。
+- `JobManager` 并发满返回 `busy`，不创建 job 目录。
+- Windows Job Object 创建失败时降级为显式杀树，不影响前台调用。
+
+## 3. 数据流
+
+```mermaid
+flowchart LR
+  M["模型 tool_calls"] --> FZ["Turn 冻结"]
+  FZ --> AT["Store.attempt"]
+  AT --> EX["Executor"]
+  EX --> TB["Toolbox.run"]
+  TB --> FI["文件 / 搜索工具"]
+  TB --> SH["shell 前台"]
+  TB --> BG["shell background"]
+  SH --> CP["capture 管道"]
+  CP --> AR["artifact 文件"]
+  CP --> OC["Outcome"]
+  FI --> OC
+  BG --> JM["JobManager"]
+  JM --> JD["job 目录 + log"]
+  JD --> JO["job_output"]
+  JO --> OC
+  OC --> OB["Store.append 观察"]
+  OB --> NX["下一步模型"]
+  AT -. 崩溃后 .-> UC["uncertain 观察，不自动重跑"]
+```
+
+## 4. 执行器
+
+| 能力 | 行为 |
+| --- | --- |
+| 分类 | `Parallel`、`Heavy`、`Exclusive(key)`。类配额与全局 `in_flight` 同时生效。 |
+| 键互斥 | 同一键在任务内串行。键由工具给出；写文件用规范化绝对路径。 |
+| 时限 | 单调用 `call_timeout`；批墙钟 `budget`。工具拿 `deadline` 与 `call_timeout` 的较小值。 |
+| 取消 | turn token → 子 token → 工具。进程类工具在超时或取消后杀树。 |
+| 顺序 | 结果按下标回填，观察按模型给出的顺序写。 |
+| panic | 对应位置记 `crash`，同批其他调用不受影响。 |
+| 重试 | 不重试。`ToolError.retryable` 只作提示。 |
+
+已知取舍：同键等待者占用全局 permit。默认 `in_flight = 512` 时概率低，不额外加每 turn 上限。出现饥饿再加。
+
+## 5. 工具集
+
+| 工具 | 类 | 行为 |
+| --- | --- | --- |
+| `shell` | Heavy | 平台 shell 命令串；前台返回 artifact 引用，后台返回 job 句柄 |
+| `read_file` | Parallel | 行号、offset/limit、二进制检测；单页 48 KiB，返回 `next_line` |
+| `write_file` | Exclusive(path) | 临时文件 + 原子替换；保留原权限位；父目录默认必须存在 |
+| `edit_file` | Exclusive(path) | 精确匹配；多处匹配必须 `replace_all`；保留原权限位 |
+| `grep` | Parallel | 正则、文件名通配、跳过 `.git` 与二进制；最多 100 条 |
+| `job_output` | Parallel | 状态 + 分页输出，单次最多 48 KiB |
+| `job_cancel` | Parallel | 杀掉 job 进程树 |
+
+共享约定：
+
+- 参数严格校验，未知参数直接失败。
+- 路径接受绝对路径或相对默认目录的路径。不做检查。
+- 文本按 UTF-8 lossy 处理。二进制返回 `invalid_args`。
+- 错误码稳定：`invalid_args`、`not_found`、`io`、`timeout`、`cancelled`、`busy`、`crash`、`unavailable`、`uncertain`。
+- 工具名必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。`Registry::add` 拒绝非法名与重名。
+
+自定义工具用 `standard_with_tools` 与内置工具一起注册。所有经过 `Registry` 的工具输出都在 128 KiB 内联上限之上落 artifact；观察里只保留引用与 4 KiB 预览。上限按 JSON 序列化后的字节算，换行与反斜杠会翻倍，所以给 48 KiB 的单页留了余量。`read_file` 的单页低于该上限，避免“读文件得到一个指向刚读内容的引用”。
+
+## 6. 后台 job
+
+### 6.1 所有权
+
+job 属于 app 进程，不属于 turn。
+
+- turn 结束，job 继续。
+- turn 取消，job 不动。
+- app 退出，job 结束。
+- app 崩溃，Windows Job Object 关闭句柄，内核杀整棵树。
+
+不跨进程存活。多 worker 需要跨 worker 存活时，再把 manager 上移到 launcher；job 目录格式不变。
+
+### 6.2 进程与状态
+
+```text
+data/jobs/<id>/
+  spec.json      # 命令、cwd、turn、session、call_id、ttl
+  events.jsonl   # running → 终态
+  log            # stdout + stderr，32 MiB 上限
+  exit           # 退出码
+  notified       # 模型已读到终态
+```
+
+状态：`running` → `succeeded | failed | timeout | cancelled | lost`。终态只写一次。启动对账把上次进程留下的非终态 job 标 `lost`。
+
+### 6.3 生命周期
+
+- 提交：同一幂等键 (`turn-step-call`) 只产生一个 job。已存在且运行中返回同一句柄。
+- 并发：全局 16，每会话 8。满了返回 `busy`，不排队。
+- 取消：`job_cancel` 取消 token，任务杀树并写 `cancelled`。
+- TTL：默认 1 小时，可传 `ttl_s`，上限 8 小时。
+- 退出：`shutdown` 取消全部 job，最多等 2 秒。
+
+### 6.4 输出
+
+- 完整输出写 `log`。超过 32 MiB 后继续排空但不写，末尾保留已写内容。
+- `job_output` 按 offset/limit 分页，单次最多 48 KiB。终态返回退出码。
+- artifact 与 job 目录保留 7 天。启动时清理一次，之后由 `StandardTools` 的周期任务每日清理。
+
+### 6.5 回投
+
+`job_output` 读到终态时写 `notified`。唤醒 turn 由后续 API 层实现：终态且未读时创建。当前没有 API，回投未接线。
+
+## 7. 失败与兜底
+
+| 情况 | 行为 |
+| --- | --- |
+| 参数非法 / 未知工具 | 错误观察，不执行 |
+| 单调用超时 | 杀树，返回部分输出与 `timeout` |
+| 批墙钟耗尽 | 未完成位置记取消；已完成的观察保留 |
+| turn 取消 | 前台杀树；后台不继承 |
+| 工具 panic | 记 `crash`，同批其他调用继续 |
+| 进程启动失败 | `io` 错误；命令不存在时由 shell 返回 |
+| 进程挂起 | 超时或取消时由 Job Object / 进程组杀树 |
+| 输出过大 | 超过 128 KiB 的结果落 artifact；观察里只有引用与 4 KiB 预览 |
+| `read_file` 大页 | 单页 48 KiB 上限，返回 `next_line`，不会二次落盘 |
+| 崩溃后重跑 | 执行前写 `attempt`。恢复时返回 `uncertain`，由模型决定 |
+| 部分写 | 临时文件 + 原子替换；失败不留半截 |
+| 并发写同一文件 | `Exclusive(path)` 串行 |
+| app 崩溃 | Windows Job Object 杀子进程树；POSIX 依赖正常退出，强杀可能残留 |
+| 上次进程遗留 | 启动对账标 `lost` |
+| 全局或会话并发满 | `busy`，由模型决定等待或改前台 |
+
+## 8. 已知边界
+
+- 无权限审查。这是用户决定。模型能读配置里的 key，也能改任何文件。
+- Windows 是硬保证；POSIX 的强杀残留未解决，见 [risk-register](risk-register.md) 未处理风险。
+- 唤醒 turn 未实现，等 API 层。`notified` 已写，生产端与消费端见第 10 节。
+- 上下文装配与读取撤出未实现。当前观察里是引用与预览，不做自动驱逐。
+- 上限是常量，未进配置 schema。API 落地时再迁入配置。
+- 输出整形只在 `Registry` 上生效。自定义 `Toolbox` 实现要自己做同样的事。
+- 前台进程的 `&` 后台子进程会在调用结束时随 Job Object 关闭被杀。需要后台请用 `background: true`。
+- 没有 PTY 与交互式 stdin。需要输入的命令会读到 EOF。
+- 动态注册表未实现。每步 `specs()` 已自动读取，但组装后不能增删。
+- Job Object 在 spawn 之后立即加入。子进程若在加入前的几毫秒内又拉起脱离进程组的守护进程，后者可能逃逸。概率低，未额外处理。
+
+## 9. 测试
+
+- `agent/core/src/executor.rs`：配额、键互斥、顺序、超时、取消、panic。
+- `agent/store/src/jsonl.rs`：attempt 回放与推进清理。
+- `agent/runtime/tests/turn.rs`：不确定恢复、shell 走完整 turn。
+- `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页。
+- `agent/tools/tests/jobs.rs`：后台状态、幂等提交、全局与会话并发上限、取消、分页、对账、退出。
+- `agent/tools/src/winjob.rs`：Job Object 关闭杀树。
+
+## 10. 后续阶段
+
+| 阶段 | 内容 | 依赖 |
+| --- | --- | --- |
+| P1 | 唤醒生产端：终态写 `wake.json`，`pending_wakes` / `ack` | 无 |
+| P1 | 唤醒消费端：会话循环、租约闸门、确定性 turn id | API |
+| P1 | 会话级停止：按 session 取消全部 job | API |
+| P1 | 执行事件：tool.start/end、耗时、字节、错误码 | API |
+| P1 | 配置化：内联上限、TTL、并发、保留期进 `[tools]` | config schema |
+| P2 | 动态注册表：可换入换出，支持 `list_changed` | 扩展 supervisor |
+| P2 | 工具扩展：协议补 deadline、错误对象、取消 | agent-ext |
+| P3 | POSIX 强杀兜底 | OS |
+| P3 | 磁盘总配额 | 运维 |
+| P3 | 结构化错误码进观察 | API |
+| — | MCP 适配 | 不做 |
+| — | 权限、沙箱、自动重试 | 不做 |

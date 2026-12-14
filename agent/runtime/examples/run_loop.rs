@@ -2,7 +2,7 @@
 //! 运行：cargo run -p agent-runtime --example run_loop
 use agent_core::{
     ExecClass, Limits, Message, Model, ModelError, ModelResponse, Outcome, Store, Tool, ToolCall,
-    ToolSpec, TurnCtx, TurnError,
+    ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -29,11 +29,11 @@ impl Tool for Echo {
         json!({ "type": "object" })
     }
 
-    fn class(&self, _args: &Value) -> ExecClass {
+    fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
         ExecClass::Parallel
     }
 
-    async fn call(&self, args: &Value) -> Result<Value, String> {
+    async fn call(&self, _ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, ToolError> {
         Ok(json!({ "echo": args }))
     }
 }
@@ -100,7 +100,7 @@ async fn main() -> Result<(), TurnError> {
         .map_err(TurnError::Store)?;
 
     let mut registry = Registry::new();
-    registry.add(Arc::new(Echo));
+    registry.add(Arc::new(Echo)).unwrap();
 
     let runtime = Runtime::new(
         store.clone(),
@@ -122,6 +122,8 @@ async fn main() -> Result<(), TurnError> {
         owner: "demo".to_owned(),
         cancel: CancellationToken::new(),
         budget: Duration::from_secs(5),
+        call_timeout: Duration::from_secs(2),
+        workspace: root.clone(),
         thinking: None,
     };
 

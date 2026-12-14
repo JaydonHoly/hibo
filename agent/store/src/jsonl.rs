@@ -24,6 +24,11 @@ enum Event {
         step: u32,
         response: ModelResponse,
     },
+    /// 执行前登记本批调用。恢复时据此区分“没跑”和“可能跑了”。
+    Attempt {
+        step: u32,
+        calls: Vec<String>,
+    },
     Observation {
         step: u32,
         call_id: String,
@@ -55,6 +60,7 @@ struct TurnData {
     messages: Vec<Message>,
     step: u32,
     frozen: Option<ModelResponse>,
+    attempts: Vec<String>,
     done: Vec<Observation>,
     final_text: Option<String>,
 }
@@ -77,6 +83,15 @@ impl TurnData {
                     });
                 }
             }
+            Event::Attempt { step, calls } => {
+                if self.step == step {
+                    for call_id in calls {
+                        if !self.attempts.iter().any(|id| id == &call_id) {
+                            self.attempts.push(call_id);
+                        }
+                    }
+                }
+            }
             Event::Observation {
                 step,
                 call_id,
@@ -94,6 +109,7 @@ impl TurnData {
                 if self.step == step {
                     self.step += 1;
                     self.frozen = None;
+                    self.attempts.clear();
                     self.done.clear();
                 }
             }
@@ -295,6 +311,7 @@ impl Store for JsonlStore {
             step: data.step,
             messages: data.messages,
             frozen: data.frozen,
+            attempts: data.attempts,
             done: data.done,
             final_text: data.final_text,
         })
@@ -315,6 +332,22 @@ impl Store for JsonlStore {
                 response: response.clone(),
             },
         )
+    }
+
+    async fn attempt(&self, turn: &str, step: u32, calls: &[String]) -> Result<(), String> {
+        let data = self.fold(turn)?;
+        if data.step != step {
+            return Err(format!("step mismatch: expected {}, got {step}", data.step));
+        }
+        let fresh: Vec<String> = calls
+            .iter()
+            .filter(|call| !data.attempts.iter().any(|id| id == *call))
+            .cloned()
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        self.write_event(turn, &Event::Attempt { step, calls: fresh })
     }
 
     async fn append(
@@ -469,6 +502,30 @@ mod tests {
         );
         assert!(state.frozen.is_none());
         assert!(state.done.is_empty());
+    }
+
+    #[tokio::test]
+    async fn attempts_are_replayable_and_clear_on_advance() {
+        let dir = root("attempt");
+        {
+            let store = JsonlStore::open(&dir).unwrap();
+            store.seed("t1", "s1", "hi").unwrap();
+            store
+                .attempt("t1", 0, &["c1".to_owned(), "c2".to_owned()])
+                .await
+                .unwrap();
+            store
+                .attempt("t1", 0, &["c1".to_owned(), "c3".to_owned()])
+                .await
+                .unwrap();
+            let state = store.load("t1").await.unwrap();
+            assert_eq!(state.attempts, vec!["c1", "c2", "c3"]);
+        }
+
+        let store = JsonlStore::open(&dir).unwrap();
+        assert_eq!(store.load("t1").await.unwrap().attempts.len(), 3);
+        assert!(store.advance("t1", 0, 0).await.unwrap());
+        assert!(store.load("t1").await.unwrap().attempts.is_empty());
     }
 
     #[tokio::test]

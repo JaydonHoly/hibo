@@ -1,21 +1,76 @@
-//! 工具集合与进程执行原语。
+//! 工具集合、进程执行与后台 job。
 //!
-//! Registry 实现 [`Toolbox`]，Turn 循环通过端口访问工具。
-//! `spawn_logged` 把子进程的 stdout/stderr 写入日志文件，供工具与后台任务复用。
+//! 运行时不做权限审查：路径、命令都按给定值执行。执行层只保证时限、取消、
+//! 进程树、原子写与有界输出。需要判断的事情由模型决定。
+//!
+//! 状态所有权：job 记录与 artifact 文件归本 crate；turn transcript 归 `agent-store`。
 
+mod args;
+mod artifacts;
+mod files;
+mod grep;
+mod ids;
+mod jobs;
 mod process;
+mod shell;
 
-use agent_core::{ExecClass, Tool, ToolCall, ToolSpec, Toolbox};
+#[cfg(windows)]
+mod winjob;
+
+pub use artifacts::{Artifacts, ARTIFACT_TTL};
+pub use files::{EditFile, ReadFile, WriteFile};
+pub use grep::Grep;
+pub use jobs::{JobLimits, JobManager, JobSpec, JobState};
+pub use shell::{JobCancel, JobOutput, Shell};
+
+use agent_core::{ExecClass, Tool, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
-pub use process::spawn_logged;
+/// 观察里内联的工具输出上限。超过则落 artifact，只回引用与预览。
+///
+/// 按 JSON 序列化后的字节计算。换行和反斜杠会翻倍，所以留出高于单页 48 KiB 的余量。
+const INLINE_OUTPUT_BYTES: usize = 128 * 1024;
+const PREVIEW_BYTES: usize = 4 * 1024;
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct OutputPolicy {
+    artifacts: Arc<Artifacts>,
+    inline_bytes: usize,
+    preview_bytes: usize,
+}
+
+impl OutputPolicy {
+    async fn shape(&self, ctx: &ToolCtx<'_>, value: Value) -> Result<Value, ToolError> {
+        let bytes = serde_json::to_vec(&value)
+            .map_err(|error| ToolError::io(format!("cannot serialize tool output: {error}")))?;
+        if bytes.len() <= self.inline_bytes {
+            return Ok(value);
+        }
+        let path = self.artifacts.reserve_json(&ctx.idem_key());
+        tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|error| ToolError::io(format!("cannot store tool output: {error}")))?;
+        let preview =
+            String::from_utf8_lossy(&bytes[..bytes.len().min(self.preview_bytes)]).into_owned();
+        Ok(json!({
+            "artifact": path.display().to_string(),
+            "bytes": bytes.len(),
+            "preview": preview,
+            "truncated": true
+        }))
+    }
+}
 
 #[derive(Default)]
 pub struct Registry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    output: Option<OutputPolicy>,
 }
 
 impl Registry {
@@ -23,8 +78,30 @@ impl Registry {
         Self::default()
     }
 
-    pub fn add(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
-        self.tools.insert(tool.name().to_owned(), tool);
+    /// 注册工具。名字必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。
+    pub fn add(&mut self, tool: Arc<dyn Tool>) -> Result<&mut Self, ToolError> {
+        let name = tool.name().to_owned();
+        if !valid_tool_name(&name) {
+            return Err(ToolError::invalid_args(format!(
+                "invalid tool name {name:?}; use 1-64 characters from [A-Za-z0-9_-]"
+            )));
+        }
+        if self.tools.contains_key(&name) {
+            return Err(ToolError::invalid_args(format!(
+                "duplicate tool name: {name}"
+            )));
+        }
+        self.tools.insert(name, tool);
+        Ok(self)
+    }
+
+    /// 为所有工具启用输出整形。超过内联上限的结果写入 artifact。
+    pub fn set_artifacts(&mut self, artifacts: Arc<Artifacts>) -> &mut Self {
+        self.output = Some(OutputPolicy {
+            artifacts,
+            inline_bytes: INLINE_OUTPUT_BYTES,
+            preview_bytes: PREVIEW_BYTES,
+        });
         self
     }
 
@@ -43,34 +120,135 @@ impl Registry {
     }
 }
 
+fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
 #[async_trait]
 impl Toolbox for Registry {
     fn specs(&self) -> Vec<ToolSpec> {
         Registry::specs(self)
     }
 
-    fn class_of(&self, call: &ToolCall) -> ExecClass {
+    fn class_of(&self, call: &ToolCall, ctx: &ToolCtx<'_>) -> ExecClass {
         self.tools
             .get(&call.name)
-            .map(|tool| tool.class(&call.args))
+            .map(|tool| tool.class(&call.args, ctx))
             .unwrap_or(ExecClass::Parallel)
     }
 
-    async fn run(&self, call: ToolCall) -> Result<Value, String> {
+    async fn run(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError> {
         let tool = self
             .tools
             .get(&call.name)
             .cloned()
-            .ok_or_else(|| format!("unknown tool: {}", call.name))?;
-        tool.call(&call.args).await
+            .ok_or_else(|| ToolError::not_found(format!("unknown tool: {}", call.name)))?;
+        let value = tool.call(ctx, &call.args).await?;
+        match &self.output {
+            Some(policy) => policy.shape(ctx, value).await,
+            None => Ok(value),
+        }
     }
+}
+
+/// 标准工具箱与后台 job manager。调用方在退出前 `shutdown().await`。
+pub struct StandardTools {
+    pub toolbox: Arc<Registry>,
+    pub jobs: Arc<JobManager>,
+    cleanup: CancellationToken,
+}
+
+impl StandardTools {
+    /// 停止周期清理并取消后台 job。
+    pub async fn shutdown(&self) {
+        self.cleanup.cancel();
+        self.jobs.shutdown().await;
+    }
+}
+
+impl Drop for StandardTools {
+    fn drop(&mut self) {
+        self.cleanup.cancel();
+    }
+}
+
+/// 在 `data_root` 下组装 artifact、job 目录与全部内置工具。
+pub fn standard(data_root: &Path) -> std::io::Result<StandardTools> {
+    standard_with(data_root, JobLimits::default())
+}
+
+pub fn standard_with(data_root: &Path, limits: JobLimits) -> std::io::Result<StandardTools> {
+    standard_with_tools(data_root, limits, Vec::new())
+}
+
+/// 内置工具加调用方提供的工具。工具名重复或非法时拒绝。
+pub fn standard_with_tools(
+    data_root: &Path,
+    limits: JobLimits,
+    extra: Vec<Arc<dyn Tool>>,
+) -> std::io::Result<StandardTools> {
+    let artifacts = Arc::new(Artifacts::new(data_root.join("artifacts"))?);
+    let _ = artifacts.cleanup(ARTIFACT_TTL);
+    let jobs = Arc::new(JobManager::new(data_root.join("jobs"), limits)?);
+
+    let mut registry = Registry::new();
+    registry.set_artifacts(artifacts.clone());
+    registry
+        .add(Arc::new(Shell::new(artifacts.clone(), jobs.clone())))
+        .map_err(io_from_tool)?;
+    for tool in [
+        Arc::new(ReadFile) as Arc<dyn Tool>,
+        Arc::new(WriteFile),
+        Arc::new(EditFile),
+        Arc::new(Grep),
+        Arc::new(JobOutput::new(jobs.clone())),
+        Arc::new(JobCancel::new(jobs.clone())),
+    ] {
+        registry.add(tool).map_err(io_from_tool)?;
+    }
+    for tool in extra {
+        registry.add(tool).map_err(io_from_tool)?;
+    }
+
+    let cleanup = CancellationToken::new();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let token = cleanup.clone();
+        let cleanup_artifacts = artifacts.clone();
+        let cleanup_jobs = jobs.clone();
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = tokio::time::sleep(CLEANUP_INTERVAL) => {}
+                }
+                let _ = cleanup_artifacts.cleanup(ARTIFACT_TTL);
+                let _ = cleanup_jobs.cleanup_expired();
+            }
+        });
+    }
+
+    Ok(StandardTools {
+        toolbox: Arc::new(registry),
+        jobs,
+        cleanup,
+    })
+}
+
+fn io_from_tool(error: ToolError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
+    use agent_core::{resolve_path, Tool};
     use serde_json::json;
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
 
     struct Echo;
 
@@ -92,11 +270,11 @@ mod tests {
             })
         }
 
-        fn class(&self, _args: &Value) -> ExecClass {
+        fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
             ExecClass::Exclusive("echo".to_owned())
         }
 
-        async fn call(&self, args: &Value) -> Result<Value, String> {
+        async fn call(&self, _ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, ToolError> {
             Ok(args.clone())
         }
     }
@@ -110,10 +288,39 @@ mod tests {
         }
     }
 
+    fn context(root: &std::path::Path) -> (CancellationToken, Instant, std::path::PathBuf) {
+        (
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+            root.to_path_buf(),
+        )
+    }
+
+    fn ctx<'a>(
+        workspace: &'a std::path::Path,
+        cancel: &'a CancellationToken,
+        deadline: Instant,
+    ) -> ToolCtx<'a> {
+        ToolCtx {
+            turn: "t1",
+            session: "s1",
+            step: 0,
+            call_id: "c1",
+            workspace,
+            cancel,
+            deadline,
+            call_timeout: Duration::from_secs(2),
+        }
+    }
+
     #[tokio::test]
     async fn registry_dispatches_by_name() {
         let mut registry = Registry::new();
-        registry.add(Arc::new(Echo));
+        registry.add(Arc::new(Echo)).unwrap();
+
+        let root = std::env::temp_dir();
+        let (cancel, deadline, workspace) = context(&root);
+        let ctx = ctx(&workspace, &cancel, deadline);
 
         let specs = registry.specs();
         assert_eq!(specs.len(), 1);
@@ -121,11 +328,14 @@ mod tests {
         assert_eq!(specs[0].description, "Echo the arguments back.");
         assert_eq!(specs[0].parameters["required"], json!(["x"]));
         assert_eq!(
-            registry.class_of(&call("echo", json!({}))),
+            registry.class_of(&call("echo", json!({})), &ctx),
             ExecClass::Exclusive("echo".to_owned())
         );
         assert_eq!(
-            registry.run(call("echo", json!({"x": 1}))).await.unwrap(),
+            registry
+                .run(&ctx, call("echo", json!({"x": 1})))
+                .await
+                .unwrap(),
             json!({"x": 1})
         );
     }
@@ -133,7 +343,27 @@ mod tests {
     #[tokio::test]
     async fn unknown_tool_is_an_error() {
         let registry = Registry::new();
-        let error = registry.run(call("missing", json!({}))).await.unwrap_err();
-        assert!(error.contains("unknown tool"));
+        let root = std::env::temp_dir();
+        let (cancel, deadline, workspace) = context(&root);
+        let ctx = ctx(&workspace, &cancel, deadline);
+        let error = registry
+            .run(&ctx, call("missing", json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, agent_core::ToolErrorCode::NotFound);
+        assert!(error.message.contains("unknown tool"));
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_workspace() {
+        let workspace = std::path::Path::new("D:/work/project");
+        assert_eq!(
+            resolve_path(workspace, "src/main.rs"),
+            std::path::PathBuf::from("D:/work/project/src/main.rs")
+        );
+        assert_eq!(
+            resolve_path(workspace, "C:/other/x"),
+            std::path::PathBuf::from("C:/other/x")
+        );
     }
 }

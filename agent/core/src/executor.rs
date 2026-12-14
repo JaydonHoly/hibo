@@ -1,4 +1,4 @@
-use crate::{ExecClass, Outcome, ToolCall};
+use crate::{ExecClass, Outcome, ToolCall, ToolError};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
@@ -102,6 +102,8 @@ impl Executor {
         Fut: Future<Output = Result<Value, String>> + Send + 'static,
     {
         let deadline = Instant::now() + budget;
+        let ids: Vec<String> = calls.iter().map(|call| call.id.clone()).collect();
+        let mut spawned = vec![false; calls.len()];
         let mut out: Vec<Option<Outcome>> = vec![None; calls.len()];
         let mut set: JoinSet<(usize, Outcome)> = JoinSet::new();
 
@@ -120,6 +122,7 @@ impl Executor {
                 let token = cancel.clone();
                 let call_timeout = self.call_timeout;
 
+                spawned[idx] = true;
                 set.spawn(async move {
                     let _permit = permit;
                     let _global = global;
@@ -146,13 +149,23 @@ impl Executor {
             }
         };
 
-        if timeout_at(deadline, work).await.is_err() {
+        let closed = timeout_at(deadline, work).await.is_err();
+        if closed {
             cancel.cancel();
             set.shutdown().await;
         }
 
         out.into_iter()
-            .map(|outcome| outcome.unwrap_or(Outcome::Cancelled))
+            .enumerate()
+            .map(|(idx, outcome)| match outcome {
+                Some(outcome) => outcome,
+                // 批墙钟到点：尚未完成的位置都是取消，不是工具崩溃。
+                None if closed => Outcome::Cancelled,
+                None if spawned[idx] => Outcome::Err(
+                    ToolError::crash(format!("tool call {} panicked", ids[idx])).to_string(),
+                ),
+                None => Outcome::Cancelled,
+            })
             .collect()
     }
 }
@@ -403,6 +416,39 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(outcomes, vec![Outcome::Cancelled, Outcome::Cancelled]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn panicking_tool_is_reported_as_crash() {
+        let executor = Executor::new(
+            Limits {
+                parallel: 8,
+                heavy: 2,
+                in_flight: 16,
+            },
+            Duration::from_secs(2),
+        );
+        let calls = vec![call("a", json!({})), call("b", json!({}))];
+        let outcomes = executor
+            .execute(
+                calls,
+                |_| ExecClass::Parallel,
+                CancellationToken::new(),
+                Duration::from_secs(5),
+                |call| async move {
+                    if call.id == "a" {
+                        panic!("boom");
+                    }
+                    Ok(json!("ok"))
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(&outcomes[0], Outcome::Err(message) if message.contains("crash")),
+            "{outcomes:?}"
+        );
+        assert_eq!(outcomes[1], Outcome::Ok(json!("ok")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
