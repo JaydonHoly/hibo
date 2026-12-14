@@ -126,6 +126,8 @@ async fn main() -> Result<(), TurnError> {
         max_steps: 8,
         workspace: root.clone(),
         thinking: None,
+        context: Default::default(),
+        system_tokens: 0,
     };
 
     runtime.run_turn(&ctx).await?;
@@ -133,7 +135,9 @@ async fn main() -> Result<(), TurnError> {
     let state = store.load("t1").await.unwrap();
     for message in &state.messages {
         match message {
-            Message::User(text) => println!("user: {text}"),
+            Message::User { text, .. } => println!("user: {text}"),
+            Message::Context(text) => println!("context: {text}"),
+            Message::Skill(text) => println!("skill: {text}"),
             Message::Assistant {
                 text, tool_calls, ..
             } => {

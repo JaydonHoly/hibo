@@ -1,25 +1,36 @@
 //! 组装存储、模型、工具与执行器，驱动 Turn 循环。
 //!
 //! 本 crate 是组合根。调度、队列、API 与页面由后续 crate 接入。
-//! 状态所有者是存储 crate；本 crate 只持有进程内的执行器。
+//! 状态所有者是存储、记忆、附件与 Skill crate；本 crate 只持有进程内的执行器。
 
 pub mod config;
 
-use agent_core::{run_turn, Deps, Executor, TurnCtx, TurnError};
+use agent_core::{estimate_tokens, run_turn, Deps, Executor, Memory, SkillCatalog};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use config::Config;
 
 pub use agent_core::{
-    EndReason, ExecClass, Lease, Limits, Message, Model, ModelError, ModelResponse, Observation,
-    Outcome, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox,
-    TurnState,
+    ActiveSkill, Compaction, ContentPart, ContextLimits, ContextMeter, ContextPressure, EndReason,
+    ExecClass, Lease, Limits, MemoryRecord, MemoryWrite, Message, Model, ModelError, ModelResponse,
+    Observation, Outcome, SessionView, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError,
+    ToolErrorCode, Toolbox, TurnState,
 };
 
 /// 用配置中选中的模型条目构造客户端。系统提示词为空时使用内置指令。
 pub fn build_model(config: &Config) -> Result<agent_model::Client, ModelError> {
     agent_model::Client::new(config.model().clone(), config.system_prompt())
+}
+
+/// 系统提示词的 token 估算，用于上下文预算。
+pub fn system_tokens(config: &Config) -> u64 {
+    let prompt = config
+        .system_prompt()
+        .filter(|prompt| !prompt.trim().is_empty())
+        .unwrap_or(agent_model::DEFAULT_SYSTEM_PROMPT);
+    estimate_tokens(prompt)
 }
 
 /// 按配置组装标准工具箱。`[tools]` 覆盖在组装时生效；未知工具名报错。
@@ -30,6 +41,67 @@ pub fn build_tools(config: &Config) -> std::io::Result<agent_tools::StandardTool
         Vec::new(),
         &config.tools,
     )
+}
+
+/// 组装带记忆与 Skill 工具的工具箱。`store` 用于 Skill 激活事件。
+pub fn build_tools_with(
+    config: &Config,
+    store: Arc<dyn Store>,
+    memory: Option<Arc<dyn Memory>>,
+    skills: Option<Arc<dyn SkillCatalog>>,
+) -> std::io::Result<agent_tools::StandardTools> {
+    let mut extra: Vec<Arc<dyn Tool>> = Vec::new();
+    if let Some(skills) = skills {
+        extra.push(Arc::new(agent_skills::LoadSkillTool::new(
+            skills,
+            store.clone(),
+        )));
+        extra.push(Arc::new(agent_skills::UnloadSkillTool::new(store)));
+    }
+    if let Some(memory) = memory {
+        extra.push(Arc::new(agent_memory::RememberTool::new(memory.clone())));
+        extra.push(Arc::new(agent_memory::ForgetTool::new(memory)));
+    }
+    agent_tools::standard_with_tools(
+        &config.data_root(),
+        agent_tools::JobLimits::default(),
+        extra,
+        &config.tools,
+    )
+}
+
+/// 打开 `<data>/memory` 下的长期记忆存储。
+pub fn build_memory(config: &Config) -> std::io::Result<Arc<agent_memory::JsonlMemory>> {
+    agent_memory::JsonlMemory::open(config.data_root().join("memory")).map(Arc::new)
+}
+
+/// 加载配置中的 Skill 目录。不存在的目录跳过。
+pub fn build_skills(
+    config: &Config,
+    workspace: &Path,
+) -> Result<Arc<agent_skills::Skills>, String> {
+    agent_skills::Skills::load_roots(&config.skill_roots(workspace)).map(Arc::new)
+}
+
+/// 按模型能力与请求体上限生成附件接入上限。base64 会膨胀约 4/3，
+/// 单条附件限制在请求体预算的一半以内。
+pub fn build_media_caps(config: &Config) -> agent_media::MediaCaps {
+    let model = config.model();
+    let defaults = agent_media::MediaCaps::default();
+    let budget = config.model().max_request_body_bytes as usize;
+    let inline = (budget.saturating_sub(64 * 1024) / 2).max(1024);
+    agent_media::MediaCaps {
+        image: model.accepts("image"),
+        audio: model.accepts("audio"),
+        max_image_bytes: defaults.max_image_bytes.min(inline),
+        max_audio_bytes: defaults.max_audio_bytes.min(inline),
+        ..defaults
+    }
+}
+
+/// 打开 `<data>/attachments` 下的附件存储。
+pub fn build_media(config: &Config) -> std::io::Result<agent_media::MediaStore> {
+    agent_media::MediaStore::open(config.data_root().join("attachments"))
 }
 
 pub struct Runtime {
@@ -51,12 +123,27 @@ impl Runtime {
                 model,
                 tools,
                 executor: Executor::new(limits, call_timeout),
+                memory: None,
+                skills: None,
+                meter: Arc::new(ContextMeter::new()),
             },
         }
     }
 
+    /// 挂接长期记忆端口。
+    pub fn with_memory(mut self, memory: Arc<dyn Memory>) -> Self {
+        self.deps.memory = Some(memory);
+        self
+    }
+
+    /// 挂接 Skill 目录端口。
+    pub fn with_skills(mut self, skills: Arc<dyn SkillCatalog>) -> Self {
+        self.deps.skills = Some(skills);
+        self
+    }
+
     /// 跑完一个 turn。进入前拿会话租约，退出时释放。
-    pub async fn run_turn(&self, ctx: &TurnCtx) -> Result<(), TurnError> {
+    pub async fn run_turn(&self, ctx: &agent_core::TurnCtx) -> Result<(), agent_core::TurnError> {
         run_turn(ctx, &self.deps).await
     }
 }

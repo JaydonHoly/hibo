@@ -1,0 +1,7 @@
+[package]
+name = "agent-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agent-core = { workspace = true }

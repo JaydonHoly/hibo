@@ -1,7 +1,7 @@
 //! 模型客户端行为：两个协议、重试、超时与取消。
 
 use agent_core::{
-    Message, Model, ModelErrorKind, Outcome, ThinkingBlock, ToolCall, ToolSpec, Usage,
+    ContentPart, Message, Model, ModelErrorKind, Outcome, ThinkingBlock, ToolCall, ToolSpec, Usage,
 };
 use agent_model::{
     AnthropicThinking, Client, MaxTokensField, ModelSettings, Protocol, ThinkingFormat,
@@ -229,7 +229,10 @@ async fn read_request(socket: &mut TcpStream) -> Recorded {
 
 fn messages() -> Vec<Message> {
     vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: String::new(),
             reasoning: None,
@@ -272,6 +275,8 @@ fn settings(stub: &Stub, provider: &str) -> ModelSettings {
         reasoning: false,
         thinking: None,
         max_tokens: None,
+        context_window: 128_000,
+        input: vec!["text".to_owned()],
         compat: Default::default(),
     }
 }
@@ -378,7 +383,10 @@ async fn anthropic_maps_the_transcript_and_merges_tool_results() {
 
     let client = Client::new(settings(&stub, "anthropic"), Some("custom prompt")).unwrap();
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: "working".to_owned(),
             reasoning: None,
@@ -748,7 +756,10 @@ async fn invalid_tool_calls_are_replayed_with_empty_arguments() {
     .await;
 
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: String::new(),
             reasoning: None,
@@ -882,7 +893,10 @@ async fn request_bodies_over_the_limit_are_rejected_before_sending() {
     settings.max_request_body_bytes = 1024;
 
     let client = Client::new(settings, None).unwrap();
-    let messages = vec![Message::User("x".repeat(4096))];
+    let messages = vec![Message::User {
+        text: "x".repeat(4096),
+        attachments: Vec::new(),
+    }];
     let error = client
         .complete("t1", None, &messages, &[], &CancellationToken::new())
         .await
@@ -961,7 +975,10 @@ async fn assistant_reasoning_is_replayed() {
     .await;
 
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: String::new(),
             reasoning: Some("plan".to_owned()),
@@ -1005,7 +1022,10 @@ async fn assistant_reasoning_is_not_replayed_without_the_compat_flag() {
     .await;
 
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: String::new(),
             reasoning: Some("plan".to_owned()),
@@ -1075,7 +1095,10 @@ async fn requires_reasoning_content_writes_an_empty_field() {
     settings.compat.requires_reasoning_content = true;
 
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: String::new(),
             reasoning: None,
@@ -1190,7 +1213,10 @@ async fn assistant_content_can_be_empty_instead_of_null() {
     settings.compat.requires_non_null_assistant_content = true;
 
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: String::new(),
             reasoning: None,
@@ -1417,7 +1443,10 @@ async fn anthropic_thinking_blocks_are_replayed_in_order() {
     let stub = Stub::start(vec![simple_anthropic_reply()]).await;
 
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: "answer".to_owned(),
             reasoning: None,
@@ -1458,7 +1487,10 @@ async fn anthropic_thinking_is_omitted_when_disabled() {
     let stub = Stub::start(vec![simple_anthropic_reply()]).await;
 
     let transcript = vec![
-        Message::User("hi".to_owned()),
+        Message::User {
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+        },
         Message::Assistant {
             text: "answer".to_owned(),
             reasoning: None,
@@ -1616,4 +1648,94 @@ async fn anthropic_redacted_thinking_blocks_are_preserved() {
         }]
     );
     assert_eq!(response.text, "answer");
+}
+
+#[tokio::test]
+async fn openai_maps_context_and_attachment_parts() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+    let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
+    let transcript = vec![
+        Message::Context("summary".to_owned()),
+        Message::User {
+            text: "look".to_owned(),
+            attachments: vec![
+                ContentPart::Image {
+                    media_type: "image/png".to_owned(),
+                    data: "aGk=".to_owned(),
+                    artifact: "a".to_owned(),
+                },
+                ContentPart::File {
+                    name: "notes.md".to_owned(),
+                    text: "hello".to_owned(),
+                    artifact: "b".to_owned(),
+                },
+                ContentPart::Unsupported {
+                    name: "clip.mp4".to_owned(),
+                    kind: "video".to_owned(),
+                    reason: "no keyframe".to_owned(),
+                    artifact: "c".to_owned(),
+                },
+            ],
+        },
+    ];
+    client
+        .complete("t1", None, &transcript, &[], &CancellationToken::new())
+        .await
+        .unwrap();
+    let body = &stub.requests()[0].body;
+    assert_eq!(body["messages"][1]["content"], "[Context]\nsummary");
+    let parts = body["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(parts[0], json!({ "type": "text", "text": "look" }));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,aGk=");
+    assert_eq!(parts[2]["type"], "text");
+    assert!(parts[2]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[File: notes.md]"));
+    assert!(parts[3]["text"].as_str().unwrap().contains("not viewable"));
+}
+
+#[tokio::test]
+async fn anthropic_maps_context_and_image_parts() {
+    let stub = Stub::start(vec![Reply::sse(
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )])
+    .await;
+    let client = Client::new(settings(&stub, "anthropic"), None).unwrap();
+    let transcript = vec![
+        Message::Context("summary".to_owned()),
+        Message::User {
+            text: "look".to_owned(),
+            attachments: vec![ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "aGk=".to_owned(),
+                artifact: "a".to_owned(),
+            }],
+        },
+    ];
+    client
+        .complete("t1", None, &transcript, &[], &CancellationToken::new())
+        .await
+        .unwrap();
+    let body = &stub.requests()[0].body;
+    assert_eq!(
+        body["messages"][0]["content"][0]["text"],
+        "[Context]\nsummary"
+    );
+    let content = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(content[0], json!({ "type": "text", "text": "look" }));
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["media_type"], "image/png");
+    assert_eq!(content[1]["source"]["data"], "aGk=");
 }

@@ -12,7 +12,11 @@ path = "src/main.rs"
 [dependencies]
 agent-core.workspace = true
 agent-log.workspace = true
+agent-media.workspace = true
+agent-memory.workspace = true
 agent-model.workspace = true
+agent-skills.workspace = true
+agent-store.workspace = true
 agent-tools.workspace = true
 dirs = "6"
 serde.workspace = true
@@ -20,7 +24,6 @@ toml = "0.8"
 tracing.workspace = true
 
 [dev-dependencies]
-agent-store.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

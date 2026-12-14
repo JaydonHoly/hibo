@@ -1,6 +1,6 @@
 use crate::{
-    EndReason, ExecClass, Lease, Message, ModelResponse, Observation, ToolAccess, ToolCall,
-    ToolCtx, ToolError, TurnState,
+    ActiveSkill, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite, Message, ModelResponse,
+    Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -127,6 +127,46 @@ pub trait Store: Send + Sync {
     /// 写入终止标记。`text` 是给用户看的结束语。终止后 turn 不再推进。
     /// 后置：`end` 已写入。重复调用保留第一次的原因与文字。
     async fn end(&self, turn: &str, reason: EndReason, text: &str) -> Result<(), String>;
+    /// 追加一次压缩。原始消息保留；后续模型视图使用摘要加保留 step。
+    async fn compact(
+        &self,
+        turn: &str,
+        step: u32,
+        kept_from_step: u32,
+        summary: &str,
+        tokens_before: u64,
+        usage: Option<Usage>,
+    ) -> Result<(), String>;
+    /// 会话视图：最新摘要、未摘要的已结束轮次、激活的 Skill。
+    async fn session_view(&self, session: &str) -> Result<SessionView, String>;
+    /// 保存会话摘要。`covered_turns` 是累计被覆盖的 turn。
+    async fn save_session_summary(
+        &self,
+        session: &str,
+        summary: &str,
+        covered_turns: &[String],
+        tokens_before: u64,
+        usage: Option<Usage>,
+    ) -> Result<(), String>;
+    async fn activate_skill(&self, session: &str, skill: &ActiveSkill) -> Result<(), String>;
+    async fn deactivate_skill(&self, session: &str, name: &str) -> Result<(), String>;
+}
+
+/// 长期记忆端口。实现方负责持久化、冲突与过期判断。
+#[async_trait]
+pub trait Memory: Send + Sync {
+    /// 返回与查询相关且未过期、未被取代的记忆，按相关度排序。
+    async fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>, String>;
+    async fn remember(&self, write: MemoryWrite) -> Result<MemoryRecord, String>;
+    async fn forget(&self, id: &str) -> Result<bool, String>;
+}
+
+/// Skill 目录端口。`load` 返回正文快照，供会话激活事件保存。
+#[async_trait]
+pub trait SkillCatalog: Send + Sync {
+    /// 常驻的 Skill 目录文本。没有 Skill 时返回空串。
+    fn catalog_prompt(&self) -> String;
+    async fn load(&self, name: &str) -> Result<ActiveSkill, String>;
 }
 
 #[async_trait]

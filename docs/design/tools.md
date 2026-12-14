@@ -101,6 +101,12 @@ flowchart LR
 | `grep` | Parallel | 正则、文件名通配、跳过 `.git` 与二进制；最多 100 条 |
 | `job_output` | Parallel | 状态 + 分页输出，单次最多 48 KiB |
 | `job_cancel` | Parallel | 杀掉 job 进程树 |
+| `load_skill` | Parallel | 按名字加载 Skill 正文快照并写会话激活事件 |
+| `unload_skill` | Parallel | 停用一个已激活的 Skill |
+| `remember` | Parallel | 显式写入长期记忆；出处记录 turn/step/call |
+| `forget` | Parallel | 按 id 删除长期记忆 |
+
+后四个工具由 `agent-runtime::build_tools_with` 在配置了相应端口时注册，不在内置工具箱里无条件存在。
 
 共享约定：
 
@@ -200,7 +206,7 @@ data/jobs/<id>/
 - 无权限审查。这是用户决定。模型能读配置里的 key，也能改任何文件。
 - Windows 是硬保证；POSIX 的强杀残留未解决，见 [risk-register](risk-register.md) 未处理风险。
 - 唤醒 turn 未实现，等 API 层。`notified` 已写，生产端与消费端见第 10 节。
-- 上下文装配与读取撤出未实现。当前观察里是引用与预览，不做自动驱逐。
+- 上下文装配、压缩与驱逐见 [context.md](context.md)。工具层仍只负责选择内联、引用与 4 KiB 预览。
 - 上限是常量，未进配置 schema。API 落地时再迁入配置。
 - 输出整形只在 `Registry` 上生效。自定义 `Toolbox` 实现要自己做同样的事。
 - 前台进程的 `&` 后台子进程会在调用结束时随 Job Object 关闭被杀。需要后台请用 `background: true`。

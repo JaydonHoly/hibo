@@ -38,6 +38,10 @@ reasoning = true
 thinking = "high"
 # 输出 token 上限。DeepSeek V4 最大 384K。
 max_tokens = 384000
+# 上下文窗口，token。运行时据此做预算与压缩。
+context_window = 1000000
+# 模型接受的输入模态：text、image、audio。
+input = ["text", "image"]
 
 # 端点兼容差异。只打开经过验证的项。
 [model.deepseek.compat]
@@ -105,6 +109,22 @@ call_timeout_s = 120
 batch_budget_s = 600
 # 一个 turn 最多执行的工具批数。达到上限后 turn 终止。
 max_steps = 128
+
+[context]
+# 压缩时至少保留的近期 token。
+keep_recent_tokens = 20000
+# 会话里不摘要、原样保留的近期 turn 数。
+session_keep_turns = 4
+# 每轮最多注入多少条长期记忆。
+memory_top_k = 5
+# 达到可用输入的该百分比时触发压缩。
+soft_percent = 80
+
+[skills]
+# Skill 根目录；相对路径按 home 解析。留空使用 <home>/skills。
+# roots = ["skills"]
+# 为 true 时额外加载 <workspace>/.hip/skills。
+trust_project = false
 
 # [tools]
 # 按工具名覆盖访问级别，缺省用工具自己的声明（内置工具都是 model）。

@@ -3,7 +3,9 @@
 use super::{done, incomplete, outcome_text, parse_arguments, protocol_error, Progress};
 use crate::sse::SseEvent;
 use crate::{MaxTokensField, ModelSettings, ThinkingFormat};
-use agent_core::{Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec, Usage};
+use agent_core::{
+    ContentPart, Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec, Usage,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 
@@ -110,9 +112,74 @@ fn apply_thinking(body: &mut Map<String, Value>, settings: &ModelSettings, think
     }
 }
 
+fn user_content(text: &str, attachments: &[ContentPart]) -> Value {
+    if attachments.is_empty() {
+        return Value::String(text.to_owned());
+    }
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+    for attachment in attachments {
+        parts.push(match attachment {
+            ContentPart::Image {
+                media_type, data, ..
+            } => json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{media_type};base64,{data}") }
+            }),
+            ContentPart::Audio {
+                media_type, data, ..
+            } => {
+                let raw = media_type.rsplit('/').next().unwrap_or("wav");
+                let format = match raw {
+                    "mpeg" | "mp3" => "mp3",
+                    "x-wav" | "wav" => "wav",
+                    other => other,
+                };
+                json!({
+                    "type": "input_audio",
+                    "input_audio": { "data": data, "format": format }
+                })
+            }
+            ContentPart::File { name, text, .. } => {
+                json!({ "type": "text", "text": format!("[File: {name}]\n{text}") })
+            }
+            ContentPart::Unsupported {
+                name,
+                kind,
+                reason,
+                artifact,
+            } => {
+                let suffix = if artifact.is_empty() {
+                    String::new()
+                } else {
+                    format!("; artifact: {artifact}")
+                };
+                json!({
+                    "type": "text",
+                    "text": format!("[Attachment {name} ({kind}) is not viewable: {reason}{suffix}]")
+                })
+            }
+        });
+    }
+    Value::Array(parts)
+}
+
 fn message_value(message: &Message, settings: &ModelSettings) -> Result<Value, ModelError> {
     Ok(match message {
-        Message::User(text) => json!({ "role": "user", "content": text }),
+        Message::User { text, attachments } => json!({
+            "role": "user",
+            "content": user_content(text, attachments)
+        }),
+        Message::Context(text) => json!({
+            "role": "user",
+            "content": format!("[Context]\n{text}")
+        }),
+        Message::Skill(text) => json!({
+            "role": "user",
+            "content": format!("[Skill instructions]\n{text}")
+        }),
         Message::Assistant {
             text,
             reasoning,

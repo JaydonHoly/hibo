@@ -4,8 +4,8 @@ use super::{done, incomplete, outcome_text, parse_arguments, protocol_error, Pro
 use crate::sse::SseEvent;
 use crate::{AnthropicThinking, ModelSettings, DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_THINKING_BUDGET};
 use agent_core::{
-    Message, ModelError, ModelErrorKind, ModelResponse, Outcome, ThinkingBlock, ToolCall, ToolSpec,
-    Usage,
+    ContentPart, Message, ModelError, ModelErrorKind, ModelResponse, Outcome, ThinkingBlock,
+    ToolCall, ToolSpec, Usage,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -102,9 +102,60 @@ fn messages_value(messages: &[Message], thinking: Option<&str>) -> Result<Vec<Va
     let mut out = Vec::with_capacity(messages.len());
     for message in messages {
         match message {
-            Message::User(text) => out.push(json!({
+            Message::User { text, attachments } => {
+                let mut content = Vec::new();
+                if !text.is_empty() {
+                    content.push(json!({ "type": "text", "text": text }));
+                }
+                for attachment in attachments {
+                    content.push(match attachment {
+                        ContentPart::Image {
+                            media_type, data, ..
+                        } => json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data,
+                            }
+                        }),
+                        ContentPart::Audio { media_type, .. } => json!({
+                            "type": "text",
+                            "text": format!("[Audio attachment ({media_type}) not supported by Anthropic]")
+                        }),
+                        ContentPart::File { name, text, .. } => {
+                            json!({ "type": "text", "text": format!("[File: {name}]\n{text}") })
+                        }
+                        ContentPart::Unsupported {
+                            name,
+                            kind,
+                            reason,
+                            artifact,
+                        } => {
+                            let suffix = if artifact.is_empty() {
+                                String::new()
+                            } else {
+                                format!("; artifact: {artifact}")
+                            };
+                            json!({
+                                "type": "text",
+                                "text": format!("[Attachment {name} ({kind}) is not viewable: {reason}{suffix}]")
+                            })
+                        }
+                    });
+                }
+                if content.is_empty() {
+                    content.push(json!({ "type": "text", "text": "" }));
+                }
+                out.push(json!({ "role": "user", "content": content }));
+            }
+            Message::Context(text) => out.push(json!({
                 "role": "user",
-                "content": [{ "type": "text", "text": text }],
+                "content": [{ "type": "text", "text": format!("[Context]\n{text}") }],
+            })),
+            Message::Skill(text) => out.push(json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": format!("[Skill instructions]\n{text}") }],
             })),
             Message::Assistant {
                 text,

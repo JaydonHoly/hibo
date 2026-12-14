@@ -1,0 +1,14 @@
+[package]
+name = "agent-memory"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agent-core = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tokio-util = { workspace = true }

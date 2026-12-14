@@ -151,6 +151,8 @@ flowchart TD
 | `model.<name>.reasoning` | 模型支持 thinking；关闭时不解析 `reasoning_content` |
 | `model.<name>.thinking` | 可选 thinking 级别，见第 7.1 节 |
 | `model.<name>.max_tokens` | 输出 token 上限 |
+| `model.<name>.context_window` | 上下文窗口，token；运行时预算与压缩使用 |
+| `model.<name>.input` | 输入模态：`text`、`image`、`audio` |
 | `model.<name>.compat` | 端点兼容差异，见第 7.1 节 |
 
 `base_url` 不含协议路径。OpenAI 兼容端点需要版本前缀时写进 `base_url`，例如 `https://api.openai.com/v1`。
@@ -232,7 +234,7 @@ Model::complete(turn_id, thinking, messages, tools, cancel)
 
 ## 8. 上下文与输入上限
 
-上下文压缩由上下文管理模块负责。它按模型 token 窗口裁剪、摘要或丢弃内容，保证请求可以发送。`agent-model` 不做压缩，也不修改 transcript。
+上下文预算与压缩由 `agent-core` 的上下文管理与 `agent-runtime` 编排，见 [context.md](context.md)。`agent-model` 不做压缩，也不修改 transcript。它负责把消息内容块映射到协议：文本、上下文块、图片（base64 图像块）、音频（OpenAI `input_audio`；Anthropic 显式标记不支持）、文件文本与不可视附件说明。
 
 `agent-model` 保留最后一道输入上限：
 
@@ -261,11 +263,11 @@ Model::complete(turn_id, thinking, messages, tools, cancel)
 | 项 | 原因 |
 | --- | --- |
 | 费用计算 | `ModelResponse.usage` 已记录 token；价格表属于模型目录与计费，未加入 |
-| 图片输入 | 工具与消息类型只有文本 |
+| 视频与 PDF/Office 解析 | 图片走 base64 图像块，文本类文档抽取 UTF-8；视频标记不可视，不做关键帧抽取；PDF/Office 解析未接入 |
 | 非流式端点 | 所有支持的协议都要求 `stream: true` |
 | 模型目录与能力发现 | 由配置显式给出，不做自动发现 |
 | OAuth 与凭据存储 | 只用配置文件中的 api_key |
-| 上下文压缩 | 由上下文管理模块负责；本模块只做输入上限兜底 |
+| 上下文压缩 | 由 `agent-core` 上下文管理与 `agent-runtime` 编排；本模块只做输入上限兜底 |
 | `agent-api` 错误码映射 | `turn.error.model_code` 已在 API 合同定义；`agent-api` 尚未实现，HTTP 状态映射随 API 落地执行 |
 
 ## 11. 验证

@@ -11,6 +11,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -20,6 +21,25 @@ dependencies = [
  "chrono",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "agent-media"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+]
+
+[[package]]
+name = "agent-memory"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -44,7 +64,10 @@ version = "0.1.0"
 dependencies = [
  "agent-core",
  "agent-log",
+ "agent-media",
+ "agent-memory",
  "agent-model",
+ "agent-skills",
  "agent-store",
  "agent-tools",
  "async-trait",
@@ -55,6 +78,18 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "agent-skills"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "agent-store",
+ "async-trait",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

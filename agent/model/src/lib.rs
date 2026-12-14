@@ -147,9 +147,23 @@ pub struct ModelSettings {
     /// 输出 token 上限。
     #[serde(default)]
     pub max_tokens: Option<u64>,
+    /// 模型上下文窗口，token。运行时用它做预算与压缩。
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
+    /// 模型接受的输入模态：text、image、audio。
+    #[serde(default = "default_input")]
+    pub input: Vec<String>,
     /// 端点的兼容差异。
     #[serde(default)]
     pub compat: ModelCompat,
+}
+
+fn default_context_window() -> u64 {
+    128_000
+}
+
+fn default_input() -> Vec<String> {
+    vec!["text".to_owned()]
 }
 
 impl ModelSettings {
@@ -159,6 +173,11 @@ impl ModelSettings {
 
     pub fn total_timeout(&self) -> Duration {
         Duration::from_secs(self.call_total_timeout_s)
+    }
+
+    /// 模型是否接受某个输入模态。
+    pub fn accepts(&self, modality: &str) -> bool {
+        self.input.iter().any(|item| item == modality)
     }
 }
 
@@ -175,6 +194,8 @@ impl fmt::Debug for ModelSettings {
             .field("reasoning", &self.reasoning)
             .field("thinking", &self.thinking)
             .field("max_tokens", &self.max_tokens)
+            .field("context_window", &self.context_window)
+            .field("input", &self.input)
             .field("compat", &self.compat)
             .finish()
     }
@@ -268,6 +289,22 @@ impl Client {
                 ModelErrorKind::Protocol,
                 "max_tokens must be greater than zero",
             ));
+        }
+        if settings.context_window == 0 {
+            return Err(ModelError::new(
+                ModelErrorKind::Protocol,
+                "context_window must be greater than zero",
+            ));
+        }
+        for modality in &settings.input {
+            if !matches!(modality.as_str(), "text" | "image" | "audio") {
+                return Err(ModelError::new(
+                    ModelErrorKind::Protocol,
+                    format!(
+                        "input modality {modality:?} is not supported; use text, image, or audio"
+                    ),
+                ));
+            }
         }
         if let Some(level) = settings.thinking.as_deref() {
             if !is_thinking_level(level) {

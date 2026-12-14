@@ -46,6 +46,8 @@
 | `model.<name>.reasoning` | 布尔 | `false` | 模型支持 thinking；关闭时不解析思维内容 |
 | `model.<name>.thinking` | 字符串 | 无 | 可选：`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`；除 `off` 外需 `reasoning = true`；OpenAI 兼容还需 `compat.thinking_format` |
 | `model.<name>.max_tokens` | 整数 | 无 | 可选，`1..=1000000`；OpenAI 用 `max_tokens` 或 `max_completion_tokens`，Anthropic 覆盖默认 8192 |
+| `model.<name>.context_window` | 整数 | `128000` | `1..=100000000`；上下文窗口，token；运行时预算与压缩使用 |
+| `model.<name>.input` | 字符串数组 | `["text"]` | 输入模态；取值 `text`、`image`、`audio`；决定附件是否规范化成对应块 |
 | `model.<name>.compat.requires_reasoning_content` | 布尔 | `false` | 回放 assistant 时带 `reasoning_content`，缺失补空串 |
 | `model.<name>.compat.requires_non_null_assistant_content` | 布尔 | `false` | 纯工具调用的 assistant 消息用 `""` 而不是 `null` |
 | `model.<name>.compat.supports_usage_in_streaming` | 布尔 | `false` | 发送 `stream_options.include_usage` |
@@ -61,6 +63,12 @@
 | `limits.call_timeout_s` | 整数 | `120` | `1..=3600`；单次工具调用上限 |
 | `limits.batch_budget_s` | 整数 | `600` | `1..=86400`；单批工具执行的墙钟上限 |
 | `limits.max_steps` | 整数 | `128` | `1..=10000`；一个 turn 最多执行的工具批数 |
+| `context.keep_recent_tokens` | 整数 | `20000` | `1..=1000000`；压缩时至少保留的近期 token |
+| `context.session_keep_turns` | 整数 | `4` | `1..=64`；会话中保持原文的近期 turn 数 |
+| `context.memory_top_k` | 整数 | `5` | `1..=100`；每轮最多注入的记忆条数 |
+| `context.soft_percent` | 整数 | `80` | `1..=100`；达到可用输入该百分比时触发压缩 |
+| `skills.roots` | 字符串数组 | 空 | 空时使用 `<home>/skills`；相对路径按 home 解析 |
+| `skills.trust_project` | 布尔 | `false` | 为 true 时额外加载 `<workspace>/.hip/skills` |
 | `tools.<name>` | 字符串 | 工具声明值 | `model`/`hidden`/`off`；按工具名覆盖访问级别；名字必须是已注册工具 |
 
 约束：
@@ -70,7 +78,10 @@
 - `max_steps` 限制一个 turn 的工具批数。最终回答不占批数。达到上限后由模型收尾并终止：用户总能拿到一句结束语，续跑直接返回。
 - `tools.<name>` 在组装工具箱时生效。缺省用工具自己的 `access()` 声明（内置工具都是 `model`）；`hidden` 对模型隐藏但其他调用方可调用；`off` 对模型和其他调用方都不可用。未知名字使启动失败。
 - `call_total_timeout_s >= timeout_s`。相等时给 `CONFIG_RETRY_UNREACHABLE` 告警，因为首次等待可能耗尽重试预算。
-- `max_request_body_bytes` 是最后一道输入上限，不是模型 token 窗口。上下文压缩由上下文管理模块负责。
+- `max_request_body_bytes` 是最后一道字节上限，不是模型 token 窗口。token 预算由 `context_window`、`max_tokens` 与 `[context]` 决定。
+- `context.keep_recent_tokens` 在计算上下文预算时被限制到不超过 `context_window - reserve`。
+- `model.<name>.max_tokens` 必须小于 `model.<name>.context_window`。否则配置错误。
+- `skills.trust_project` 默认关闭；项目目录里的 Skill 需要显式开启才加载。
 - 一个 turn 可以包含多次模型调用。`call_total_timeout_s` 只限制单次调用，不限制整个 turn。
 - `thinking` 除 `off` 外需要 `reasoning = true`。OpenAI 兼容还需 `compat.thinking_format`。
 - `compat.requires_reasoning_content` 需要 `reasoning = true`。
@@ -226,7 +237,7 @@ flowchart TD
 | 配置备份与回滚 | 恢复方式是删除文件重新生成 |
 | 外部密钥源 | 当前只支持文件内明文 |
 | provider 支持列表 | 由 `agent-model` 定义；配置只接受其中的 id |
-| 模型 token 窗口 | 由上下文管理模块与模型目录负责；配置只提供请求体字节上限 |
+| 模型窗口自动发现 | 由 `model.context_window` 显式给出；配置另提供请求体字节上限 |
 | 工具子进程的环境变量 | R10 要求的最小化在 launcher / ext 落地时处理 |
 | `[web]` 段 | P0 随启动器加入 |
 

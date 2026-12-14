@@ -6,7 +6,7 @@
 
 本仓库实现 agent 运行时与本地 Web 前端。Rust 提供 agent 服务，Node BFF 提供页面与代理，浏览器负责渲染。
 
-已实现：领域内核、JSONL 存储、工具执行（文件、搜索、前台与后台 shell）、组合根、配置、诊断日志、模型客户端。
+已实现：领域内核、JSONL 存储（turn 与会话日志）、工具执行（文件、搜索、前台与后台 shell）、组合根、配置、诊断日志、模型客户端、上下文预算与压缩、长期记忆、Skill 目录、附件接入。
 
 预留：扩展 supervisor、HTTP/SSE 服务、Web 前端、多 worker 调度与跨 worker job supervisor。
 
@@ -14,12 +14,15 @@
 
 | crate / 目录 | 职责 | 允许依赖 | 现状 |
 | --- | --- | --- | --- |
-| `agent-core` | 类型、端口、批量执行器、Turn 循环 | 无包内依赖 | 已实现 |
+| `agent-core` | 类型、端口、批量执行器、Turn 循环、上下文预算与压缩规划 | 无包内依赖 | 已实现 |
 | `agent-log` | 诊断日志：stderr + 按天轮转的 JSON 文件 | 无 | 已实现 |
-| `agent-store` | Turn 事件日志、租约、回放 | `agent-core` | 已实现 |
+| `agent-store` | Turn 事件日志、会话日志、压缩与摘要事件、租约、回放 | `agent-core` | 已实现 |
 | `agent-tools` | 工具集、进程采集、artifact、后台 job manager | `agent-core` | 已实现 |
-| `agent-runtime` | 组合根：组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-log` | 已实现 |
-| `agent-model` | provider 客户端、SSE、重试、结构化诊断事件 | `agent-core` | 已实现 |
+| `agent-media` | 附件接入、原件 artifact、按模型能力生成规范化表示 | `agent-core` | 已实现 |
+| `agent-memory` | 长期记忆、关键词检索、TTL 与冲突取代、记忆工具 | `agent-core` | 已实现 |
+| `agent-skills` | Skill 目录扫描、正文快照、加载与卸载工具 | `agent-core` | 已实现 |
+| `agent-runtime` | 组合根：组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-media`、`agent-memory`、`agent-skills`、`agent-log` | 已实现 |
+| `agent-model` | provider 客户端、协议映射、SSE、重试、结构化诊断事件 | `agent-core` | 已实现 |
 | `agent-ext` | 工具扩展 supervisor、清单、stdio 协议 | `agent-core`、`agent-tools` | 预留 |
 | `agent-api` | HTTP/SSE 服务、启动器、进程监管 | `agent-runtime`、`agent-model`、`agent-ext`、`agent-log` | 预留 |
 | `agent-scheduler` | 队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
@@ -45,14 +48,21 @@ Cargo.toml                 # [workspace]
 config.example.toml        # 配置模板，首次启动写入 <home>/config.toml
 agent/
   core/src/
-    types.rs               # ExecClass、Outcome、ToolCall、Message、TurnState
-    ports.rs               # Model、Store、Tool、Toolbox
+    types.rs               # ContentPart、Message、TurnState、ContextLimits、SessionView
+    context.rs             # token 估算、预算分类、压缩切点与摘要提示
+    ports.rs               # Model、Store、Memory、SkillCatalog、Tool、Toolbox
     executor.rs            # 三档配额 + 资源键互斥 + 有序扇入
     turn.rs                # Deps、TurnCtx、run_turn
   log/src/
     lib.rs                 # 诊断日志：stderr + 按天轮转 JSON 文件
   store/src/
-    jsonl.rs               # 事件行、回放、租约文件
+    jsonl.rs               # turn / session 事件行、压缩、摘要、Skill 激活、租约
+  media/src/
+    lib.rs                 # 附件存储、base64 图像/音频、文本抽取、不支持标记
+  memory/src/
+    lib.rs                 # JSONL 记忆事件、检索、TTL、冲突取代、remember/forget
+  skills/src/
+    lib.rs                 # SKILL.md 扫描与解析、目录文本、load/unload 工具
   tools/src/
     lib.rs                 # Registry 实现 Toolbox；标准工具箱组装
     args.rs                # 参数读取与严格校验
@@ -114,6 +124,9 @@ docs/
   config.toml      # 0600，含明文 api key
   data/
     turns/
+    sessions/
+    memory/
+    attachments/
     leases/
   logs/
     agent.log        # Rust，当日日志，JSON 行
@@ -144,6 +157,9 @@ graph TD
   R --> S["agent-store"]
   R --> T["agent-tools"]
   R --> M["agent-model"]
+  R --> MED["agent-media"]
+  R --> MEM["agent-memory"]
+  R --> SK["agent-skills"]
   M --> C
   X --> T
   X --> E["工具扩展进程"]
@@ -152,9 +168,15 @@ graph TD
   J["agent-jobs（预留：多 worker supervisor）"] --> T
   S --> C
   T --> C
+  MED --> C
+  MEM --> C
+  SK --> C
   T --> D["data/artifacts + data/jobs"]
+  S --> SD["data/turns + data/sessions"]
+  MEM --> MD["data/memory"]
+  MED --> AD["data/attachments"]
   T --> W["Windows Job Object"]
-  C --> P["端口：Model / Store / Tool / Toolbox"]
+  C --> P["端口：Model / Store / Memory / SkillCatalog / Tool / Toolbox"]
 ```
 
 异常分支：
@@ -190,9 +212,15 @@ flowchart LR
   ACQ --> HB["Store.renew 心跳"]
   HB -->|续租失败| BUSY
   ACQ --> LOAD["Store.load 回放"]
-  LOAD --> MODEL["Model.complete"]
+  LOAD --> PREFIX["会话摘要 + 近期 turn + Skill + 记忆前缀"]
+  PREFIX --> BUDGET["token 预算"]
+  BUDGET -->|超软阈值| COMPACT["摘要旧 step 并写 Compaction 事件"]
+  COMPACT --> BUDGET
+  BUDGET --> MODEL["Model.complete"]
   LOAD -->|已终止| REL["Store.release 释放租约"]
   MODEL -->|供应商错误| MERR["TurnError::Model"]
+  MODEL -->|context_too_large| COMPACT
+  MODEL -->|第二次仍超限| CEND["Store.end（context_exhausted）"]
   MODEL --> STEP{"要执行工具 且 step >= max_steps"}
   STEP -.->|是| ENDS["Store.end 终止（step_limit）"]
   STEP -->|否| FREEZE["Store.freeze 冻结响应"]
@@ -217,8 +245,12 @@ flowchart LR
 
 | 状态 | 所有者 | 访问方式 |
 | --- | --- | --- |
-| 对话记录、冻结步、完成标记 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
+| 对话记录、冻结步、完成标记、压缩视图 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
+| 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill` |
 | 会话租约 | `agent-store` | `Store::acquire` / `renew` / `release` |
+| 长期记忆记录 | `agent-memory` | `Memory` 端口；`data/memory`；显式写入、TTL、取代标记 |
+| 附件原件与规范化表示 | `agent-media` | `data/attachments`；按内容哈希存储 |
+| Skill 目录 | `agent-skills` | 配置根目录下的 `SKILL.md`；激活状态在会话日志 |
 | 进程内并发配额与资源键 | `agent-core::Executor` | `Runtime` 持有一个实例；三类合计受 `in_flight` 约束 |
 | 工具注册表与访问级别 | `agent-tools` | `Toolbox` 端口；访问级别由配置覆盖，组装时生效，之后不能增删 |
 | 工具 artifact、后台 job 记录 | `agent-tools` | `data/artifacts`、`data/jobs`；启动对账标 `lost` |
@@ -234,6 +266,7 @@ flowchart LR
 
 新增一层时先改本文件，再写代码。
 
+- **上下文管理**：`agent-core::context` 负责 token 估算、预算分类、压缩切点与摘要提示；`turn.rs` 编排会话前缀、压缩与溢出终止；事件归 `agent-store`。设计见 [context.md](design/context.md)。
 - **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、总时限、输入上限、重试、取消与结构化诊断事件。模型能力与端点兼容项由 `ModelSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。

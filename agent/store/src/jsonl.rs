@@ -2,10 +2,12 @@
 //! 单写者由租约保证。每次追加后 sync_data。
 //! 事件是唯一事实来源；内存里不保存跨请求状态。
 use agent_core::{
-    EndReason, Lease, Message, ModelResponse, Observation, Outcome, Store, TurnState,
+    ActiveSkill, Compaction, ContentPart, EndReason, Lease, Message, ModelResponse, Observation,
+    Outcome, SessionView, Store, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -21,6 +23,8 @@ enum Event {
     User {
         session: String,
         text: String,
+        #[serde(default)]
+        attachments: Vec<ContentPart>,
     },
     Frozen {
         step: u32,
@@ -44,6 +48,41 @@ enum Event {
         reason: EndReason,
         text: String,
     },
+    /// 压缩事件。原始消息保留；模型视图改为摘要加保留 step。
+    Compaction {
+        step: u32,
+        kept_from_step: u32,
+        summary: String,
+        tokens_before: u64,
+        #[serde(default)]
+        usage: Option<Usage>,
+    },
+}
+
+/// 会话日志事件。turn 日志仍是执行与恢复的事实源；这里记录会话级索引与摘要。
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SessionEvent {
+    TurnStarted {
+        turn: String,
+    },
+    TurnEnded {
+        turn: String,
+        reason: EndReason,
+    },
+    Summary {
+        text: String,
+        covered_turns: Vec<String>,
+        tokens_before: u64,
+        #[serde(default)]
+        usage: Option<Usage>,
+    },
+    SkillActivated {
+        skill: ActiveSkill,
+    },
+    SkillDeactivated {
+        name: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +101,9 @@ pub struct JsonlStore {
 struct TurnData {
     session: String,
     messages: Vec<Message>,
+    step_starts: Vec<usize>,
+    compaction: Option<Compaction>,
+    last_usage: Option<Usage>,
     step: u32,
     frozen: Option<ModelResponse>,
     attempts: Vec<String>,
@@ -73,12 +115,24 @@ struct TurnData {
 impl TurnData {
     fn apply(&mut self, event: Event) {
         match event {
-            Event::User { session, text } => {
+            Event::User {
+                session,
+                text,
+                attachments,
+            } => {
                 self.session = session;
-                self.messages.push(Message::User(text));
+                self.messages.push(Message::User { text, attachments });
             }
             Event::Frozen { step, response } => {
                 if self.frozen.is_none() && self.step == step {
+                    let index = step as usize;
+                    if self.step_starts.len() <= index {
+                        self.step_starts.resize(index + 1, 0);
+                    }
+                    self.step_starts[index] = self.messages.len();
+                    if response.usage.is_some() {
+                        self.last_usage = response.usage;
+                    }
                     self.frozen = Some(response.clone());
                     self.messages.push(Message::Assistant {
                         text: response.text,
@@ -124,6 +178,55 @@ impl TurnData {
                     self.final_text = Some(text);
                 }
             }
+            Event::Compaction {
+                step: _,
+                kept_from_step,
+                summary,
+                tokens_before,
+                usage,
+            } => {
+                self.compaction = Some(Compaction {
+                    kept_from_step,
+                    summary,
+                    tokens_before,
+                    usage,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionData {
+    summary: Option<String>,
+    covered: Vec<String>,
+    ended: Vec<String>,
+    skills: BTreeMap<String, ActiveSkill>,
+}
+
+impl SessionData {
+    fn apply(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::TurnStarted { .. } => {}
+            SessionEvent::TurnEnded { turn, .. } => {
+                if !self.ended.iter().any(|ended| ended == &turn) {
+                    self.ended.push(turn);
+                }
+            }
+            SessionEvent::Summary {
+                text,
+                covered_turns,
+                ..
+            } => {
+                self.summary = Some(text);
+                self.covered = covered_turns;
+            }
+            SessionEvent::SkillActivated { skill } => {
+                self.skills.insert(skill.name.clone(), skill);
+            }
+            SessionEvent::SkillDeactivated { name } => {
+                self.skills.remove(&name);
+            }
         }
     }
 }
@@ -159,6 +262,17 @@ impl JsonlStore {
     }
 
     pub fn seed(&self, turn: &str, session: &str, user: &str) -> Result<(), String> {
+        self.seed_parts(turn, session, user, &[])
+    }
+
+    /// 写入带附件的用户消息。附件是规范化后的表示，由调用方先落 artifact。
+    pub fn seed_parts(
+        &self,
+        turn: &str,
+        session: &str,
+        user: &str,
+        attachments: &[ContentPart],
+    ) -> Result<(), String> {
         ensure_id(turn)?;
         ensure_id(session)?;
         if self.turn_path(turn).exists() {
@@ -169,12 +283,115 @@ impl JsonlStore {
             &Event::User {
                 session: session.to_owned(),
                 text: user.to_owned(),
+                attachments: attachments.to_vec(),
             },
-        )
+        )?;
+        self.migrate_legacy_session(session)?;
+        self.append_session_event(
+            session,
+            &SessionEvent::TurnStarted {
+                turn: turn.to_owned(),
+            },
+        )?;
+        Ok(())
     }
 
     fn turn_path(&self, turn: &str) -> PathBuf {
         self.root.join("turns").join(format!("{turn}.jsonl"))
+    }
+
+    fn session_path(&self, session: &str) -> PathBuf {
+        self.root.join("sessions").join(format!("{session}.jsonl"))
+    }
+
+    fn append_session_event(&self, session: &str, event: &SessionEvent) -> Result<(), String> {
+        ensure_id(session)?;
+        fs::create_dir_all(self.root.join("sessions")).map_err(|error| error.to_string())?;
+        let line = serde_json::to_string(event).map_err(|error| error.to_string())?;
+        let _guard = self.write.lock().unwrap();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.session_path(session))
+            .map_err(|error| error.to_string())?;
+        writeln!(file, "{}", line).map_err(|error| error.to_string())?;
+        file.sync_data().map_err(|error| error.to_string())
+    }
+
+    fn session_events(&self, session: &str) -> Result<Vec<SessionEvent>, String> {
+        ensure_id(session)?;
+        let text = match fs::read_to_string(self.session_path(session)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.to_string()),
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).map_err(|error| format!("bad session event: {error}"))
+            })
+            .collect()
+    }
+
+    fn fold_session(&self, session: &str) -> Result<SessionData, String> {
+        let mut data = SessionData::default();
+        for event in self.session_events(session)? {
+            data.apply(event);
+        }
+        Ok(data)
+    }
+
+    /// 升级前的 turn 日志没有会话索引事件。首次为旧会话写索引时补写一次。
+    fn migrate_legacy_session(&self, session: &str) -> Result<(), String> {
+        if self.session_path(session).exists() {
+            return Ok(());
+        }
+        let turns_dir = self.root.join("turns");
+        let Ok(entries) = fs::read_dir(&turns_dir) else {
+            return Ok(());
+        };
+        let mut legacy: Vec<(u64, String, EndReason)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(turn) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let Ok(events) = self.events(turn) else {
+                continue;
+            };
+            let mut belongs = false;
+            let mut end = None;
+            for event in &events {
+                match event {
+                    Event::User { session: owner, .. } => belongs = owner == session,
+                    Event::End { reason, .. } => end = Some(*reason),
+                    _ => {}
+                }
+            }
+            if !belongs {
+                continue;
+            }
+            let Some(reason) = end else {
+                continue;
+            };
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            legacy.push((modified, turn.to_owned(), reason));
+        }
+        legacy.sort_by_key(|(modified, _, _)| *modified);
+        for (_, turn, reason) in legacy {
+            self.append_session_event(session, &SessionEvent::TurnStarted { turn: turn.clone() })?;
+            self.append_session_event(session, &SessionEvent::TurnEnded { turn, reason })?;
+        }
+        Ok(())
     }
 
     fn lease_path(&self, session: &str) -> PathBuf {
@@ -318,6 +535,9 @@ impl Store for JsonlStore {
             session: data.session,
             step: data.step,
             messages: data.messages,
+            step_starts: data.step_starts,
+            compaction: data.compaction,
+            last_usage: data.last_usage,
             frozen: data.frozen,
             attempts: data.attempts,
             done: data.done,
@@ -400,14 +620,137 @@ impl Store for JsonlStore {
 
     async fn end(&self, turn: &str, reason: EndReason, text: &str) -> Result<(), String> {
         let data = self.fold(turn)?;
-        if data.end.is_some() {
+        if let Some(existing) = data.end {
+            // 旧版本先写 End 再写会话事件；重入时补齐缺失的 TurnEnded。
+            let session = self.fold_session(&data.session)?;
+            if !session.ended.iter().any(|ended| ended == turn) {
+                self.append_session_event(
+                    &data.session,
+                    &SessionEvent::TurnEnded {
+                        turn: turn.to_owned(),
+                        reason: existing,
+                    },
+                )?;
+            }
             return Ok(());
         }
+        // 先写会话事件再写 End：只要 turn 已终止，会话索引一定已经存在。
+        self.append_session_event(
+            &data.session,
+            &SessionEvent::TurnEnded {
+                turn: turn.to_owned(),
+                reason,
+            },
+        )?;
         self.write_event(
             turn,
             &Event::End {
                 reason,
                 text: text.to_owned(),
+            },
+        )
+    }
+
+    async fn compact(
+        &self,
+        turn: &str,
+        step: u32,
+        kept_from_step: u32,
+        summary: &str,
+        tokens_before: u64,
+        usage: Option<Usage>,
+    ) -> Result<(), String> {
+        let data = self.fold(turn)?;
+        if data.step != step {
+            return Err(format!("step mismatch: expected {}, got {step}", data.step));
+        }
+        self.write_event(
+            turn,
+            &Event::Compaction {
+                step,
+                kept_from_step,
+                summary: summary.to_owned(),
+                tokens_before,
+                usage,
+            },
+        )
+    }
+
+    async fn session_view(&self, session: &str) -> Result<SessionView, String> {
+        self.migrate_legacy_session(session)?;
+        let data = self.fold_session(session)?;
+        let covered: HashSet<&str> = data.covered.iter().map(String::as_str).collect();
+        let mut turns = Vec::new();
+        for turn in data
+            .ended
+            .iter()
+            .filter(|turn| !covered.contains(turn.as_str()))
+        {
+            let state = self.load(turn).await?;
+            if state.end.is_none() {
+                continue;
+            }
+            let mut messages = state.view_messages();
+            if let Some(text) = state.final_text.as_deref() {
+                let already_present = matches!(
+                    messages.last(),
+                    Some(Message::Assistant { text: last, .. }) if last == text
+                );
+                if !already_present && !text.is_empty() {
+                    messages.push(Message::Assistant {
+                        text: text.to_owned(),
+                        reasoning: None,
+                        thinking: Vec::new(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+            }
+            turns.push(agent_core::SessionTurn {
+                turn: turn.clone(),
+                messages,
+            });
+        }
+        Ok(SessionView {
+            summary: data.summary,
+            covered_turns: data.covered,
+            turns,
+            active_skills: data.skills.into_values().collect(),
+        })
+    }
+
+    async fn save_session_summary(
+        &self,
+        session: &str,
+        summary: &str,
+        covered_turns: &[String],
+        tokens_before: u64,
+        usage: Option<Usage>,
+    ) -> Result<(), String> {
+        self.append_session_event(
+            session,
+            &SessionEvent::Summary {
+                text: summary.to_owned(),
+                covered_turns: covered_turns.to_vec(),
+                tokens_before,
+                usage,
+            },
+        )
+    }
+
+    async fn activate_skill(&self, session: &str, skill: &ActiveSkill) -> Result<(), String> {
+        self.append_session_event(
+            session,
+            &SessionEvent::SkillActivated {
+                skill: skill.clone(),
+            },
+        )
+    }
+
+    async fn deactivate_skill(&self, session: &str, name: &str) -> Result<(), String> {
+        self.append_session_event(
+            session,
+            &SessionEvent::SkillDeactivated {
+                name: name.to_owned(),
             },
         )
     }
@@ -601,6 +944,124 @@ mod tests {
         assert_eq!(acquired.owner, "w1");
     }
 
+    #[tokio::test]
+    async fn compaction_keeps_user_and_recent_steps_in_model_view() {
+        let dir = root("compact");
+        let store = JsonlStore::open(&dir).unwrap();
+        store.seed("t1", "s1", "original").unwrap();
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "a".to_owned(),
+            args: json!({}),
+            invalid: None,
+        };
+        store
+            .freeze(
+                "t1",
+                0,
+                &ModelResponse {
+                    text: String::new(),
+                    reasoning: None,
+                    thinking: Vec::new(),
+                    tool_calls: vec![call],
+                    stop_reason: None,
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "t1",
+                0,
+                &[Observation {
+                    call_id: "c1".to_owned(),
+                    outcome: Outcome::Ok(json!(1)),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(store.advance("t1", 0, 1).await.unwrap());
+        store
+            .compact("t1", 1, 1, "summary text", 42, None)
+            .await
+            .unwrap();
+        let state = store.load("t1").await.unwrap();
+        assert_eq!(state.messages.len(), 3, "raw messages stay");
+        assert_eq!(state.step_starts, vec![1]);
+        let view = state.view_messages();
+        assert_eq!(view.len(), 2);
+        assert!(matches!(&view[0], Message::User { text, .. } if text == "original"));
+        assert!(matches!(&view[1], Message::Context(text) if text == "summary text"));
+        assert_eq!(
+            state.compaction.as_ref().map(|item| item.kept_from_step),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_log_tracks_turns_summary_and_skills() {
+        let store = JsonlStore::open(root("session")).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        store.end("t1", EndReason::Complete, "one").await.unwrap();
+        store.seed("t2", "s1", "again").unwrap();
+        store.end("t2", EndReason::Complete, "two").await.unwrap();
+        store
+            .activate_skill(
+                "s1",
+                &agent_core::ActiveSkill {
+                    name: "review".to_owned(),
+                    version: "1".to_owned(),
+                    hash: "h".to_owned(),
+                    body: "Check tests.".to_owned(),
+                    path: "skills/review/SKILL.md".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let view = store.session_view("s1").await.unwrap();
+        assert_eq!(view.turns.len(), 2);
+        assert!(view.summary.is_none());
+        assert_eq!(view.active_skills.len(), 1);
+
+        store
+            .save_session_summary("s1", "old turns", &["t1".to_owned()], 10, None)
+            .await
+            .unwrap();
+        let view = store.session_view("s1").await.unwrap();
+        assert_eq!(view.summary.as_deref(), Some("old turns"));
+        assert_eq!(view.covered_turns, vec!["t1".to_owned()]);
+        assert_eq!(view.turns.len(), 1);
+        assert_eq!(view.turns[0].turn, "t2");
+        store.deactivate_skill("s1", "review").await.unwrap();
+        let view = store.session_view("s1").await.unwrap();
+        assert!(view.active_skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn seed_parts_persists_attachments() {
+        let store = JsonlStore::open(root("parts")).unwrap();
+        store
+            .seed_parts(
+                "t1",
+                "s1",
+                "see file",
+                &[ContentPart::File {
+                    name: "a.txt".to_owned(),
+                    text: "hello".to_owned(),
+                    artifact: "artifacts/a".to_owned(),
+                }],
+            )
+            .unwrap();
+        let state = store.load("t1").await.unwrap();
+        match &state.messages[0] {
+            Message::User { text, attachments } => {
+                assert_eq!(text, "see file");
+                assert_eq!(attachments.len(), 1);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
     #[tokio::test]
     async fn path_like_ids_are_rejected() {
         let store = JsonlStore::open(root("bad-id")).unwrap();

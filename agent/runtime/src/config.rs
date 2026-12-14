@@ -5,7 +5,7 @@
 //! 日志不读取本文件，配置损坏时仍可记录。
 //! 错误文本不包含配置原文；api_key 值在错误文本中脱敏。
 
-use agent_core::{Limits, ToolAccess};
+use agent_core::{ContextLimits, Limits, ToolAccess};
 use agent_model::{
     is_thinking_level, AnthropicThinking, MaxTokensField, ModelSettings, Protocol,
     DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_THINKING_BUDGET,
@@ -207,6 +207,12 @@ pub struct Config {
     pub model: BTreeMap<String, ModelSettings>,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// 上下文预算与压缩参数。
+    #[serde(default)]
+    pub context: ContextConfig,
+    /// Skill 目录配置。
+    #[serde(default)]
+    pub skills: SkillsConfig,
     /// 按工具名覆盖访问级别；未列出的工具使用 `Tool::access()` 的声明值。
     #[serde(default)]
     pub tools: BTreeMap<String, ToolAccess>,
@@ -214,6 +220,36 @@ pub struct Config {
     home: PathBuf,
     #[serde(skip)]
     normalized: Vec<Normalized>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContextConfig {
+    pub keep_recent_tokens: u64,
+    pub session_keep_turns: usize,
+    pub memory_top_k: usize,
+    pub soft_percent: u8,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        let defaults = ContextLimits::default();
+        Self {
+            keep_recent_tokens: defaults.keep_recent_tokens,
+            session_keep_turns: defaults.session_keep_turns,
+            memory_top_k: defaults.memory_top_k,
+            soft_percent: defaults.soft_percent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SkillsConfig {
+    /// 相对 home 或绝对路径的 Skill 根目录。空时使用 `<home>/skills`。
+    pub roots: Vec<String>,
+    /// 为 true 时额外加载 `<workspace>/.hip/skills`。
+    pub trust_project: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -411,6 +447,49 @@ impl Config {
         self.limits.max_steps
     }
 
+    /// 当前模型的上下文预算与压缩参数。
+    pub fn context_limits(&self) -> ContextLimits {
+        let model = self.model();
+        let window = model.context_window;
+        let default_reserve = match Protocol::parse(&model.provider) {
+            Some(Protocol::Anthropic) => DEFAULT_ANTHROPIC_MAX_TOKENS,
+            _ => 4_096,
+        };
+        let reserve = model
+            .max_tokens
+            .unwrap_or(default_reserve)
+            .min(window.saturating_sub(1))
+            .max(1);
+        ContextLimits {
+            window_tokens: window,
+            reserve_tokens: reserve,
+            keep_recent_tokens: self
+                .context
+                .keep_recent_tokens
+                .min(window.saturating_sub(reserve).max(1)),
+            session_keep_turns: self.context.session_keep_turns,
+            memory_top_k: self.context.memory_top_k,
+            soft_percent: self.context.soft_percent,
+        }
+    }
+
+    /// Skill 根目录。配置为空时使用 `<home>/skills`；项目目录需显式信任。
+    pub fn skill_roots(&self, workspace: &Path) -> Vec<PathBuf> {
+        let mut roots = if self.skills.roots.is_empty() {
+            vec![self.home.join("skills")]
+        } else {
+            self.skills
+                .roots
+                .iter()
+                .map(|root| self.home.join(root))
+                .collect()
+        };
+        if self.skills.trust_project {
+            roots.push(workspace.join(".hip").join("skills"));
+        }
+        roots
+    }
+
     /// 与配置内容相关、与运行环境无关的告警。
     pub fn warnings(&self) -> Vec<Warning> {
         let mut warnings = Vec::new();
@@ -553,6 +632,38 @@ impl Config {
                 "delete config.toml to regenerate it with this build",
             ));
         }
+        if self.context.keep_recent_tokens == 0 || self.context.keep_recent_tokens > 1_000_000 {
+            return Err(self.error(
+                "CONFIG_LIMIT",
+                "context.keep_recent_tokens",
+                "keep_recent_tokens must be between 1 and 1000000",
+                "pick a recent-token budget",
+            ));
+        }
+        if self.context.session_keep_turns == 0 || self.context.session_keep_turns > 64 {
+            return Err(self.error(
+                "CONFIG_LIMIT",
+                "context.session_keep_turns",
+                "session_keep_turns must be between 1 and 64",
+                "pick how many recent turns stay verbatim",
+            ));
+        }
+        if self.context.memory_top_k == 0 || self.context.memory_top_k > 100 {
+            return Err(self.error(
+                "CONFIG_LIMIT",
+                "context.memory_top_k",
+                "memory_top_k must be between 1 and 100",
+                "pick how many memory records to inject",
+            ));
+        }
+        if self.context.soft_percent == 0 || self.context.soft_percent > 100 {
+            return Err(self.error(
+                "CONFIG_LIMIT",
+                "context.soft_percent",
+                "soft_percent must be between 1 and 100",
+                "pick a soft threshold percent",
+            ));
+        }
         if self.agent.model.is_empty() {
             return Err(self.error(
                 "CONFIG_FIELD",
@@ -615,6 +726,24 @@ impl Config {
                     "set the provider model id",
                 ));
             }
+            if model.context_window == 0 || model.context_window > 100_000_000 {
+                return Err(self.error(
+                    "CONFIG_LIMIT",
+                    &format!("model.{name}.context_window"),
+                    "context_window must be between 1 and 100000000",
+                    "set the model context window in tokens",
+                ));
+            }
+            for modality in &model.input {
+                if !matches!(modality.as_str(), "text" | "image" | "audio") {
+                    return Err(self.error(
+                        "CONFIG_FIELD",
+                        &format!("model.{name}.input"),
+                        format!("input modality {modality:?} is not supported"),
+                        "use text, image, or audio",
+                    ));
+                }
+            }
             if model.timeout_s == 0 || model.timeout_s > MAX_MODEL_TIMEOUT_S {
                 return Err(self.error(
                     "CONFIG_LIMIT",
@@ -656,6 +785,17 @@ impl Config {
                         &format!("model.{name}.max_tokens"),
                         format!("max_tokens must be between 1 and {MAX_MODEL_MAX_TOKENS}"),
                         "pick an output token limit",
+                    ));
+                }
+                if max_tokens >= model.context_window {
+                    return Err(self.error(
+                        "CONFIG_LIMIT",
+                        &format!("model.{name}.max_tokens"),
+                        format!(
+                            "max_tokens {max_tokens} must be less than context_window {}",
+                            model.context_window
+                        ),
+                        "lower max_tokens or raise context_window",
                     ));
                 }
             }

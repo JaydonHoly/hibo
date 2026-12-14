@@ -169,13 +169,15 @@ fn print_show(home: &Home, loaded: &Loaded, log: &Option<PathBuf>) {
             model.max_request_body_bytes
         );
         println!(
-            "         reasoning {}, thinking {}, max tokens {}",
+            "         reasoning {}, thinking {}, max tokens {}, context window {}, input {}",
             if model.reasoning { "on" } else { "off" },
             model.thinking.as_deref().unwrap_or("provider default"),
             model
                 .max_tokens
                 .map(|value| value.to_string())
-                .unwrap_or_else(|| "provider default".to_owned())
+                .unwrap_or_else(|| "provider default".to_owned()),
+            model.context_window,
+            model.input.join(",")
         );
     }
     println!(
@@ -185,6 +187,18 @@ fn print_show(home: &Home, loaded: &Loaded, log: &Option<PathBuf>) {
         config.limits.in_flight,
         config.limits.call_timeout_s,
         config.limits.batch_budget_s
+    );
+    println!(
+        "context: keep_recent_tokens {}, session_keep_turns {}, memory_top_k {}, soft_percent {}",
+        config.context.keep_recent_tokens,
+        config.context.session_keep_turns,
+        config.context.memory_top_k,
+        config.context.soft_percent
+    );
+    println!(
+        "skills:  roots {}, trust_project {}",
+        config.skills.roots.len(),
+        config.skills.trust_project
     );
     println!("normalized: {}", config.normalized().len());
     for change in config.normalized() {

@@ -45,9 +45,47 @@ pub enum ThinkingBlock {
     },
 }
 
+/// 用户消息里的非文本内容。这里保存规范化后的表示，原始文件在 artifact。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Image {
+        media_type: String,
+        data: String,
+        #[serde(default)]
+        artifact: String,
+    },
+    Audio {
+        media_type: String,
+        data: String,
+        #[serde(default)]
+        artifact: String,
+    },
+    File {
+        name: String,
+        text: String,
+        #[serde(default)]
+        artifact: String,
+    },
+    Unsupported {
+        name: String,
+        kind: String,
+        reason: String,
+        #[serde(default)]
+        artifact: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
-    User(String),
+    User {
+        text: String,
+        attachments: Vec<ContentPart>,
+    },
+    /// 由会话摘要、记忆或压缩产生的上下文块。按用户角色发送，不是系统指令。
+    Context(String),
+    /// 激活的 Skill 指令。按用户角色发送，但属于操作者指令。
+    Skill(String),
     Assistant {
         text: String,
         /// OpenAI 兼容的 `reasoning_content`。DeepSeek 在带 `tools` 的请求中要求把它回传。
@@ -113,6 +151,19 @@ pub enum EndReason {
     Truncated,
     /// 达到工具批数上限。模型收尾后终止。
     StepLimit,
+    /// 上下文压缩后仍超限。写入终止语，不再自动续跑。
+    ContextExhausted,
+}
+
+/// 最近一次上下文压缩。原始消息仍保留在事件日志里。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Compaction {
+    /// 从该 step 起保留原始消息；更早的 step 只由 `summary` 表示。
+    pub kept_from_step: u32,
+    pub summary: String,
+    pub tokens_before: u64,
+    #[serde(default)]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +171,12 @@ pub struct TurnState {
     pub session: String,
     pub step: u32,
     pub messages: Vec<Message>,
+    /// 每个已冻结 step 的 assistant 消息在 `messages` 中的起始下标。
+    pub step_starts: Vec<usize>,
+    /// 最近一次压缩。`view_messages` 用它构造模型视图。
+    pub compaction: Option<Compaction>,
+    /// 最近一次模型调用报告的 token 用量；用于校准与预算锚点。
+    pub last_usage: Option<Usage>,
     pub frozen: Option<ModelResponse>,
     pub done: Vec<Observation>,
     /// 本步已开始执行、结果未知的 `call_id`。恢复时这些调用不自动重跑。
@@ -127,6 +184,123 @@ pub struct TurnState {
     pub final_text: Option<String>,
     /// 终止原因。`None` 表示 turn 未终止。终止时 `final_text` 一定已写入。
     pub end: Option<EndReason>,
+}
+
+impl TurnState {
+    /// 模型可见的消息视图：当前用户消息、压缩摘要、保留 step 的原始消息。
+    pub fn view_messages(&self) -> Vec<Message> {
+        let Some(compaction) = &self.compaction else {
+            return self.messages.clone();
+        };
+        let Some(user) = self.messages.first() else {
+            return self.messages.clone();
+        };
+        let boundary = self
+            .step_starts
+            .get(compaction.kept_from_step as usize)
+            .copied()
+            .unwrap_or(self.messages.len())
+            .min(self.messages.len());
+        let mut view = Vec::with_capacity(self.messages.len() - boundary + 2);
+        view.push(user.clone());
+        view.push(Message::Context(compaction.summary.clone()));
+        view.extend_from_slice(&self.messages[boundary..]);
+        view
+    }
+}
+
+/// 上下文预算与压缩参数。由组合根从配置填入。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextLimits {
+    pub window_tokens: u64,
+    pub reserve_tokens: u64,
+    pub keep_recent_tokens: u64,
+    pub session_keep_turns: usize,
+    pub memory_top_k: usize,
+    pub soft_percent: u8,
+}
+
+impl Default for ContextLimits {
+    fn default() -> Self {
+        Self {
+            window_tokens: 128_000,
+            reserve_tokens: 4_096,
+            keep_recent_tokens: 20_000,
+            session_keep_turns: 4,
+            memory_top_k: 5,
+            soft_percent: 80,
+        }
+    }
+}
+
+/// 已激活的 Skill 快照。正文随激活事件保存，文件变化不影响已开始的会话。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActiveSkill {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub hash: String,
+    pub body: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionTurn {
+    pub turn: String,
+    pub messages: Vec<Message>,
+}
+
+/// 会话级上下文视图：摘要、未摘要的近期轮次、激活的 Skill。
+#[derive(Clone, Debug, Default)]
+pub struct SessionView {
+    pub summary: Option<String>,
+    pub covered_turns: Vec<String>,
+    pub turns: Vec<SessionTurn>,
+    pub active_skills: Vec<ActiveSkill>,
+}
+
+/// 一条长期记忆。`superseded_by` 非空表示被更新的事实取代。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub id: String,
+    pub scope: String,
+    pub kind: String,
+    #[serde(default)]
+    pub key: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_confidence() -> f32 {
+    1.0
+}
+
+/// 写入一条记忆的输入。`ttl_s` 为 `None` 表示不过期。
+#[derive(Clone, Debug)]
+pub struct MemoryWrite {
+    pub scope: String,
+    pub kind: String,
+    pub key: Option<String>,
+    pub text: String,
+    pub source: String,
+    pub ttl_s: Option<u64>,
+    pub tags: Vec<String>,
+    pub confidence: f32,
 }
 
 /// 一次工具调用可用的上下文。由 Turn 构造，工具只读。

@@ -1,7 +1,7 @@
 use agent_core::{
-    EndReason, ExecClass, Limits, Message, Model, ModelError, ModelErrorKind, ModelResponse,
-    Observation, Outcome, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx,
-    TurnError,
+    ActiveSkill, ContextLimits, EndReason, ExecClass, Limits, Memory, MemoryWrite, Message, Model,
+    ModelError, ModelErrorKind, ModelResponse, Observation, Outcome, Store, Tool, ToolAccess,
+    ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -281,6 +281,8 @@ fn ctx(turn: &str, session: &str) -> TurnCtx {
         max_steps: 64,
         workspace: std::env::temp_dir(),
         thinking: None,
+        context: Default::default(),
+        system_tokens: 0,
     }
 }
 
@@ -843,7 +845,7 @@ async fn a_truncated_answer_is_rewritten_within_the_limit() {
     assert!(
         matches!(
             retry.last(),
-            Some(Message::User(text)) if text.contains("output token limit")
+            Some(Message::User { text, .. }) if text.contains("output token limit")
         ),
         "the model must be told why it rewrites"
     );
@@ -928,4 +930,290 @@ async fn hidden_tools_are_invisible_to_the_model() {
         "{observation:?}"
     );
     assert_eq!(state.final_text.as_deref(), Some("done"));
+}
+
+struct Mixed {
+    queue: Mutex<VecDeque<Result<ModelResponse, ModelError>>>,
+    calls: AtomicUsize,
+    messages: Mutex<Vec<Vec<Message>>>,
+}
+
+impl Mixed {
+    fn new(queue: Vec<Result<ModelResponse, ModelError>>) -> Self {
+        Self {
+            queue: Mutex::new(queue.into()),
+            calls: AtomicUsize::new(0),
+            messages: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Model for Mixed {
+    async fn complete(
+        &self,
+        _turn_id: &str,
+        _thinking: Option<&str>,
+        messages: &[Message],
+        _tools: &[ToolSpec],
+        _cancel: &CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        self.messages.lock().unwrap().push(messages.to_vec());
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.queue.lock().unwrap().pop_front().unwrap_or_else(|| {
+            Err(ModelError::new(
+                ModelErrorKind::Protocol,
+                "no scripted response",
+            ))
+        })
+    }
+}
+
+fn small_context() -> ContextLimits {
+    ContextLimits {
+        window_tokens: 20,
+        reserve_tokens: 0,
+        keep_recent_tokens: 1,
+        session_keep_turns: 4,
+        memory_top_k: 5,
+        soft_percent: 100,
+    }
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    let path =
+        std::env::temp_dir().join(format!("agent-runtime-{tag}-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn over_budget_turn_compacts_old_steps_and_keeps_user_request() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "original request").unwrap();
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "a")]),
+        answer("SUMMARY OF STEP 0"),
+        answer("done"),
+    ]));
+    let runtime = runtime(
+        store.clone(),
+        model.clone(),
+        vec![Delayed::new("a", 1, Ok(json!(1)))],
+    );
+    let mut ctx = ctx("t1", "s1");
+    ctx.context = small_context();
+    run(&ctx, &runtime).await.unwrap();
+
+    assert_eq!(model.calls(), 3, "summary call plus two model turns");
+    let state = store.load("t1").await.unwrap();
+    let compaction = state.compaction.clone().expect("compaction recorded");
+    assert_eq!(compaction.kept_from_step, 1);
+    assert_eq!(compaction.summary, "SUMMARY OF STEP 0");
+    assert_eq!(state.messages.len(), 4, "raw messages stay in the log");
+    let view = state.view_messages();
+    assert!(
+        matches!(view.first(), Some(Message::User { text, .. }) if text == "original request"),
+        "the user request stays pinned"
+    );
+    assert!(matches!(view.get(1), Some(Message::Context(text)) if text == "SUMMARY OF STEP 0"));
+    assert_eq!(view.len(), 3, "old step is replaced by the summary");
+    assert_eq!(state.final_text.as_deref(), Some("done"));
+
+    let sent = model.last_messages();
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        Message::Context(text) if text.contains("SUMMARY OF STEP 0")
+    )));
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        Message::User { text, .. } if text == "original request"
+    )));
+}
+
+#[tokio::test]
+async fn provider_context_too_large_compacts_once_and_retries() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Mixed::new(vec![
+        Ok(batch(vec![call("c1", "a")])),
+        Err(ModelError::new(
+            ModelErrorKind::ContextTooLarge,
+            "too large",
+        )),
+        Ok(answer("SUMMARY")),
+        Ok(answer("done")),
+    ]));
+    let runtime = runtime(
+        store.clone(),
+        model.clone(),
+        vec![Delayed::new("a", 1, Ok(json!(1)))],
+    );
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::Complete));
+    assert_eq!(state.final_text.as_deref(), Some("done"));
+    assert_eq!(model.calls(), 4);
+    assert_eq!(
+        state.compaction.as_ref().map(|item| item.summary.as_str()),
+        Some("SUMMARY")
+    );
+}
+
+#[tokio::test]
+async fn second_context_too_large_ends_with_context_exhausted() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Mixed::new(vec![
+        Ok(batch(vec![call("c1", "a")])),
+        Err(ModelError::new(
+            ModelErrorKind::ContextTooLarge,
+            "too large",
+        )),
+        Ok(answer("SUMMARY")),
+        Err(ModelError::new(
+            ModelErrorKind::ContextTooLarge,
+            "still too large",
+        )),
+    ]));
+    let runtime = runtime(
+        store.clone(),
+        model.clone(),
+        vec![Delayed::new("a", 1, Ok(json!(1)))],
+    );
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::ContextExhausted));
+    assert!(
+        state
+            .final_text
+            .as_deref()
+            .is_some_and(|text| text.contains("context")),
+        "{:?}",
+        state.final_text
+    );
+    assert_eq!(model.calls(), 4, "no unbounded retry");
+}
+
+#[tokio::test]
+async fn session_summary_and_recent_turns_feed_the_next_turn() {
+    let store = fresh_store();
+    let model = Arc::new(Scripted::new(vec![
+        answer("first answer"),
+        answer("second answer"),
+        answer("SESSION SUMMARY"),
+        answer("third answer"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+
+    store.seed("t1", "s1", "first question").unwrap();
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    store.seed("t2", "s1", "second question").unwrap();
+    run(&ctx("t2", "s1"), &runtime).await.unwrap();
+    store.seed("t3", "s1", "third question").unwrap();
+    let mut third = ctx("t3", "s1");
+    third.context.session_keep_turns = 1;
+    run(&third, &runtime).await.unwrap();
+
+    assert_eq!(model.calls(), 4, "summary call plus three answers");
+    let view = store.session_view("s1").await.unwrap();
+    assert_eq!(view.summary.as_deref(), Some("SESSION SUMMARY"));
+    assert_eq!(view.covered_turns, vec!["t1".to_owned()]);
+
+    let sent = model.last_messages();
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        Message::Context(text) if text.contains("Session summary:") && text.contains("SESSION SUMMARY")
+    )));
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        Message::User { text, .. } if text == "second question"
+    )));
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        Message::User { text, .. } if text == "third question"
+    )));
+}
+
+#[tokio::test]
+async fn memory_and_active_skills_are_injected_into_context() {
+    let store = fresh_store();
+    let memory = Arc::new(agent_memory::JsonlMemory::open(temp_dir("memory")).unwrap());
+    memory
+        .remember(MemoryWrite {
+            scope: "user".to_owned(),
+            kind: "fact".to_owned(),
+            key: Some("package_manager".to_owned()),
+            text: "the project uses pnpm".to_owned(),
+            source: "test".to_owned(),
+            ttl_s: None,
+            tags: Vec::new(),
+            confidence: 1.0,
+        })
+        .await
+        .unwrap();
+    let skill_root = temp_dir("skills");
+    let skill_dir = skill_root.join("review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review code changes\nversion: 1\n---\nCheck tests before review.",
+    )
+    .unwrap();
+    let skills = Arc::new(agent_skills::Skills::load_roots(&[skill_root]).unwrap());
+    let model = Arc::new(Scripted::new(vec![answer("done"), answer("done again")]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new())
+        .with_memory(memory.clone())
+        .with_skills(skills);
+
+    store
+        .seed("t1", "s1", "which package manager does the project use?")
+        .unwrap();
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    let sent = model.last_messages();
+    let context_text = sent
+        .iter()
+        .filter_map(|message| match message {
+            Message::Context(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(context_text.contains("Available skills"));
+    assert!(context_text.contains("review"));
+    assert!(context_text.contains("Retrieved memory"));
+    assert!(context_text.contains("the project uses pnpm"));
+
+    store
+        .activate_skill(
+            "s1",
+            &ActiveSkill {
+                name: "review".to_owned(),
+                version: "1".to_owned(),
+                hash: "h".to_owned(),
+                body: "Check tests before review.".to_owned(),
+                path: "skills/review/SKILL.md".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    store.seed("t2", "s1", "please review this change").unwrap();
+    run(&ctx("t2", "s1"), &runtime).await.unwrap();
+    let sent = model.last_messages();
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        Message::Skill(text) if text.contains("version 1")
+            && text.contains("hash h")
+            && text.contains("skills/review/SKILL.md")
+            && text.contains("Check tests before review.")
+    )));
 }

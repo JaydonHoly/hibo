@@ -933,6 +933,7 @@ api_key = "sk-x"
 reasoning = true
 thinking = "high"
 max_tokens = 384000
+context_window = 1000000
 
 [model.m.compat]
 requires_reasoning_content = true
@@ -1313,4 +1314,82 @@ missing_tool = "off"
         .err()
         .expect("unknown tool name must fail");
     assert!(error.to_string().contains("missing_tool"), "{error}");
+}
+
+#[test]
+fn context_skills_and_model_input_are_parsed() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+context_window = 64000
+input = ["text", "image"]
+max_tokens = 4096
+
+[context]
+keep_recent_tokens = 8000
+session_keep_turns = 2
+memory_top_k = 3
+soft_percent = 70
+
+[skills]
+roots = ["skills"]
+trust_project = true
+"#,
+        "context",
+    )
+    .unwrap();
+    let limits = config.context_limits();
+    assert_eq!(limits.window_tokens, 64000);
+    assert_eq!(limits.reserve_tokens, 4096);
+    assert_eq!(limits.keep_recent_tokens, 8000);
+    assert_eq!(limits.session_keep_turns, 2);
+    assert_eq!(limits.memory_top_k, 3);
+    assert_eq!(limits.soft_percent, 70);
+    assert_eq!(config.model().input, vec!["text", "image"]);
+    let roots = config.skill_roots(std::path::Path::new("/workspace"));
+    assert_eq!(roots.len(), 2);
+    assert!(roots[1].ends_with("workspace/.hip/skills"));
+}
+
+#[test]
+fn unknown_input_modality_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+input = ["video"]
+"#,
+        "bad-input",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("model.m.input"));
+}
+
+#[test]
+fn bad_context_threshold_is_rejected() {
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[context]
+soft_percent = 0
+"#,
+        "bad-soft",
+    )
+    .unwrap_err();
+    assert_eq!(error.field(), Some("context.soft_percent"));
 }
