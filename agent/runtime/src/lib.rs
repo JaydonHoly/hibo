@@ -22,6 +22,16 @@ pub fn build_model(config: &Config) -> Result<agent_model::Client, ModelError> {
     agent_model::Client::new(config.model().clone(), config.system_prompt())
 }
 
+/// 按配置组装标准工具箱。`[tools]` 覆盖在组装时生效；未知工具名报错。
+pub fn build_tools(config: &Config) -> std::io::Result<agent_tools::StandardTools> {
+    agent_tools::standard_with_tools(
+        &config.data_root(),
+        agent_tools::JobLimits::default(),
+        Vec::new(),
+        &config.tools,
+    )
+}
+
 pub struct Runtime {
     deps: Deps,
 }

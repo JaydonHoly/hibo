@@ -255,7 +255,8 @@ impl std::fmt::Display for ToolError {
 impl std::error::Error for ToolError {}
 
 /// 工具对模型开放的程度。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolAccess {
     /// 模型可见可调用；其他调用方也可调用。默认。
     Model,

@@ -2,6 +2,7 @@ use agent_model::ThinkingFormat;
 use agent_runtime::config::{
     resolve_home, Config, ConfigError, CONFIG_FILE, EXAMPLE, MAX_CONFIG_BYTES,
 };
+use agent_runtime::ToolAccess;
 use std::fs;
 use std::path::PathBuf;
 
@@ -1240,4 +1241,76 @@ model = "m"
     assert_eq!(error.field(), Some("model.m.provider"));
     assert!(error.message().contains("openai-compatible"), "{error}");
     assert!(error.fix().unwrap().contains("anthropic"), "{error}");
+}
+
+#[test]
+fn tool_access_overrides_parse_and_apply() {
+    let config = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[tools]
+shell = "off"
+job_output = "hidden"
+read_file = "model"
+"#,
+        "tool-access",
+    )
+    .unwrap();
+    assert_eq!(config.tools.get("shell"), Some(&ToolAccess::Off));
+    assert_eq!(config.tools.get("job_output"), Some(&ToolAccess::Hidden));
+    assert_eq!(config.tools.get("read_file"), Some(&ToolAccess::Model));
+
+    let tools = agent_runtime::build_tools(&config).unwrap();
+    let names: Vec<String> = tools
+        .toolbox
+        .specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert!(!names.contains(&"shell".to_owned()));
+    assert!(!names.contains(&"job_output".to_owned()));
+    assert!(names.contains(&"read_file".to_owned()));
+
+    let error = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[tools]
+shell = "gone"
+"#,
+        "tool-access-bad",
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_PARSE");
+
+    let unknown = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[tools]
+missing_tool = "off"
+"#,
+        "tool-access-unknown",
+    )
+    .unwrap();
+    let error = agent_runtime::build_tools(&unknown)
+        .err()
+        .expect("unknown tool name must fail");
+    assert!(error.to_string().contains("missing_tool"), "{error}");
 }

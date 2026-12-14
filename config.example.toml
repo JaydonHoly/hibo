@@ -105,3 +105,12 @@ call_timeout_s = 120
 batch_budget_s = 600
 # 一个 turn 最多执行的工具批数。达到上限后 turn 终止。
 max_steps = 128
+
+# [tools]
+# 按工具名覆盖访问级别，缺省用工具自己的声明（内置工具都是 model）。
+# model  = 模型可见可用，其他调用方也可用
+# hidden = 模型看不到、调不到，其他调用方可用
+# off    = 模型和其他调用方都不可用
+# 名字必须是已注册工具，未知名字启动失败。
+# shell = "off"
+# job_output = "hidden"

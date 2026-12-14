@@ -5,7 +5,7 @@
 //! 日志不读取本文件，配置损坏时仍可记录。
 //! 错误文本不包含配置原文；api_key 值在错误文本中脱敏。
 
-use agent_core::Limits;
+use agent_core::{Limits, ToolAccess};
 use agent_model::{
     is_thinking_level, AnthropicThinking, MaxTokensField, ModelSettings, Protocol,
     DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_THINKING_BUDGET,
@@ -207,6 +207,9 @@ pub struct Config {
     pub model: BTreeMap<String, ModelSettings>,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// 按工具名覆盖访问级别；未列出的工具使用 `Tool::access()` 的声明值。
+    #[serde(default)]
+    pub tools: BTreeMap<String, ToolAccess>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]

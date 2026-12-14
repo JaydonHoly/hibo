@@ -61,12 +61,14 @@
 | `limits.call_timeout_s` | 整数 | `120` | `1..=3600`；单次工具调用上限 |
 | `limits.batch_budget_s` | 整数 | `600` | `1..=86400`；单批工具执行的墙钟上限 |
 | `limits.max_steps` | 整数 | `128` | `1..=10000`；一个 turn 最多执行的工具批数 |
+| `tools.<name>` | 字符串 | 工具声明值 | `model`/`hidden`/`off`；按工具名覆盖访问级别；名字必须是已注册工具 |
 
 约束：
 
 - `in_flight >= parallel` 且 `in_flight >= heavy`。否则类配额不可达。
 - 一个 turn 可以包含多批。`batch_budget_s` 只限制单批，不限制整个 turn。
 - `max_steps` 限制一个 turn 的工具批数。最终回答不占批数。达到上限后由模型收尾并终止：用户总能拿到一句结束语，续跑直接返回。
+- `tools.<name>` 在组装工具箱时生效。缺省用工具自己的 `access()` 声明（内置工具都是 `model`）；`hidden` 对模型隐藏但其他调用方可调用；`off` 对模型和其他调用方都不可用。未知名字使启动失败。
 - `call_total_timeout_s >= timeout_s`。相等时给 `CONFIG_RETRY_UNREACHABLE` 告警，因为首次等待可能耗尽重试预算。
 - `max_request_body_bytes` 是最后一道输入上限，不是模型 token 窗口。上下文压缩由上下文管理模块负责。
 - 一个 turn 可以包含多次模型调用。`call_total_timeout_s` 只限制单次调用，不限制整个 turn。

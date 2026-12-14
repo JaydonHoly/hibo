@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let model = agent_runtime::build_model(&config)?;
     let store = Arc::new(JsonlStore::open(config.data_root())?);
-    let tools = agent_tools::standard(&config.data_root())?;
+    let tools = agent_runtime::build_tools(&config)?;
     let id = format!(
         "live-{}-{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),

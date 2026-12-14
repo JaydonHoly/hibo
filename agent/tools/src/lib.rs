@@ -26,9 +26,9 @@ pub use shell::{JobCancel, JobOutput, Shell};
 use agent_core::{ExecClass, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -74,7 +74,7 @@ struct ToolEntry {
 
 #[derive(Default)]
 pub struct Registry {
-    tools: RwLock<HashMap<String, ToolEntry>>,
+    tools: HashMap<String, ToolEntry>,
     output: Option<OutputPolicy>,
 }
 
@@ -84,7 +84,7 @@ impl Registry {
     }
 
     /// 注册工具。名字必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。
-    /// 访问级别取 `Tool::access()` 的返回值，注册后可用 `set_access` 切换。
+    /// 访问级别取 `Tool::access()` 的返回值，组装时可用 `set_accesses` 覆盖。
     pub fn add(&mut self, tool: Arc<dyn Tool>) -> Result<&mut Self, ToolError> {
         let name = tool.name().to_owned();
         if !valid_tool_name(&name) {
@@ -92,14 +92,13 @@ impl Registry {
                 "invalid tool name {name:?}; use 1-64 characters from [A-Za-z0-9_-]"
             )));
         }
-        let tools = self.tools.get_mut().unwrap();
-        if tools.contains_key(&name) {
+        if self.tools.contains_key(&name) {
             return Err(ToolError::invalid_args(format!(
                 "duplicate tool name: {name}"
             )));
         }
         let access = tool.access();
-        tools.insert(name, ToolEntry { tool, access });
+        self.tools.insert(name, ToolEntry { tool, access });
         Ok(self)
     }
 
@@ -113,34 +112,29 @@ impl Registry {
         self
     }
 
-    /// 切换工具的访问级别。名字未注册时返回错误。
-    pub fn set_access(&self, name: &str, access: ToolAccess) -> Result<(), ToolError> {
-        let mut tools = self.tools.write().unwrap();
-        let entry = tools
-            .get_mut(name)
-            .ok_or_else(|| ToolError::not_found(format!("unknown tool: {name}")))?;
-        entry.access = access;
+    /// 在组装期覆盖访问级别。名字未注册时返回错误，且不部分生效。
+    pub fn set_accesses(
+        &mut self,
+        overrides: &BTreeMap<String, ToolAccess>,
+    ) -> Result<(), ToolError> {
+        for name in overrides.keys() {
+            if !self.tools.contains_key(name) {
+                return Err(ToolError::not_found(format!("unknown tool: {name}")));
+            }
+        }
+        for (name, access) in overrides {
+            self.tools.get_mut(name).expect("validated above").access = *access;
+        }
         Ok(())
     }
 
-    /// 查询工具当前的访问级别。
-    pub fn access_of(&self, name: &str) -> Option<ToolAccess> {
-        self.tools
-            .read()
-            .unwrap()
-            .get(name)
-            .map(|entry| entry.access)
-    }
-
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let selected: Vec<Arc<dyn Tool>> = {
-            let tools = self.tools.read().unwrap();
-            tools
-                .values()
-                .filter(|entry| entry.access == ToolAccess::Model)
-                .map(|entry| entry.tool.clone())
-                .collect()
-        };
+        let selected: Vec<Arc<dyn Tool>> = self
+            .tools
+            .values()
+            .filter(|entry| entry.access == ToolAccess::Model)
+            .map(|entry| entry.tool.clone())
+            .collect();
         let mut specs: Vec<ToolSpec> = selected
             .into_iter()
             .map(|tool| ToolSpec {
@@ -163,8 +157,7 @@ impl Registry {
     }
 
     fn select(&self, name: &str, for_model: bool) -> Result<Arc<dyn Tool>, ToolError> {
-        let tools = self.tools.read().unwrap();
-        let Some(entry) = tools.get(name) else {
+        let Some(entry) = self.tools.get(name) else {
             return Err(ToolError::not_found(format!("unknown tool: {name}")));
         };
         match (for_model, entry.access) {
@@ -209,8 +202,6 @@ impl Toolbox for Registry {
     fn class_of(&self, call: &ToolCall, ctx: &ToolCtx<'_>) -> ExecClass {
         let tool = self
             .tools
-            .read()
-            .unwrap()
             .get(&call.name)
             .filter(|entry| entry.access == ToolAccess::Model)
             .map(|entry| entry.tool.clone());
@@ -253,14 +244,16 @@ pub fn standard(data_root: &Path) -> std::io::Result<StandardTools> {
 }
 
 pub fn standard_with(data_root: &Path, limits: JobLimits) -> std::io::Result<StandardTools> {
-    standard_with_tools(data_root, limits, Vec::new())
+    standard_with_tools(data_root, limits, Vec::new(), &BTreeMap::new())
 }
 
 /// 内置工具加调用方提供的工具。工具名重复或非法时拒绝。
+/// `access` 按名字覆盖访问级别；出现未注册的工具名时拒绝。
 pub fn standard_with_tools(
     data_root: &Path,
     limits: JobLimits,
     extra: Vec<Arc<dyn Tool>>,
+    access: &BTreeMap<String, ToolAccess>,
 ) -> std::io::Result<StandardTools> {
     let artifacts = Arc::new(Artifacts::new(data_root.join("artifacts"))?);
     let _ = artifacts.cleanup(ARTIFACT_TTL);
@@ -284,6 +277,7 @@ pub fn standard_with_tools(
     for tool in extra {
         registry.add(tool).map_err(io_from_tool)?;
     }
+    registry.set_accesses(access).map_err(io_from_tool)?;
 
     let cleanup = CancellationToken::new();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {

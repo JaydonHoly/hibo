@@ -114,7 +114,7 @@ flowchart LR
 
 ### 工具访问
 
-工具用 `Tool::access()` 声明对模型开放的程度，默认 `Model`。访问级别不是用户配置项，`config.toml` 不维护工具名单。
+工具用 `Tool::access()` 声明对模型开放的程度，默认 `Model`。配置 `[tools]` 可按工具名覆盖为 `model`、`hidden` 或 `off`；覆盖在组装工具箱时生效，未知名字使启动失败。
 
 | 访问级别 | 模型工具表 | 模型调用 | 非模型调用 |
 | --- | --- | --- | --- |
@@ -124,7 +124,7 @@ flowchart LR
 
 - 模型通道是 `Toolbox` 端口：`specs()` 只列 `Model`，`run()` 只执行 `Model`。两者读同一份访问级别。
 - 非模型通道是 `Registry::invoke()`：`Model` 与 `Hidden` 可调用。它不经过执行器的配额、时限与 panic 隔离；调用方提供 `ToolCtx`，并保证同一逻辑调用的 `idem_key` 唯一。
-- `Registry::set_access()` 在运行期切换访问级别，未知名字返回 `not_found`。访问级别在注册时固化；切换不持久化，重启回到声明值。
+- 访问级别在组装时确定，运行期不再变化。改配置后重启生效。
 
 ## 6. 后台 job
 
@@ -205,7 +205,7 @@ data/jobs/<id>/
 - 输出整形只在 `Registry` 上生效。自定义 `Toolbox` 实现要自己做同样的事。
 - 前台进程的 `&` 后台子进程会在调用结束时随 Job Object 关闭被杀。需要后台请用 `background: true`。
 - 没有 PTY 与交互式 stdin。需要输入的命令会读到 EOF。
-- 动态注册表未实现。组装后不能增删工具；`set_access` 可在运行期切换访问级别，重启回到声明值。
+- 动态注册表未实现。组装后不能增删工具；访问级别在组装时按配置确定。
 - job 状态事件写失败被忽略。磁盘满时该 job 会一直显示 `running`，直到下次启动对账标 `lost`。
 - Job Object 在 spawn 之后立即加入。子进程若在加入前的几毫秒内又拉起脱离进程组的守护进程，后者可能逃逸。概率低，未额外处理。
 
@@ -214,7 +214,7 @@ data/jobs/<id>/
 - `agent/core/src/executor.rs`：配额、键互斥、顺序、超时、取消、panic。
 - `agent/store/src/jsonl.rs`：attempt 回放与推进清理。
 - `agent/runtime/tests/turn.rs`：不确定恢复、shell 走完整 turn、隐藏工具对模型不可见。
-- `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页、工具访问级别与切换。
+- `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页、工具访问级别与组装期覆盖。
 - `agent/tools/tests/jobs.rs`：后台状态、幂等提交、全局与会话并发上限、取消、分页、对账、退出。
 - `agent/tools/src/winjob.rs`：Job Object 关闭杀树。
 

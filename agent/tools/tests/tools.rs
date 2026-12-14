@@ -6,6 +6,7 @@ use agent_core::{
 use agent_tools::{standard_with, JobLimits, Registry, StandardTools};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -381,9 +382,13 @@ impl Tool for Extra {
 #[tokio::test]
 async fn extras_are_registered_with_builtins() {
     let root = root("extras");
-    let tools =
-        agent_tools::standard_with_tools(&root, JobLimits::default(), vec![Arc::new(Extra)])
-            .unwrap();
+    let tools = agent_tools::standard_with_tools(
+        &root,
+        JobLimits::default(),
+        vec![Arc::new(Extra)],
+        &BTreeMap::new(),
+    )
+    .unwrap();
 
     let names: Vec<String> = tools
         .toolbox
@@ -453,6 +458,7 @@ async fn hidden_and_off_tools_stay_out_of_the_model_view() {
             Scoped::new("off_tool", ToolAccess::Off),
             Scoped::new("model_tool", ToolAccess::Model),
         ],
+        &BTreeMap::new(),
     )
     .unwrap();
     let work = root.join("work");
@@ -503,77 +509,65 @@ async fn hidden_and_off_tools_stay_out_of_the_model_view() {
 }
 
 #[tokio::test]
-async fn access_can_be_switched_at_runtime() {
-    let root = root("access-switch");
+async fn access_overrides_apply_at_assembly() {
+    let root = root("access-override");
+    let overrides = BTreeMap::from([
+        ("extra_echo".to_owned(), ToolAccess::Hidden),
+        ("huge_output".to_owned(), ToolAccess::Off),
+        ("promoted".to_owned(), ToolAccess::Model),
+    ]);
     let tools = agent_tools::standard_with_tools(
         &root,
         JobLimits::default(),
-        vec![Scoped::new("switch_tool", ToolAccess::Model)],
+        vec![
+            Arc::new(Extra),
+            Arc::new(Huge),
+            Scoped::new("promoted", ToolAccess::Hidden),
+        ],
+        &overrides,
     )
     .unwrap();
     let work = root.join("work");
-    let listed = || {
-        tools
-            .toolbox
-            .specs()
-            .iter()
-            .any(|spec| spec.name == "switch_tool")
-    };
 
-    assert!(listed());
-    assert!(run(&tools, &work, "c1", "switch_tool", json!({}))
-        .await
-        .is_ok());
-
-    tools
+    let names: Vec<String> = tools
         .toolbox
-        .set_access("switch_tool", ToolAccess::Off)
-        .unwrap();
+        .specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert!(!names.contains(&"extra_echo".to_owned()));
+    assert!(!names.contains(&"huge_output".to_owned()));
+    assert!(names.contains(&"promoted".to_owned()));
+    assert!(names.contains(&"read_file".to_owned()));
+
     assert_eq!(
-        tools.toolbox.access_of("switch_tool"),
-        Some(ToolAccess::Off)
-    );
-    assert!(!listed());
-    assert_eq!(
-        run(&tools, &work, "c2", "switch_tool", json!({}))
+        run(&tools, &work, "c1", "extra_echo", json!({}))
             .await
             .unwrap_err()
             .code,
         ToolErrorCode::NotFound
     );
+    let value = invoke(&tools, &work, "c2", "extra_echo", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(value["extra"], true);
     assert_eq!(
-        invoke(&tools, &work, "c3", "switch_tool", json!({}))
+        invoke(&tools, &work, "c3", "huge_output", json!({}))
             .await
             .unwrap_err()
             .code,
         ToolErrorCode::Unavailable
     );
-
-    tools
-        .toolbox
-        .set_access("switch_tool", ToolAccess::Hidden)
-        .unwrap();
-    assert!(!listed());
-    assert!(invoke(&tools, &work, "c4", "switch_tool", json!({}))
+    assert!(run(&tools, &work, "c4", "promoted", json!({}))
         .await
         .is_ok());
-
-    tools
-        .toolbox
-        .set_access("switch_tool", ToolAccess::Model)
-        .unwrap();
-    assert!(listed());
-    assert!(run(&tools, &work, "c5", "switch_tool", json!({}))
-        .await
-        .is_ok());
-
-    let missing = tools
-        .toolbox
-        .set_access("missing_tool", ToolAccess::Off)
-        .unwrap_err();
-    assert_eq!(missing.code, ToolErrorCode::NotFound);
-
     tools.shutdown().await;
+
+    let unknown = BTreeMap::from([("missing_tool".to_owned(), ToolAccess::Off)]);
+    let error = agent_tools::standard_with_tools(&root, JobLimits::default(), Vec::new(), &unknown)
+        .err()
+        .expect("unknown tool name must fail");
+    assert!(error.to_string().contains("missing_tool"), "{error}");
 }
 
 #[tokio::test]
@@ -583,6 +577,7 @@ async fn duplicate_tool_names_are_rejected() {
         &root,
         JobLimits::default(),
         vec![Arc::new(agent_tools::ReadFile)],
+        &BTreeMap::new(),
     );
     assert!(result.is_err());
     let error = result.err().unwrap();
@@ -617,8 +612,13 @@ impl Tool for Huge {
 #[tokio::test]
 async fn large_tool_output_is_spilled_to_an_artifact() {
     let root = root("spill");
-    let tools = agent_tools::standard_with_tools(&root, JobLimits::default(), vec![Arc::new(Huge)])
-        .unwrap();
+    let tools = agent_tools::standard_with_tools(
+        &root,
+        JobLimits::default(),
+        vec![Arc::new(Huge)],
+        &BTreeMap::new(),
+    )
+    .unwrap();
 
     let value = run(&tools, &root.join("work"), "c1", "huge_output", json!({}))
         .await
