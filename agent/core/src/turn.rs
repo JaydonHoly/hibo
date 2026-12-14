@@ -26,6 +26,8 @@ pub struct TurnCtx {
     pub budget: Duration,
     /// 单次工具调用上限。
     pub call_timeout: Duration,
+    /// 一个 turn 最多执行的工具批数。已冻结的批次不因上限丢弃。
+    pub max_steps: u32,
     /// 默认目录：相对路径基准与 shell 的 cwd。不是权限边界。
     pub workspace: PathBuf,
     /// 覆盖模型默认 thinking 级别；`None` 用配置默认值。
@@ -37,6 +39,8 @@ pub enum TurnError {
     Cancelled,
     Busy(String),
     Incomplete,
+    /// 已达到工具批数上限。已冻结的批次保留，提高上限后可续跑。
+    StepLimit(u32),
     Store(String),
     Model(ModelError),
 }
@@ -47,6 +51,10 @@ impl fmt::Display for TurnError {
             TurnError::Cancelled => write!(f, "turn cancelled"),
             TurnError::Busy(session) => write!(f, "session busy: {session}"),
             TurnError::Incomplete => write!(f, "batch incomplete; turn is resumable"),
+            TurnError::StepLimit(limit) => write!(
+                f,
+                "step limit reached after {limit} tool batches; raise max_steps to resume"
+            ),
             TurnError::Store(message) => write!(f, "store: {message}"),
             TurnError::Model(message) => write!(f, "model: {message}"),
         }
@@ -163,6 +171,11 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
             return Ok(());
         }
 
+        // 上限只拦下一批工具。最终回答不占批数，也不会被上限挡住。
+        if state.step >= ctx.max_steps {
+            return Err(TurnError::StepLimit(ctx.max_steps));
+        }
+
         let pending: Vec<ToolCall> = response
             .tool_calls
             .iter()
@@ -236,7 +249,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                         tools
                             .run(&call_ctx, call)
                             .await
-                            .map_err(|error| error.to_string())
+                            .map_err(describe_tool_error)
                     }
                 };
 
@@ -305,5 +318,14 @@ fn model_failure(error: ModelError) -> TurnError {
         TurnError::Cancelled
     } else {
         TurnError::Model(error)
+    }
+}
+
+/// 观察文本以稳定错误码开头。可重试的码再补一个提示，供模型决定是否原样重发。
+fn describe_tool_error(error: ToolError) -> String {
+    if error.retryable {
+        format!("{error} (retryable)")
+    } else {
+        error.to_string()
     }
 }

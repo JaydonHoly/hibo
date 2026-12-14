@@ -92,6 +92,7 @@ pub struct ToolSpec {
 pub trait Model: Send + Sync {
     /// `turn_id` 只用于诊断事件关联，不进入供应商请求体。
     /// `thinking` 覆盖模型的默认 thinking 级别；`None` 用配置默认值。
+    /// 返回的 `tool_calls` 必须带唯一 `id`：观察按 `id` 关联，重复 id 会让两个调用塌成一个。
     async fn complete(
         &self,
         turn_id: &str,

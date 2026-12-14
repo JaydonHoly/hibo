@@ -193,7 +193,9 @@ flowchart LR
   LOAD --> MODEL["Model.complete"]
   MODEL -->|供应商错误| MERR["TurnError::Model"]
   MODEL --> FREEZE["Store.freeze 冻结响应"]
-  FREEZE --> ATT["Store.attempt 登记本批调用"]
+  FREEZE --> STEP{"step >= max_steps"}
+  STEP -.->|是| LIM["TurnError::StepLimit（可恢复）"]
+  STEP -->|否| ATT["Store.attempt 登记本批调用"]
   ATT --> EXEC["Executor 批量执行"]
   EXEC --> TOOL["Toolbox.run"]
   EXEC -->|崩溃后重放| UNC["uncertain 观察，不自动重跑"]
@@ -206,6 +208,7 @@ flowchart LR
   BUSY -.-> REL
   MERR -.-> REL
   INC -.-> REL
+  LIM -.-> REL
   FIN -.-> REL
 ```
 

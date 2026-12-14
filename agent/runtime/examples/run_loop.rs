@@ -123,6 +123,7 @@ async fn main() -> Result<(), TurnError> {
         cancel: CancellationToken::new(),
         budget: Duration::from_secs(5),
         call_timeout: Duration::from_secs(2),
+        max_steps: 8,
         workspace: root.clone(),
         thinking: None,
     };

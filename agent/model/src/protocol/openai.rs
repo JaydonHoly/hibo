@@ -5,7 +5,7 @@ use crate::sse::SseEvent;
 use crate::{MaxTokensField, ModelSettings, ThinkingFormat};
 use agent_core::{Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec, Usage};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub(crate) fn body(
     settings: &ModelSettings,
@@ -269,6 +269,7 @@ impl Accumulator {
 
     fn build(&mut self) -> Result<ModelResponse, ModelError> {
         let mut tool_calls = Vec::with_capacity(self.calls.len());
+        let mut seen = HashSet::with_capacity(self.calls.len());
         for (_, call) in std::mem::take(&mut self.calls) {
             let PartialCall {
                 id,
@@ -280,6 +281,12 @@ impl Accumulator {
             }
             if id.is_empty() {
                 return Err(protocol_error("provider sent a tool call without an id"));
+            }
+            // 观察按 call_id 关联。重复 id 会让两个调用塌成一个，并把 turn 永久卡在未完成。
+            if !seen.insert(id.clone()) {
+                return Err(protocol_error(format!(
+                    "provider sent duplicate tool call id {id:?}; the results cannot be matched"
+                )));
             }
             let (args, invalid) = match parse_arguments(&arguments, &name) {
                 Ok(args) => (args, None),

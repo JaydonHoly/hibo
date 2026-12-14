@@ -79,6 +79,7 @@ flowchart TD
 - 工具参数是流式拼接的 JSON 文本。终止时解析。空文本按 `{}`。
 - 参数解析失败不终止调用。该调用保留在 `tool_calls` 里，`args` 置为 `{}`，`invalid` 写入解析错误。Turn 不执行这个调用，而是把错误写成 `Outcome::Err` 观察；下一步模型能看到问题并改正。
 - 工具调用缺 `id` 或 `name` 时返回 `Protocol`，不生成不可恢复的 `call_id`。没有 id 无法关联观察，没有 name 无法回放工具声明。
+- 同一条响应里出现重复 `id` 时返回 `Protocol`。观察按 `call_id` 关联，重复 id 会让两个调用塌成一个，turn 无法推进。
 - Anthropic 要求 `max_tokens`。配置 `max_tokens` 可覆盖，缺省 `8192`。
 - OpenAI 兼容端点按 `max_tokens` 发送输出上限；字段名由 `compat.max_tokens_field` 选择 `max_tokens` 或 `max_completion_tokens`。
 - OpenAI 兼容端点的 `delta.reasoning_content`（也接受 `delta.reasoning`）累积到 `ModelResponse.reasoning`。`compat.requires_reasoning_content = true` 时，回放 assistant 消息会写 `reasoning_content`；缺失补空串。

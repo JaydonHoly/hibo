@@ -109,7 +109,22 @@ impl Executor {
 
         let work = async {
             for (idx, call) in calls.into_iter().enumerate() {
-                let class = class_of(&call);
+                // 分类回调由外层提供。它的 panic 不能穿透执行器，否则整个 turn 与租约都会中断。
+                let class = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    class_of(&call)
+                })) {
+                    Ok(class) => class,
+                    Err(_) => {
+                        out[idx] = Some(Outcome::Err(
+                            ToolError::crash(format!(
+                                "tool call {} panicked while selecting an execution class",
+                                ids[idx]
+                            ))
+                            .to_string(),
+                        ));
+                        continue;
+                    }
+                };
                 let (permit, global) = match timeout_at(deadline, self.permit(&class)).await {
                     Ok(permits) => permits,
                     Err(_) => break,
@@ -449,6 +464,39 @@ mod tests {
             "{outcomes:?}"
         );
         assert_eq!(outcomes[1], Outcome::Ok(json!("ok")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn panicking_classifier_is_reported_as_crash() {
+        let executor = Executor::new(
+            Limits {
+                parallel: 8,
+                heavy: 2,
+                in_flight: 16,
+            },
+            Duration::from_secs(2),
+        );
+        let calls = vec![call("a", json!({})), call("b", json!({}))];
+        let outcomes = executor
+            .execute(
+                calls,
+                |call| {
+                    if call.id == "a" {
+                        panic!("boom");
+                    }
+                    ExecClass::Parallel
+                },
+                CancellationToken::new(),
+                Duration::from_secs(5),
+                |call| async move { Ok(json!(call.id)) },
+            )
+            .await;
+
+        assert!(
+            matches!(&outcomes[0], Outcome::Err(message) if message.contains("crash")),
+            "{outcomes:?}"
+        );
+        assert_eq!(outcomes[1], Outcome::Ok(json!("b")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

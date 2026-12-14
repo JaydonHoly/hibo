@@ -666,6 +666,58 @@ async fn retries_share_the_total_budget() {
 }
 
 #[tokio::test]
+async fn duplicate_tool_call_ids_are_rejected_by_openai() {
+    let stub = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n\
+         data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n\
+         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+         data: [DONE]\n\n",
+    )])
+    .await;
+
+    let client = Client::new(settings(&stub, "openai-compatible"), None).unwrap();
+    let error = client
+        .complete("t1", None, &messages(), &tools(), &CancellationToken::new())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind, ModelErrorKind::Protocol);
+    assert!(error.message.contains("duplicate tool call id"), "{error}");
+    assert_eq!(stub.requests().len(), 1, "protocol errors are not retried");
+}
+
+#[tokio::test]
+async fn duplicate_tool_call_ids_are_rejected_by_anthropic() {
+    let stub = Stub::start(vec![Reply::sse(
+        "event: message_start\n\
+         data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n\
+         event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"echo\",\"input\":{}}}\n\n\
+         event: content_block_stop\n\
+         data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+         event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"echo\",\"input\":{}}}\n\n\
+         event: content_block_stop\n\
+         data: {\"type\":\"content_block_stop\",\"index\":1}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )])
+    .await;
+
+    let client = Client::new(settings(&stub, "anthropic"), None).unwrap();
+    let error = client
+        .complete("t1", None, &messages(), &tools(), &CancellationToken::new())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind, ModelErrorKind::Protocol);
+    assert!(error.message.contains("duplicate tool call id"), "{error}");
+    assert_eq!(stub.requests().len(), 1, "protocol errors are not retried");
+}
+
+#[tokio::test]
 async fn malformed_tool_arguments_are_returned_for_feedback() {
     let bad = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n\
                data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\

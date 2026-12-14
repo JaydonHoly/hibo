@@ -437,6 +437,33 @@ in_flight = 6000
 }
 
 #[test]
+fn step_limit_has_a_default_and_a_cap() {
+    assert_eq!(minimal("steps-default").max_steps(), 128);
+
+    for value in ["0", "10001"] {
+        let error = parse(
+            &format!(
+                r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+
+[limits]
+max_steps = {value}
+"#
+            ),
+            "steps-cap",
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "CONFIG_LIMIT");
+        assert_eq!(error.field(), Some("limits.max_steps"));
+    }
+}
+
+#[test]
 fn in_flight_must_cover_the_heavy_class() {
     let error = parse(
         r#"

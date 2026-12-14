@@ -28,6 +28,7 @@ const MAX_HEAVY: usize = 1024;
 const MAX_IN_FLIGHT: usize = 65536;
 const MAX_CALL_TIMEOUT_S: u64 = 3600;
 const MAX_BATCH_BUDGET_S: u64 = 86400;
+const MAX_STEPS: u32 = 10_000;
 const MAX_MODEL_TIMEOUT_S: u64 = 3600;
 const MAX_MODEL_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MODEL_MAX_TOKENS: u64 = 1_000_000;
@@ -234,6 +235,7 @@ pub struct LimitsConfig {
     pub in_flight: usize,
     pub call_timeout_s: u64,
     pub batch_budget_s: u64,
+    pub max_steps: u32,
 }
 
 impl Default for LimitsConfig {
@@ -244,6 +246,7 @@ impl Default for LimitsConfig {
             in_flight: 512,
             call_timeout_s: 120,
             batch_budget_s: 600,
+            max_steps: 128,
         }
     }
 }
@@ -398,6 +401,11 @@ impl Config {
     /// 单批工具执行的墙钟上限。一个 turn 可以包含多批。
     pub fn batch_budget(&self) -> Duration {
         Duration::from_secs(self.limits.batch_budget_s)
+    }
+
+    /// 一个 turn 最多执行的工具批数。达到上限后停止，可续跑。
+    pub fn max_steps(&self) -> u32 {
+        self.limits.max_steps
     }
 
     /// 与配置内容相关、与运行环境无关的告警。
@@ -814,6 +822,14 @@ impl Config {
                 "limits.batch_budget_s",
                 format!("batch_budget_s must be between 1 and {MAX_BATCH_BUDGET_S}"),
                 "pick a budget in seconds",
+            ));
+        }
+        if limits.max_steps == 0 || limits.max_steps > MAX_STEPS {
+            return Err(self.error(
+                "CONFIG_LIMIT",
+                "limits.max_steps",
+                format!("max_steps must be between 1 and {MAX_STEPS}"),
+                "pick a limit on tool batches per turn",
             ));
         }
         if let Some(root) = &self.storage.root {

@@ -57,6 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cancel: CancellationToken::new(),
         budget: config.batch_budget(),
         call_timeout: config.call_timeout(),
+        max_steps: config.max_steps(),
         workspace: std::env::current_dir()?,
         thinking,
     };

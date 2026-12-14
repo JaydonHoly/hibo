@@ -225,6 +225,7 @@ fn ctx(turn: &str, session: &str) -> TurnCtx {
         cancel: CancellationToken::new(),
         budget: Duration::from_secs(5),
         call_timeout: Duration::from_secs(2),
+        max_steps: 64,
         workspace: std::env::temp_dir(),
         thinking: None,
     }
@@ -663,4 +664,75 @@ async fn lease_loss_cancels_the_turn() {
     let outcome = handle.await.unwrap();
     assert!(matches!(outcome, Err(TurnError::Busy(_))), "{outcome:?}");
     assert!(store.load("t1").await.unwrap().final_text.is_none());
+}
+
+#[tokio::test]
+async fn step_limit_stops_before_the_next_batch_and_stays_resumable() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let tool = Delayed::new("a", 1, Ok(json!(1)));
+    let tools: Vec<Arc<dyn Tool>> = vec![tool.clone()];
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "a")]),
+        batch(vec![call("c2", "a")]),
+        batch(vec![call("c3", "a")]),
+        answer("done"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), tools);
+
+    let mut limited = ctx("t1", "s1");
+    limited.max_steps = 2;
+    let error = run(&limited, &runtime).await.unwrap_err();
+    assert!(matches!(error, TurnError::StepLimit(2)), "{error:?}");
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.step, 2, "two batches completed");
+    assert!(state.final_text.is_none());
+    assert_eq!(tool.runs(), 2, "the blocked batch must not run");
+    assert!(
+        state.frozen.is_some(),
+        "the blocked batch stays frozen so a resume needs no model call"
+    );
+
+    let mut resumed = ctx("t1", "s1");
+    resumed.max_steps = 8;
+    run(&resumed, &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.final_text.as_deref(), Some("done"));
+    assert_eq!(state.step, 3);
+    assert_eq!(
+        model.calls(),
+        4,
+        "the frozen batch is replayed, not re-requested"
+    );
+    assert_eq!(tool.runs(), 3);
+}
+
+#[tokio::test]
+async fn truncated_answers_are_delivered_and_keep_the_stop_reason() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Scripted::new(vec![ModelResponse {
+        text: "half of the answer".to_owned(),
+        reasoning: None,
+        thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        stop_reason: Some("length".to_owned()),
+        usage: None,
+    }]));
+    run(&ctx("t1", "s1"), &runtime(store.clone(), model, Vec::new()))
+        .await
+        .unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.final_text.as_deref(), Some("half of the answer"));
+    let reason = state.frozen.and_then(|response| response.stop_reason);
+    assert_eq!(
+        reason.as_deref(),
+        Some("length"),
+        "the caller must be able to tell a truncated answer from a complete one"
+    );
 }

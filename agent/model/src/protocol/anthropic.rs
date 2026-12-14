@@ -8,7 +8,7 @@ use agent_core::{
     Usage,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub(crate) fn body(
     settings: &ModelSettings,
@@ -356,6 +356,7 @@ impl Accumulator {
         let mut text = String::new();
         let mut thinking = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for (_, block) in std::mem::take(&mut self.blocks) {
             match block {
                 Block::Text(chunk) => text.push_str(&chunk),
@@ -388,6 +389,12 @@ impl Accumulator {
                     }
                     if id.is_empty() {
                         return Err(protocol_error("provider sent a tool call without an id"));
+                    }
+                    // 观察按 call_id 关联。重复 id 会让两个调用塌成一个，并把 turn 永久卡在未完成。
+                    if !seen.insert(id.clone()) {
+                        return Err(protocol_error(format!(
+                            "provider sent duplicate tool call id {id:?}; the results cannot be matched"
+                        )));
                     }
                     let (args, invalid) = match parse_arguments(&arguments, &name) {
                         Ok(args) => (args, None),
