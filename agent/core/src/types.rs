@@ -109,7 +109,7 @@ pub struct Lease {
 pub enum EndReason {
     /// 最终回答完整。
     Complete,
-    /// 最终回答被输出上限截断。
+    /// 重写一次后仍被输出上限截断。
     Truncated,
     /// 达到工具批数上限。模型收尾后终止。
     StepLimit,

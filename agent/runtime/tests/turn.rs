@@ -21,6 +21,7 @@ struct Scripted {
     queue: Mutex<VecDeque<ModelResponse>>,
     calls: AtomicUsize,
     specs: Mutex<Vec<ToolSpec>>,
+    messages: Mutex<Vec<Vec<Message>>>,
 }
 
 impl Scripted {
@@ -29,6 +30,7 @@ impl Scripted {
             queue: Mutex::new(responses.into()),
             calls: AtomicUsize::new(0),
             specs: Mutex::new(Vec::new()),
+            messages: Mutex::new(Vec::new()),
         }
     }
 
@@ -39,6 +41,15 @@ impl Scripted {
     fn specs(&self) -> Vec<ToolSpec> {
         self.specs.lock().unwrap().clone()
     }
+
+    fn last_messages(&self) -> Vec<Message> {
+        self.messages
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 #[async_trait]
@@ -47,11 +58,12 @@ impl Model for Scripted {
         &self,
         _turn_id: &str,
         _thinking: Option<&str>,
-        _messages: &[Message],
+        messages: &[Message],
         tools: &[ToolSpec],
         _cancel: &CancellationToken,
     ) -> Result<ModelResponse, ModelError> {
         *self.specs.lock().unwrap() = tools.to_vec();
+        self.messages.lock().unwrap().push(messages.to_vec());
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut queue = self.queue.lock().unwrap();
         queue
@@ -213,6 +225,17 @@ fn answer(text: &str) -> ModelResponse {
         thinking: Vec::new(),
         tool_calls: Vec::new(),
         stop_reason: None,
+        usage: None,
+    }
+}
+
+fn truncated(text: &str) -> ModelResponse {
+    ModelResponse {
+        text: text.to_owned(),
+        reasoning: None,
+        thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        stop_reason: Some("length".to_owned()),
         usage: None,
     }
 }
@@ -759,18 +782,72 @@ async fn a_failed_wrap_up_still_gives_the_user_a_closing_message() {
 }
 
 #[tokio::test]
-async fn truncated_answers_are_delivered_and_marked_truncated() {
+async fn a_truncated_answer_is_rewritten_within_the_limit() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
 
-    let model = Arc::new(Scripted::new(vec![ModelResponse {
-        text: "half of the answer".to_owned(),
-        reasoning: None,
-        thinking: Vec::new(),
-        tool_calls: Vec::new(),
-        stop_reason: Some("length".to_owned()),
-        usage: None,
-    }]));
+    let model = Arc::new(Scripted::new(vec![
+        truncated("half of the ans"),
+        answer("the complete answer"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::Complete));
+    assert_eq!(
+        state.final_text.as_deref(),
+        Some("the complete answer"),
+        "the user gets the rewritten answer, not the cut one"
+    );
+    assert_eq!(model.calls(), 2);
+
+    let retry = model.last_messages();
+    assert!(
+        matches!(
+            retry.get(retry.len() - 2),
+            Some(Message::Assistant { text, .. }) if text == "half of the ans"
+        ),
+        "the model must see its own cut-off answer"
+    );
+    assert!(
+        matches!(
+            retry.last(),
+            Some(Message::User(text)) if text.contains("output token limit")
+        ),
+        "the model must be told why it rewrites"
+    );
+}
+
+#[tokio::test]
+async fn a_second_truncation_is_delivered_and_marked() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Scripted::new(vec![
+        truncated("first cut"),
+        truncated("second cut"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(
+        state.end,
+        Some(EndReason::Truncated),
+        "a rewrite is attempted once, not forever"
+    );
+    assert_eq!(state.final_text.as_deref(), Some("second cut"));
+    assert_eq!(model.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_rewrite_still_delivers_the_cut_answer() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    // 队列在重写调用时耗尽，模型端返回错误。
+    let model = Arc::new(Scripted::new(vec![truncated("half of the answer")]));
     let runtime = runtime(store.clone(), model.clone(), Vec::new());
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
 
@@ -781,8 +858,9 @@ async fn truncated_answers_are_delivered_and_marked_truncated() {
         Some(EndReason::Truncated),
         "a cut answer must not look complete"
     );
+    assert_eq!(model.calls(), 2);
 
     // 截断是终态。重入不得再次调模型，也不得反复交付同一个截断结果。
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
-    assert_eq!(model.calls(), 1, "resume must not call the model");
+    assert_eq!(model.calls(), 2, "resume must not call the model");
 }

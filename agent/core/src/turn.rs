@@ -167,6 +167,12 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                         .map_err(TurnError::Store)?;
                     return Ok(());
                 }
+                // 文字回答被截断时先让模型重写一版。冻结的是最终交付的那一版。
+                let response = if response.tool_calls.is_empty() {
+                    fit_within_limit(ctx, deps, &state.messages, response).await?
+                } else {
+                    response
+                };
                 deps.store
                     .freeze(&ctx.turn, state.step, &response)
                     .await
@@ -354,6 +360,43 @@ fn duplicate_tool_call_id(calls: &[ToolCall]) -> Option<String> {
         }
     }
     None
+}
+
+/// 被输出上限截断时的回灌说明。模型看到它才会重写一版。
+const TRUNCATED_NOTICE: &str = "Your previous answer was cut off by the output token limit. \
+Write the complete answer again so that it fits within the limit.";
+
+/// 输出被截断时，把截断原因告诉模型，让它重写一版落在上限内的回答。
+/// 只重试一次：仍被截断、回答为空或调用失败时，交付原文并保留 `truncated`。
+async fn fit_within_limit(
+    ctx: &TurnCtx,
+    deps: &Deps,
+    messages: &[Message],
+    response: ModelResponse,
+) -> Result<ModelResponse, TurnError> {
+    if end_reason(&response) != EndReason::Truncated {
+        return Ok(response);
+    }
+    let mut retry = messages.to_vec();
+    retry.push(Message::Assistant {
+        text: response.text.clone(),
+        reasoning: response.reasoning.clone(),
+        thinking: response.thinking.clone(),
+        tool_calls: Vec::new(),
+    });
+    retry.push(Message::User(TRUNCATED_NOTICE.to_owned()));
+    match deps
+        .model
+        .complete(&ctx.turn, ctx.thinking.as_deref(), &retry, &[], &ctx.cancel)
+        .await
+        .map_err(model_failure)
+    {
+        Ok(candidate) if !candidate.text.trim().is_empty() && candidate.tool_calls.is_empty() => {
+            Ok(candidate)
+        }
+        Err(TurnError::Cancelled) => Err(TurnError::Cancelled),
+        _ => Ok(response),
+    }
 }
 
 /// 到上限后由模型收尾，用户拿到的是一句完整的结束语，不是中断。
