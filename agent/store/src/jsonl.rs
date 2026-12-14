@@ -39,10 +39,10 @@ enum Event {
     Advance {
         step: u32,
     },
-    /// 终止标记。`text` 为 `None` 表示没有最终回答。终态只写一次。
+    /// 终止标记。`text` 是给用户看的结束语。终态只写一次。
     End {
         reason: EndReason,
-        text: Option<String>,
+        text: String,
     },
 }
 
@@ -121,7 +121,7 @@ impl TurnData {
             Event::End { reason, text } => {
                 if self.end.is_none() {
                     self.end = Some(reason);
-                    self.final_text = text;
+                    self.final_text = Some(text);
                 }
             }
         }
@@ -398,7 +398,7 @@ impl Store for JsonlStore {
         Ok(true)
     }
 
-    async fn end(&self, turn: &str, reason: EndReason, text: Option<&str>) -> Result<(), String> {
+    async fn end(&self, turn: &str, reason: EndReason, text: &str) -> Result<(), String> {
         let data = self.fold(turn)?;
         if data.end.is_some() {
             return Ok(());
@@ -407,7 +407,7 @@ impl Store for JsonlStore {
             turn,
             &Event::End {
                 reason,
-                text: text.map(str::to_owned),
+                text: text.to_owned(),
             },
         )
     }
@@ -487,10 +487,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(store.advance("t1", 0, 1).await.unwrap());
-            store
-                .end("t1", EndReason::Complete, Some("done"))
-                .await
-                .unwrap();
+            store.end("t1", EndReason::Complete, "done").await.unwrap();
         }
 
         let store = JsonlStore::open(&dir).unwrap();

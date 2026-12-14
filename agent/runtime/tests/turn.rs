@@ -701,6 +701,7 @@ async fn step_limit_ends_the_turn_without_leaving_work_pending() {
         batch(vec![call("c1", "a")]),
         batch(vec![call("c2", "a")]),
         batch(vec![call("c3", "a")]),
+        answer("Here is what I found so far."),
     ]));
     let runtime = runtime(store.clone(), model.clone(), tools);
 
@@ -710,8 +711,12 @@ async fn step_limit_ends_the_turn_without_leaving_work_pending() {
 
     let state = store.load("t1").await.unwrap();
     assert_eq!(state.end, Some(EndReason::StepLimit));
+    assert_eq!(
+        state.final_text.as_deref(),
+        Some("Here is what I found so far."),
+        "the model closes the turn itself; the user must not see a bare cut"
+    );
     assert_eq!(state.step, 2, "two batches completed");
-    assert!(state.final_text.is_none());
     assert_eq!(tool.runs(), 2, "the refused batch must not run");
     assert!(
         state.frozen.is_none(),
@@ -720,8 +725,37 @@ async fn step_limit_ends_the_turn_without_leaving_work_pending() {
 
     // 终止后重入必须直接返回：不调模型，也不重复同一个失败。
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
-    assert_eq!(model.calls(), 3, "resume must not call the model");
+    assert_eq!(
+        model.calls(),
+        4,
+        "three batches plus one wrap-up; a resumed terminal turn adds none"
+    );
     assert_eq!(tool.runs(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_wrap_up_still_gives_the_user_a_closing_message() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let tool = Delayed::new("a", 1, Ok(json!(1)));
+    let tools: Vec<Arc<dyn Tool>> = vec![tool.clone()];
+    // 队列在收尾调用时耗尽，模型端返回错误。
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "a")]),
+        batch(vec![call("c2", "a")]),
+        batch(vec![call("c3", "a")]),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), tools);
+
+    let mut limited = ctx("t1", "s1");
+    limited.max_steps = 2;
+    run(&limited, &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::StepLimit));
+    let text = state.final_text.expect("a stopped turn still carries text");
+    assert!(text.contains("max_steps"), "{text}");
 }
 
 #[tokio::test]

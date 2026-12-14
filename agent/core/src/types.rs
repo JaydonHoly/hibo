@@ -111,7 +111,7 @@ pub enum EndReason {
     Complete,
     /// 最终回答被输出上限截断。
     Truncated,
-    /// 达到工具批数上限，没有最终回答。
+    /// 达到工具批数上限。模型收尾后终止。
     StepLimit,
 }
 
@@ -125,7 +125,7 @@ pub struct TurnState {
     /// 本步已开始执行、结果未知的 `call_id`。恢复时这些调用不自动重跑。
     pub attempts: Vec<String>,
     pub final_text: Option<String>,
-    /// 终止原因。`None` 表示 turn 未终止。
+    /// 终止原因。`None` 表示 turn 未终止。终止时 `final_text` 一定已写入。
     pub end: Option<EndReason>,
 }
 

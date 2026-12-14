@@ -1,6 +1,6 @@
 use crate::{
-    EndReason, Executor, Model, ModelError, ModelErrorKind, ModelResponse, Observation, Outcome,
-    Store, ToolCall, ToolCtx, ToolError, Toolbox,
+    EndReason, Executor, Message, Model, ModelError, ModelErrorKind, ModelResponse, Observation,
+    Outcome, Store, ToolCall, ToolCtx, ToolError, Toolbox,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -26,7 +26,7 @@ pub struct TurnCtx {
     pub budget: Duration,
     /// 单次工具调用上限。
     pub call_timeout: Duration,
-    /// 一个 turn 最多执行的工具批数。到上限后终止；已冻结的批次仍会执行。
+    /// 一个 turn 最多执行的工具批数。到上限后由模型收尾并终止；已冻结的批次仍会执行。
     pub max_steps: u32,
     /// 默认目录：相对路径基准与 shell 的 cwd。不是权限边界。
     pub workspace: PathBuf,
@@ -160,8 +160,9 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 }
                 // 上限只拦新的工具批。已冻结的批次照常执行，文字回答直接终止。
                 if !response.tool_calls.is_empty() && state.step >= ctx.max_steps {
+                    let closing = wrap_up(ctx, deps, &state.messages).await?;
                     deps.store
-                        .end(&ctx.turn, EndReason::StepLimit, None)
+                        .end(&ctx.turn, EndReason::StepLimit, &closing)
                         .await
                         .map_err(TurnError::Store)?;
                     return Ok(());
@@ -176,7 +177,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 
         if response.tool_calls.is_empty() {
             deps.store
-                .end(&ctx.turn, end_reason(&response), Some(&response.text))
+                .end(&ctx.turn, end_reason(&response), &response.text)
                 .await
                 .map_err(TurnError::Store)?;
             return Ok(());
@@ -353,4 +354,33 @@ fn duplicate_tool_call_id(calls: &[ToolCall]) -> Option<String> {
         }
     }
     None
+}
+
+/// 到上限后由模型收尾，用户拿到的是一句完整的结束语，不是中断。
+/// 模型不给文字或供应商失败时，用系统提示说明发生了什么。
+async fn wrap_up(ctx: &TurnCtx, deps: &Deps, messages: &[Message]) -> Result<String, TurnError> {
+    let closing = deps
+        .model
+        .complete(
+            &ctx.turn,
+            ctx.thinking.as_deref(),
+            messages,
+            &[],
+            &ctx.cancel,
+        )
+        .await
+        .map_err(model_failure);
+    match closing {
+        Ok(response) if !response.text.trim().is_empty() => Ok(response.text),
+        Err(TurnError::Cancelled) => Err(TurnError::Cancelled),
+        _ => Ok(step_limit_notice(ctx.max_steps)),
+    }
+}
+
+/// 模型无法给出结束语时的兜底文案。说明发生了什么，以及怎么继续。
+fn step_limit_notice(limit: u32) -> String {
+    format!(
+        "Stopped after {limit} tool batches because limits.max_steps was reached. \
+         Raise limits.max_steps to allow more batches in one turn."
+    )
 }

@@ -201,7 +201,7 @@ pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 1. 先冻结模型响应，再执行工具。否则恢复时会重新调模型，`call_id` 变化，幂等键失效。
 2. 先写 `tool_result`，再写 `observation`，同一事务。
 3. 每个 await 点都受 turn token 约束。
-4. 调模型后、冻结前检查 `TurnCtx.max_steps`。到上限且响应要执行工具时终止 turn，不冻结。最终回答不占批数。
+4. 调模型后、冻结前检查 `TurnCtx.max_steps`。到上限且响应要执行工具时，让模型在不带工具的情况下收尾，再写 `step_limit` 终止。收尾调用失败时写系统提示，用户总能拿到一句结束语。最终回答不占批数。
 5. 终止只写一次。写入后重入直接返回，不再调模型，也不重复同一个失败。截断的回答按 `truncated` 终止并照常交付。
 
 `agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、冻结重放、调用期间续租、租约丢失取消。模型端口带 `turn_id`，只用于诊断事件关联，不进入供应商请求体。`TurnCtx.thinking` 覆盖模型默认 thinking 级别；`None` 用配置默认值。

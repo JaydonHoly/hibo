@@ -76,6 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(text), Some(EndReason::Truncated)) => {
             println!("{text}\n\n[truncated by the output limit]")
         }
+        (Some(text), Some(EndReason::StepLimit)) => {
+            println!("{text}\n\n[stopped by the step limit]")
+        }
         (Some(text), _) => println!("{text}"),
         (None, Some(end)) => eprintln!(
             "no final answer; the turn ended with {end:?} at step {}",
