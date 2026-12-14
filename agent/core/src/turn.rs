@@ -1,8 +1,8 @@
 use crate::{
-    Executor, Model, ModelError, ModelErrorKind, Observation, Outcome, Store, ToolCall, ToolCtx,
-    ToolError, Toolbox,
+    EndReason, Executor, Model, ModelError, ModelErrorKind, ModelResponse, Observation, Outcome,
+    Store, ToolCall, ToolCtx, ToolError, Toolbox,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ pub struct TurnCtx {
     pub budget: Duration,
     /// 单次工具调用上限。
     pub call_timeout: Duration,
-    /// 一个 turn 最多执行的工具批数。已冻结的批次不因上限丢弃。
+    /// 一个 turn 最多执行的工具批数。到上限后终止；已冻结的批次仍会执行。
     pub max_steps: u32,
     /// 默认目录：相对路径基准与 shell 的 cwd。不是权限边界。
     pub workspace: PathBuf,
@@ -39,8 +39,6 @@ pub enum TurnError {
     Cancelled,
     Busy(String),
     Incomplete,
-    /// 已达到工具批数上限。已冻结的批次保留，提高上限后可续跑。
-    StepLimit(u32),
     Store(String),
     Model(ModelError),
 }
@@ -51,10 +49,6 @@ impl fmt::Display for TurnError {
             TurnError::Cancelled => write!(f, "turn cancelled"),
             TurnError::Busy(session) => write!(f, "session busy: {session}"),
             TurnError::Incomplete => write!(f, "batch incomplete; turn is resumable"),
-            TurnError::StepLimit(limit) => write!(
-                f,
-                "step limit reached after {limit} tool batches; raise max_steps to resume"
-            ),
             TurnError::Store(message) => write!(f, "store: {message}"),
             TurnError::Model(message) => write!(f, "model: {message}"),
         }
@@ -64,7 +58,8 @@ impl fmt::Display for TurnError {
 impl std::error::Error for TurnError {}
 
 /// 跑完一个 turn。进入前拿会话租约，退出时释放。
-/// 前置：turn 已在 store 中存在。后置：成功表示已有最终回答，或已推进到下一可恢复点。
+/// 前置：turn 已在 store 中存在。
+/// 后置：成功表示 turn 已终止（`TurnState.end` 说明原因），或已推进到下一可恢复点。
 pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
     let lease = deps
         .store
@@ -136,7 +131,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         }
 
         let state = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
-        if state.final_text.is_some() {
+        if state.end.is_some() {
             return Ok(());
         }
 
@@ -155,6 +150,22 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                     )
                     .await
                     .map_err(model_failure)?;
+                // 观察按 call_id 关联。重复 id 无法一一对应，冻结后推进会永远失败。
+                // 协议实现已拒绝，这里拦住其他 Model 实现，避免写出无法推进的状态。
+                if let Some(id) = duplicate_tool_call_id(&response.tool_calls) {
+                    return Err(TurnError::Model(ModelError::new(
+                        ModelErrorKind::Protocol,
+                        format!("model returned duplicate tool call id {id:?}"),
+                    )));
+                }
+                // 上限只拦新的工具批。已冻结的批次照常执行，文字回答直接终止。
+                if !response.tool_calls.is_empty() && state.step >= ctx.max_steps {
+                    deps.store
+                        .end(&ctx.turn, EndReason::StepLimit, None)
+                        .await
+                        .map_err(TurnError::Store)?;
+                    return Ok(());
+                }
                 deps.store
                     .freeze(&ctx.turn, state.step, &response)
                     .await
@@ -165,15 +176,10 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 
         if response.tool_calls.is_empty() {
             deps.store
-                .finish(&ctx.turn, &response.text)
+                .end(&ctx.turn, end_reason(&response), Some(&response.text))
                 .await
                 .map_err(TurnError::Store)?;
             return Ok(());
-        }
-
-        // 上限只拦下一批工具。最终回答不占批数，也不会被上限挡住。
-        if state.step >= ctx.max_steps {
-            return Err(TurnError::StepLimit(ctx.max_steps));
         }
 
         let pending: Vec<ToolCall> = response
@@ -328,4 +334,23 @@ fn describe_tool_error(error: ToolError) -> String {
     } else {
         error.to_string()
     }
+}
+
+/// 供应商说明输出被截断时，回答不完整，但仍然交付。
+fn end_reason(response: &ModelResponse) -> EndReason {
+    match response.stop_reason.as_deref() {
+        Some("length" | "max_tokens") => EndReason::Truncated,
+        _ => EndReason::Complete,
+    }
+}
+
+/// 返回第一个重复的 `call_id`。没有重复时返回 `None`。
+fn duplicate_tool_call_id(calls: &[ToolCall]) -> Option<String> {
+    let mut seen = HashSet::with_capacity(calls.len());
+    for call in calls {
+        if !seen.insert(call.id.as_str()) {
+            return Some(call.id.clone());
+        }
+    }
+    None
 }

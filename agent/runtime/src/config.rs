@@ -403,7 +403,7 @@ impl Config {
         Duration::from_secs(self.limits.batch_budget_s)
     }
 
-    /// 一个 turn 最多执行的工具批数。达到上限后停止，可续跑。
+    /// 一个 turn 最多执行的工具批数。达到上限后 turn 终止。
     pub fn max_steps(&self) -> u32 {
         self.limits.max_steps
     }

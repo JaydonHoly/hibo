@@ -12,8 +12,8 @@ use std::time::Duration;
 pub use config::Config;
 
 pub use agent_core::{
-    ExecClass, Lease, Limits, Message, Model, ModelError, ModelResponse, Observation, Outcome,
-    Store, Tool, ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox, TurnState,
+    EndReason, ExecClass, Lease, Limits, Message, Model, ModelError, ModelResponse, Observation,
+    Outcome, Store, Tool, ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox, TurnState,
 };
 
 /// 用配置中选中的模型条目构造客户端。系统提示词为空时使用内置指令。

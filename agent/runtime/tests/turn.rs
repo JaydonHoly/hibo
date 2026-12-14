@@ -1,6 +1,6 @@
 use agent_core::{
-    ExecClass, Limits, Message, Model, ModelError, ModelErrorKind, ModelResponse, Observation,
-    Outcome, Store, Tool, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
+    EndReason, ExecClass, Limits, Message, Model, ModelError, ModelErrorKind, ModelResponse,
+    Observation, Outcome, Store, Tool, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -279,6 +279,7 @@ async fn multi_step_turn_runs_to_final_answer() {
 
     let state = store.load("t1").await.unwrap();
     assert_eq!(state.final_text.as_deref(), Some("done"));
+    assert_eq!(state.end, Some(EndReason::Complete));
     assert_eq!(
         state.step, 1,
         "one tool batch completed; the final answer is not a step"
@@ -667,7 +668,30 @@ async fn lease_loss_cancels_the_turn() {
 }
 
 #[tokio::test]
-async fn step_limit_stops_before_the_next_batch_and_stays_resumable() {
+async fn duplicate_call_ids_never_become_a_persisted_batch() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("dup", "a"), call("dup", "a")]),
+        answer("done"),
+    ]));
+    let tool = Delayed::new("a", 1, Ok(json!(1)));
+    let runtime = runtime(store.clone(), model, vec![tool]);
+
+    let error = run(&ctx("t1", "s1"), &runtime).await.unwrap_err();
+    assert!(matches!(error, TurnError::Model(_)), "{error:?}");
+
+    let state = store.load("t1").await.unwrap();
+    assert!(
+        state.frozen.is_none(),
+        "a rejected batch must not be frozen; otherwise every resume fails the same way"
+    );
+    assert!(state.end.is_none(), "the turn stays retryable");
+}
+
+#[tokio::test]
+async fn step_limit_ends_the_turn_without_leaving_work_pending() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
 
@@ -677,41 +701,31 @@ async fn step_limit_stops_before_the_next_batch_and_stays_resumable() {
         batch(vec![call("c1", "a")]),
         batch(vec![call("c2", "a")]),
         batch(vec![call("c3", "a")]),
-        answer("done"),
     ]));
     let runtime = runtime(store.clone(), model.clone(), tools);
 
     let mut limited = ctx("t1", "s1");
     limited.max_steps = 2;
-    let error = run(&limited, &runtime).await.unwrap_err();
-    assert!(matches!(error, TurnError::StepLimit(2)), "{error:?}");
+    run(&limited, &runtime).await.unwrap();
 
     let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::StepLimit));
     assert_eq!(state.step, 2, "two batches completed");
     assert!(state.final_text.is_none());
-    assert_eq!(tool.runs(), 2, "the blocked batch must not run");
+    assert_eq!(tool.runs(), 2, "the refused batch must not run");
     assert!(
-        state.frozen.is_some(),
-        "the blocked batch stays frozen so a resume needs no model call"
+        state.frozen.is_none(),
+        "a refused batch is not frozen, so nothing is left pending"
     );
 
-    let mut resumed = ctx("t1", "s1");
-    resumed.max_steps = 8;
-    run(&resumed, &runtime).await.unwrap();
-
-    let state = store.load("t1").await.unwrap();
-    assert_eq!(state.final_text.as_deref(), Some("done"));
-    assert_eq!(state.step, 3);
-    assert_eq!(
-        model.calls(),
-        4,
-        "the frozen batch is replayed, not re-requested"
-    );
-    assert_eq!(tool.runs(), 3);
+    // 终止后重入必须直接返回：不调模型，也不重复同一个失败。
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    assert_eq!(model.calls(), 3, "resume must not call the model");
+    assert_eq!(tool.runs(), 2);
 }
 
 #[tokio::test]
-async fn truncated_answers_are_delivered_and_keep_the_stop_reason() {
+async fn truncated_answers_are_delivered_and_marked_truncated() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
 
@@ -723,16 +737,18 @@ async fn truncated_answers_are_delivered_and_keep_the_stop_reason() {
         stop_reason: Some("length".to_owned()),
         usage: None,
     }]));
-    run(&ctx("t1", "s1"), &runtime(store.clone(), model, Vec::new()))
-        .await
-        .unwrap();
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
 
     let state = store.load("t1").await.unwrap();
     assert_eq!(state.final_text.as_deref(), Some("half of the answer"));
-    let reason = state.frozen.and_then(|response| response.stop_reason);
     assert_eq!(
-        reason.as_deref(),
-        Some("length"),
-        "the caller must be able to tell a truncated answer from a complete one"
+        state.end,
+        Some(EndReason::Truncated),
+        "a cut answer must not look complete"
     );
+
+    // 截断是终态。重入不得再次调模型，也不得反复交付同一个截断结果。
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    assert_eq!(model.calls(), 1, "resume must not call the model");
 }

@@ -103,5 +103,5 @@ in_flight = 512
 call_timeout_s = 120
 # 单批工具执行的墙钟上限。一个 turn 可以包含多批。
 batch_budget_s = 600
-# 一个 turn 最多执行的工具批数。达到上限后停止，提高上限可续跑。
+# 一个 turn 最多执行的工具批数。达到上限后 turn 终止。
 max_steps = 128

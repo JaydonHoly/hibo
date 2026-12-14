@@ -66,7 +66,7 @@
 
 - `in_flight >= parallel` 且 `in_flight >= heavy`。否则类配额不可达。
 - 一个 turn 可以包含多批。`batch_budget_s` 只限制单批，不限制整个 turn。
-- `max_steps` 限制一个 turn 的工具批数。最终回答不占批数。达到上限后 turn 停在已冻结的批次，提高上限可续跑。
+- `max_steps` 限制一个 turn 的工具批数。最终回答不占批数。达到上限后 turn 终止并写入终止原因，续跑直接返回。
 - `call_total_timeout_s >= timeout_s`。相等时给 `CONFIG_RETRY_UNREACHABLE` 告警，因为首次等待可能耗尽重试预算。
 - `max_request_body_bytes` 是最后一道输入上限，不是模型 token 窗口。上下文压缩由上下文管理模块负责。
 - 一个 turn 可以包含多次模型调用。`call_total_timeout_s` 只限制单次调用，不限制整个 turn。

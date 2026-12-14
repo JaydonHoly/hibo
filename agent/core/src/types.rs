@@ -103,6 +103,18 @@ pub struct Lease {
     pub owner: String,
 }
 
+/// turn 的终止原因。写入后 turn 终止：续跑直接返回，不再调模型或执行工具。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// 最终回答完整。
+    Complete,
+    /// 最终回答被输出上限截断。
+    Truncated,
+    /// 达到工具批数上限，没有最终回答。
+    StepLimit,
+}
+
 #[derive(Clone, Debug)]
 pub struct TurnState {
     pub session: String,
@@ -113,6 +125,8 @@ pub struct TurnState {
     /// 本步已开始执行、结果未知的 `call_id`。恢复时这些调用不自动重跑。
     pub attempts: Vec<String>,
     pub final_text: Option<String>,
+    /// 终止原因。`None` 表示 turn 未终止。
+    pub end: Option<EndReason>,
 }
 
 /// 一次工具调用可用的上下文。由 Turn 构造，工具只读。

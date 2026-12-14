@@ -1,7 +1,7 @@
 //! 用配置里的模型跑完一个 turn，打印最终回答。
 //! 运行：cargo run -p agent-runtime --example live_turn -- --home <dir> [--thinking high] "你好"
 
-use agent_core::{Store, TurnCtx};
+use agent_core::{EndReason, Store, TurnCtx};
 use agent_runtime::config::{prepare_home, resolve_home, Config};
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -72,9 +72,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .load(&id)
         .await
         .map_err(|error| format!("load: {error}"))?;
-    match state.final_text {
-        Some(text) => println!("{text}"),
-        None => eprintln!("no final answer; turn is resumable at step {}", state.step),
+    match (state.final_text.as_deref(), state.end) {
+        (Some(text), Some(EndReason::Truncated)) => {
+            println!("{text}\n\n[truncated by the output limit]")
+        }
+        (Some(text), _) => println!("{text}"),
+        (None, Some(end)) => eprintln!(
+            "no final answer; the turn ended with {end:?} at step {}",
+            state.step
+        ),
+        (None, None) => eprintln!(
+            "no final answer; the turn is resumable at step {}",
+            state.step
+        ),
     }
     Ok(())
 }

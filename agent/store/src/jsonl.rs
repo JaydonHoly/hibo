@@ -1,7 +1,9 @@
 //! JSONL 持久化：一个 turn 一个文件，追加事件，回放得到状态。
 //! 单写者由租约保证。每次追加后 sync_data。
 //! 事件是唯一事实来源；内存里不保存跨请求状态。
-use agent_core::{Lease, Message, ModelResponse, Observation, Outcome, Store, TurnState};
+use agent_core::{
+    EndReason, Lease, Message, ModelResponse, Observation, Outcome, Store, TurnState,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -37,8 +39,10 @@ enum Event {
     Advance {
         step: u32,
     },
-    Finish {
-        text: String,
+    /// 终止标记。`text` 为 `None` 表示没有最终回答。终态只写一次。
+    End {
+        reason: EndReason,
+        text: Option<String>,
     },
 }
 
@@ -63,6 +67,7 @@ struct TurnData {
     attempts: Vec<String>,
     done: Vec<Observation>,
     final_text: Option<String>,
+    end: Option<EndReason>,
 }
 
 impl TurnData {
@@ -113,8 +118,11 @@ impl TurnData {
                     self.done.clear();
                 }
             }
-            Event::Finish { text } => {
-                self.final_text = Some(text);
+            Event::End { reason, text } => {
+                if self.end.is_none() {
+                    self.end = Some(reason);
+                    self.final_text = text;
+                }
             }
         }
     }
@@ -314,6 +322,7 @@ impl Store for JsonlStore {
             attempts: data.attempts,
             done: data.done,
             final_text: data.final_text,
+            end: data.end,
         })
     }
 
@@ -389,15 +398,16 @@ impl Store for JsonlStore {
         Ok(true)
     }
 
-    async fn finish(&self, turn: &str, text: &str) -> Result<(), String> {
+    async fn end(&self, turn: &str, reason: EndReason, text: Option<&str>) -> Result<(), String> {
         let data = self.fold(turn)?;
-        if data.final_text.is_some() {
+        if data.end.is_some() {
             return Ok(());
         }
         self.write_event(
             turn,
-            &Event::Finish {
-                text: text.to_owned(),
+            &Event::End {
+                reason,
+                text: text.map(str::to_owned),
             },
         )
     }
@@ -427,7 +437,7 @@ fn ensure_id(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::{ThinkingBlock, ToolCall};
+    use agent_core::{EndReason, ThinkingBlock, ToolCall};
     use serde_json::json;
 
     fn root(tag: &str) -> PathBuf {
@@ -477,12 +487,16 @@ mod tests {
                 .await
                 .unwrap();
             assert!(store.advance("t1", 0, 1).await.unwrap());
-            store.finish("t1", "done").await.unwrap();
+            store
+                .end("t1", EndReason::Complete, Some("done"))
+                .await
+                .unwrap();
         }
 
         let store = JsonlStore::open(&dir).unwrap();
         let state = store.load("t1").await.unwrap();
         assert_eq!(state.final_text.as_deref(), Some("done"));
+        assert_eq!(state.end, Some(EndReason::Complete));
         assert_eq!(state.step, 1);
         assert_eq!(state.messages.len(), 3, "user, assistant, tool");
         let thinking = state

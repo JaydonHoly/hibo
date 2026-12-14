@@ -191,11 +191,12 @@ flowchart LR
   HB -->|续租失败| BUSY
   ACQ --> LOAD["Store.load 回放"]
   LOAD --> MODEL["Model.complete"]
+  LOAD -->|已终止| REL["Store.release 释放租约"]
   MODEL -->|供应商错误| MERR["TurnError::Model"]
-  MODEL --> FREEZE["Store.freeze 冻结响应"]
-  FREEZE --> STEP{"step >= max_steps"}
-  STEP -.->|是| LIM["TurnError::StepLimit（可恢复）"]
-  STEP -->|否| ATT["Store.attempt 登记本批调用"]
+  MODEL --> STEP{"要执行工具 且 step >= max_steps"}
+  STEP -.->|是| ENDS["Store.end 终止（step_limit）"]
+  STEP -->|否| FREEZE["Store.freeze 冻结响应"]
+  FREEZE --> ATT["Store.attempt 登记本批调用"]
   ATT --> EXEC["Executor 批量执行"]
   EXEC --> TOOL["Toolbox.run"]
   EXEC -->|崩溃后重放| UNC["uncertain 观察，不自动重跑"]
@@ -203,12 +204,12 @@ flowchart LR
   APPEND --> ADV["Store.advance 推进步"]
   ADV -->|批未齐| INC["TurnError::Incomplete（可恢复）"]
   ADV --> LOAD
-  MODEL -->|无 tool_calls| FIN["Store.finish 最终回答"]
-  R -.取消.-> REL["Store.release 释放租约"]
+  MODEL -->|无 tool_calls| FIN["Store.end 终止（complete / truncated）"]
+  R -.取消.-> REL
   BUSY -.-> REL
   MERR -.-> REL
   INC -.-> REL
-  LIM -.-> REL
+  ENDS -.-> REL
   FIN -.-> REL
 ```
 

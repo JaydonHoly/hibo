@@ -1,5 +1,6 @@
 use crate::{
-    ExecClass, Lease, Message, ModelResponse, Observation, ToolCall, ToolCtx, ToolError, TurnState,
+    EndReason, ExecClass, Lease, Message, ModelResponse, Observation, ToolCall, ToolCtx, ToolError,
+    TurnState,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -123,7 +124,9 @@ pub trait Store: Send + Sync {
         observations: &[Observation],
     ) -> Result<(), String>;
     async fn advance(&self, turn: &str, step: u32, expected: usize) -> Result<bool, String>;
-    async fn finish(&self, turn: &str, text: &str) -> Result<(), String>;
+    /// 写入终止标记。`text` 为 `None` 表示没有最终回答。
+    /// 后置：`end` 已写入。重复调用保留第一次的原因。
+    async fn end(&self, turn: &str, reason: EndReason, text: Option<&str>) -> Result<(), String>;
 }
 
 #[async_trait]
