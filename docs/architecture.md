@@ -220,7 +220,7 @@ flowchart LR
 | 对话记录、冻结步、完成标记 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
 | 会话租约 | `agent-store` | `Store::acquire` / `renew` / `release` |
 | 进程内并发配额与资源键 | `agent-core::Executor` | `Runtime` 持有一个实例；三类合计受 `in_flight` 约束 |
-| 工具注册表 | `agent-tools` | `Toolbox` 端口；支持运行时增删 |
+| 工具注册表与访问级别 | `agent-tools` | `Toolbox` 端口；访问级别可运行期切换，组装后不能增删 |
 | 工具 artifact、后台 job 记录 | `agent-tools` | `data/artifacts`、`data/jobs`；启动对账标 `lost` |
 | 端口实例 | `agent-runtime` | 构造 `Runtime` 后只读 |
 | 进程诊断日志 | `agent-log` | 只追加，按天轮转；不参与恢复 |

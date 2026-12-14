@@ -1,6 +1,6 @@
 use crate::{
-    EndReason, ExecClass, Lease, Message, ModelResponse, Observation, ToolCall, ToolCtx, ToolError,
-    TurnState,
+    EndReason, ExecClass, Lease, Message, ModelResponse, Observation, ToolAccess, ToolCall,
+    ToolCtx, ToolError, TurnState,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -136,17 +136,22 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     /// 参数 JSON Schema。没有参数时返回 `{"type":"object"}`。
     fn parameters(&self) -> Value;
+    /// 模型能不能看到并调用这个工具。默认 `Model`。
+    fn access(&self) -> ToolAccess {
+        ToolAccess::Model
+    }
     fn class(&self, args: &Value, ctx: &ToolCtx<'_>) -> ExecClass;
     async fn call(&self, ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, ToolError>;
 }
 
-/// 工具集合端口。Turn 循环只从这里取声明、取执行类、执行。
+/// 面向模型的工具视图。只列出并执行对模型公开的工具。
 #[async_trait]
 pub trait Toolbox: Send + Sync {
-    /// 当前可用的工具声明，按名字排序。
+    /// 模型可见的工具声明，按名字排序。
     fn specs(&self) -> Vec<ToolSpec>;
     fn class_of(&self, call: &ToolCall, ctx: &ToolCtx<'_>) -> ExecClass;
-    /// 只接受可执行的调用。`ToolCall.invalid` 为 `Some` 时调用方应先写错误观察。
+    /// 只接受模型可见的调用。模型不可见的工具按未知工具拒绝。
+    /// `ToolCall.invalid` 为 `Some` 时调用方应先写错误观察。
     async fn run(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError>;
 }
 

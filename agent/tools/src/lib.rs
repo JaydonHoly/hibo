@@ -23,12 +23,12 @@ pub use grep::Grep;
 pub use jobs::{JobLimits, JobManager, JobSpec, JobState};
 pub use shell::{JobCancel, JobOutput, Shell};
 
-use agent_core::{ExecClass, Tool, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox};
+use agent_core::{ExecClass, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -67,9 +67,14 @@ impl OutputPolicy {
     }
 }
 
+struct ToolEntry {
+    tool: Arc<dyn Tool>,
+    access: ToolAccess,
+}
+
 #[derive(Default)]
 pub struct Registry {
-    tools: HashMap<String, Arc<dyn Tool>>,
+    tools: RwLock<HashMap<String, ToolEntry>>,
     output: Option<OutputPolicy>,
 }
 
@@ -79,6 +84,7 @@ impl Registry {
     }
 
     /// 注册工具。名字必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。
+    /// 访问级别取 `Tool::access()` 的返回值，注册后可用 `set_access` 切换。
     pub fn add(&mut self, tool: Arc<dyn Tool>) -> Result<&mut Self, ToolError> {
         let name = tool.name().to_owned();
         if !valid_tool_name(&name) {
@@ -86,12 +92,14 @@ impl Registry {
                 "invalid tool name {name:?}; use 1-64 characters from [A-Za-z0-9_-]"
             )));
         }
-        if self.tools.contains_key(&name) {
+        let tools = self.tools.get_mut().unwrap();
+        if tools.contains_key(&name) {
             return Err(ToolError::invalid_args(format!(
                 "duplicate tool name: {name}"
             )));
         }
-        self.tools.insert(name, tool);
+        let access = tool.access();
+        tools.insert(name, ToolEntry { tool, access });
         Ok(self)
     }
 
@@ -105,10 +113,36 @@ impl Registry {
         self
     }
 
+    /// 切换工具的访问级别。名字未注册时返回错误。
+    pub fn set_access(&self, name: &str, access: ToolAccess) -> Result<(), ToolError> {
+        let mut tools = self.tools.write().unwrap();
+        let entry = tools
+            .get_mut(name)
+            .ok_or_else(|| ToolError::not_found(format!("unknown tool: {name}")))?;
+        entry.access = access;
+        Ok(())
+    }
+
+    /// 查询工具当前的访问级别。
+    pub fn access_of(&self, name: &str) -> Option<ToolAccess> {
+        self.tools
+            .read()
+            .unwrap()
+            .get(name)
+            .map(|entry| entry.access)
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let mut specs: Vec<ToolSpec> = self
-            .tools
-            .values()
+        let selected: Vec<Arc<dyn Tool>> = {
+            let tools = self.tools.read().unwrap();
+            tools
+                .values()
+                .filter(|entry| entry.access == ToolAccess::Model)
+                .map(|entry| entry.tool.clone())
+                .collect()
+        };
+        let mut specs: Vec<ToolSpec> = selected
+            .into_iter()
             .map(|tool| ToolSpec {
                 name: tool.name().to_owned(),
                 description: tool.description().to_owned(),
@@ -117,6 +151,44 @@ impl Registry {
             .collect();
         specs.sort_by(|left, right| left.name.cmp(&right.name));
         specs
+    }
+
+    /// 非模型调用入口。`Model` 与 `Hidden` 可调用，`Off` 返回 `unavailable`。
+    ///
+    /// 不经过执行器的配额、时限与 panic 隔离。调用方提供 `ToolCtx`，并保证
+    /// 同一逻辑调用的 `idem_key` 唯一：artifact 与后台 job 按它幂等。
+    pub async fn invoke(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError> {
+        let tool = self.select(&call.name, false)?;
+        self.execute(ctx, tool, &call.args).await
+    }
+
+    fn select(&self, name: &str, for_model: bool) -> Result<Arc<dyn Tool>, ToolError> {
+        let tools = self.tools.read().unwrap();
+        let Some(entry) = tools.get(name) else {
+            return Err(ToolError::not_found(format!("unknown tool: {name}")));
+        };
+        match (for_model, entry.access) {
+            (true, ToolAccess::Model)
+            | (false, ToolAccess::Model)
+            | (false, ToolAccess::Hidden) => Ok(entry.tool.clone()),
+            (true, _) => Err(ToolError::not_found(format!("unknown tool: {name}"))),
+            (false, ToolAccess::Off) => {
+                Err(ToolError::unavailable(format!("tool is disabled: {name}")))
+            }
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolCtx<'_>,
+        tool: Arc<dyn Tool>,
+        args: &Value,
+    ) -> Result<Value, ToolError> {
+        let value = tool.call(ctx, args).await?;
+        match &self.output {
+            Some(policy) => policy.shape(ctx, value).await,
+            None => Ok(value),
+        }
     }
 }
 
@@ -135,23 +207,22 @@ impl Toolbox for Registry {
     }
 
     fn class_of(&self, call: &ToolCall, ctx: &ToolCtx<'_>) -> ExecClass {
-        self.tools
+        let tool = self
+            .tools
+            .read()
+            .unwrap()
             .get(&call.name)
-            .map(|tool| tool.class(&call.args, ctx))
-            .unwrap_or(ExecClass::Parallel)
+            .filter(|entry| entry.access == ToolAccess::Model)
+            .map(|entry| entry.tool.clone());
+        match tool {
+            Some(tool) => tool.class(&call.args, ctx),
+            None => ExecClass::Parallel,
+        }
     }
 
     async fn run(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError> {
-        let tool = self
-            .tools
-            .get(&call.name)
-            .cloned()
-            .ok_or_else(|| ToolError::not_found(format!("unknown tool: {}", call.name)))?;
-        let value = tool.call(ctx, &call.args).await?;
-        match &self.output {
-            Some(policy) => policy.shape(ctx, value).await,
-            None => Ok(value),
-        }
+        let tool = self.select(&call.name, true)?;
+        self.execute(ctx, tool, &call.args).await
     }
 }
 

@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | Turn 循环 | 决定跑哪些调用、冻结、写观察、顺序 | 工具语义、并发、IO |
 | Executor | 配额、键互斥、时限、取消、结果归并、panic 归一 | 重试、路径策略、审批 |
-| 工具集 | 参数校验、进程采集、原子写、输出整形、幂等 | 调度、持久化、跨批决策 |
+| 工具集 | 参数校验、访问级别、进程采集、原子写、输出整形、幂等 | 调度、持久化、跨批决策 |
 | JobManager | 后台进程、状态、输出分页、对账 | 前台调用、turn 取消树 |
 | 模型 | 判断重跑、覆盖、命令风险、输出可信度 | 执行 | 
 
@@ -46,7 +46,8 @@ graph TD
 
 异常分支：
 
-- `Toolbox.run` 遇到未知工具返回 `not_found`，不进入进程层。
+- `Toolbox.run` 遇到未知工具或模型不可见的工具返回 `not_found`，不进入进程层。
+- `Registry::invoke` 遇到 `Off` 工具返回 `unavailable`。
 - `capture` 超时或取消时杀进程树，保留已产生的输出。
 - `JobManager` 并发满返回 `busy`，不创建 job 目录。
 - Windows Job Object 创建失败时降级为显式杀树，不影响前台调用。
@@ -110,6 +111,20 @@ flowchart LR
 - 工具名必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。`Registry::add` 拒绝非法名与重名。
 
 自定义工具用 `standard_with_tools` 与内置工具一起注册。所有经过 `Registry` 的工具输出都在 128 KiB 内联上限之上落 artifact；观察里只保留引用与 4 KiB 预览。上限按 JSON 序列化后的字节算，换行与反斜杠会翻倍，所以给 48 KiB 的单页留了余量。`read_file` 的单页低于该上限，避免“读文件得到一个指向刚读内容的引用”。
+
+### 工具访问
+
+工具用 `Tool::access()` 声明对模型开放的程度，默认 `Model`。访问级别不是用户配置项，`config.toml` 不维护工具名单。
+
+| 访问级别 | 模型工具表 | 模型调用 | 非模型调用 |
+| --- | --- | --- | --- |
+| `Model` | 列出 | 执行 | 可调用 |
+| `Hidden` | 不列出 | `not_found` | 可调用 |
+| `Off` | 不列出 | `not_found` | `unavailable` |
+
+- 模型通道是 `Toolbox` 端口：`specs()` 只列 `Model`，`run()` 只执行 `Model`。两者读同一份访问级别。
+- 非模型通道是 `Registry::invoke()`：`Model` 与 `Hidden` 可调用。它不经过执行器的配额、时限与 panic 隔离；调用方提供 `ToolCtx`，并保证同一逻辑调用的 `idem_key` 唯一。
+- `Registry::set_access()` 在运行期切换访问级别，未知名字返回 `not_found`。访问级别在注册时固化；切换不持久化，重启回到声明值。
 
 ## 6. 后台 job
 
@@ -177,6 +192,8 @@ data/jobs/<id>/
 | app 崩溃 | Windows Job Object 杀子进程树；POSIX 依赖正常退出，强杀可能残留 |
 | 上次进程遗留 | 启动对账标 `lost` |
 | 全局或会话并发满 | `busy`，由模型决定等待或改前台 |
+| 模型调用不可见工具 | 按未知工具返回 `not_found` 观察 |
+| 非模型调用 `Off` 工具 | 返回 `unavailable` |
 
 ## 8. 已知边界
 
@@ -188,7 +205,7 @@ data/jobs/<id>/
 - 输出整形只在 `Registry` 上生效。自定义 `Toolbox` 实现要自己做同样的事。
 - 前台进程的 `&` 后台子进程会在调用结束时随 Job Object 关闭被杀。需要后台请用 `background: true`。
 - 没有 PTY 与交互式 stdin。需要输入的命令会读到 EOF。
-- 动态注册表未实现。每步 `specs()` 已自动读取，但组装后不能增删。
+- 动态注册表未实现。组装后不能增删工具；`set_access` 可在运行期切换访问级别，重启回到声明值。
 - job 状态事件写失败被忽略。磁盘满时该 job 会一直显示 `running`，直到下次启动对账标 `lost`。
 - Job Object 在 spawn 之后立即加入。子进程若在加入前的几毫秒内又拉起脱离进程组的守护进程，后者可能逃逸。概率低，未额外处理。
 
@@ -196,8 +213,8 @@ data/jobs/<id>/
 
 - `agent/core/src/executor.rs`：配额、键互斥、顺序、超时、取消、panic。
 - `agent/store/src/jsonl.rs`：attempt 回放与推进清理。
-- `agent/runtime/tests/turn.rs`：不确定恢复、shell 走完整 turn。
-- `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页。
+- `agent/runtime/tests/turn.rs`：不确定恢复、shell 走完整 turn、隐藏工具对模型不可见。
+- `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页、工具访问级别与切换。
 - `agent/tools/tests/jobs.rs`：后台状态、幂等提交、全局与会话并发上限、取消、分页、对账、退出。
 - `agent/tools/src/winjob.rs`：Job Object 关闭杀树。
 

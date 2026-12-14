@@ -13,5 +13,5 @@ pub use ports::{resolve_path, Model, ModelError, ModelErrorKind, Store, Tool, To
 pub use turn::{run_turn, Deps, TurnCtx, TurnError};
 pub use types::{
     EndReason, ExecClass, Lease, Message, ModelResponse, Observation, Outcome, ThinkingBlock,
-    ToolCall, ToolCtx, ToolError, ToolErrorCode, TurnState, Usage,
+    ToolAccess, ToolCall, ToolCtx, ToolError, ToolErrorCode, TurnState, Usage,
 };

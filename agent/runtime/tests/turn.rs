@@ -1,6 +1,7 @@
 use agent_core::{
     EndReason, ExecClass, Limits, Message, Model, ModelError, ModelErrorKind, ModelResponse,
-    Observation, Outcome, Store, Tool, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
+    Observation, Outcome, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx,
+    TurnError,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -195,6 +196,35 @@ impl Tool for Delayed {
         self.result
             .clone()
             .map_err(|message| ToolError::io(message))
+    }
+}
+
+struct HiddenTool;
+
+#[async_trait]
+impl Tool for HiddenTool {
+    fn name(&self) -> &str {
+        "secret"
+    }
+
+    fn description(&self) -> &str {
+        "Hidden from the model."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::Hidden
+    }
+
+    fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
+        ExecClass::Parallel
+    }
+
+    async fn call(&self, _ctx: &ToolCtx<'_>, _args: &Value) -> Result<Value, ToolError> {
+        Ok(json!({ "leaked": true }))
     }
 }
 
@@ -863,4 +893,39 @@ async fn a_failed_rewrite_still_delivers_the_cut_answer() {
     // 截断是终态。重入不得再次调模型，也不得反复交付同一个截断结果。
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
     assert_eq!(model.calls(), 2, "resume must not call the model");
+}
+
+#[tokio::test]
+async fn hidden_tools_are_invisible_to_the_model() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "secret")]),
+        answer("done"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), vec![Arc::new(HiddenTool)]);
+
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let names: Vec<String> = model.specs().into_iter().map(|spec| spec.name).collect();
+    assert!(
+        !names.contains(&"secret".to_owned()),
+        "hidden tools must not reach the model: {names:?}"
+    );
+
+    let state = store.load("t1").await.unwrap();
+    let observation = state
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool { call_id, outcome } if call_id == "c1" => Some(outcome),
+            _ => None,
+        })
+        .expect("observation for c1");
+    assert!(
+        matches!(observation, Outcome::Err(message) if message.contains("not_found")),
+        "{observation:?}"
+    );
+    assert_eq!(state.final_text.as_deref(), Some("done"));
 }

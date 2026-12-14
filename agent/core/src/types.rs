@@ -237,6 +237,10 @@ impl ToolError {
         Self::new(ToolErrorCode::Crash, message)
     }
 
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ToolErrorCode::Unavailable, message)
+    }
+
     pub fn uncertain(message: impl Into<String>) -> Self {
         Self::new(ToolErrorCode::Uncertain, message)
     }
@@ -249,3 +253,14 @@ impl std::fmt::Display for ToolError {
 }
 
 impl std::error::Error for ToolError {}
+
+/// 工具对模型开放的程度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolAccess {
+    /// 模型可见可调用；其他调用方也可调用。默认。
+    Model,
+    /// 模型看不到、调不到；其他调用方仍可调用。
+    Hidden,
+    /// 关闭：模型和其他调用方都调不到。
+    Off,
+}

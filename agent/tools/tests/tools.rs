@@ -1,6 +1,8 @@
 //! 工具集集成测试：文件、搜索、前台 shell 与 artifact。
 
-use agent_core::{ExecClass, Tool, ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox};
+use agent_core::{
+    ExecClass, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox,
+};
 use agent_tools::{standard_with, JobLimits, Registry, StandardTools};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -45,6 +47,33 @@ async fn run(
         invalid: None,
     };
     tools.toolbox.run(&ctx, call).await
+}
+
+async fn invoke(
+    tools: &StandardTools,
+    workspace: &Path,
+    id: &str,
+    name: &str,
+    args: Value,
+) -> Result<Value, ToolError> {
+    let cancel = CancellationToken::new();
+    let ctx = ToolCtx {
+        turn: "t1",
+        session: "s1",
+        step: 0,
+        call_id: id,
+        workspace,
+        cancel: &cancel,
+        deadline: Instant::now() + Duration::from_secs(10),
+        call_timeout: Duration::from_secs(5),
+    };
+    let call = ToolCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        args,
+        invalid: None,
+    };
+    tools.toolbox.invoke(&ctx, call).await
 }
 
 fn harness(tag: &str) -> (PathBuf, StandardTools) {
@@ -369,6 +398,181 @@ async fn extras_are_registered_with_builtins() {
         .await
         .unwrap();
     assert_eq!(value["extra"], true);
+    tools.shutdown().await;
+}
+
+struct Scoped {
+    name: &'static str,
+    access: ToolAccess,
+}
+
+impl Scoped {
+    fn new(name: &'static str, access: ToolAccess) -> Arc<Self> {
+        Arc::new(Self { name, access })
+    }
+}
+
+#[async_trait]
+impl Tool for Scoped {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "A tool with a fixed access level."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object", "additionalProperties": false })
+    }
+
+    fn access(&self) -> ToolAccess {
+        self.access
+    }
+
+    fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
+        ExecClass::Parallel
+    }
+
+    async fn call(&self, _ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, ToolError> {
+        if args.get("big").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(Value::String("x".repeat(1024 * 1024)));
+        }
+        Ok(json!({ "tool": self.name }))
+    }
+}
+
+#[tokio::test]
+async fn hidden_and_off_tools_stay_out_of_the_model_view() {
+    let root = root("access");
+    let tools = agent_tools::standard_with_tools(
+        &root,
+        JobLimits::default(),
+        vec![
+            Scoped::new("hidden_tool", ToolAccess::Hidden),
+            Scoped::new("off_tool", ToolAccess::Off),
+            Scoped::new("model_tool", ToolAccess::Model),
+        ],
+    )
+    .unwrap();
+    let work = root.join("work");
+
+    let names: Vec<String> = tools
+        .toolbox
+        .specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert!(names.contains(&"model_tool".to_owned()));
+    assert!(!names.contains(&"hidden_tool".to_owned()));
+    assert!(!names.contains(&"off_tool".to_owned()));
+
+    // 模型通道：Hidden 与 Off 都按未知工具处理。
+    let hidden = run(&tools, &work, "c1", "hidden_tool", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(hidden.code, ToolErrorCode::NotFound);
+    let off = run(&tools, &work, "c2", "off_tool", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(off.code, ToolErrorCode::NotFound);
+
+    // 非模型通道：Hidden 可调用，Off 明确拒绝。
+    let hidden = invoke(&tools, &work, "c3", "hidden_tool", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(hidden["tool"], "hidden_tool");
+    let off = invoke(&tools, &work, "c4", "off_tool", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(off.code, ToolErrorCode::Unavailable);
+
+    // 非模型通道也能调用模型工具。
+    let model = invoke(&tools, &work, "c5", "model_tool", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(model["tool"], "model_tool");
+
+    // 两条通道共用输出整形。
+    let big = invoke(&tools, &work, "c6", "hidden_tool", json!({ "big": true }))
+        .await
+        .unwrap();
+    assert!(big["artifact"].is_string(), "{big}");
+
+    tools.shutdown().await;
+}
+
+#[tokio::test]
+async fn access_can_be_switched_at_runtime() {
+    let root = root("access-switch");
+    let tools = agent_tools::standard_with_tools(
+        &root,
+        JobLimits::default(),
+        vec![Scoped::new("switch_tool", ToolAccess::Model)],
+    )
+    .unwrap();
+    let work = root.join("work");
+    let listed = || {
+        tools
+            .toolbox
+            .specs()
+            .iter()
+            .any(|spec| spec.name == "switch_tool")
+    };
+
+    assert!(listed());
+    assert!(run(&tools, &work, "c1", "switch_tool", json!({}))
+        .await
+        .is_ok());
+
+    tools
+        .toolbox
+        .set_access("switch_tool", ToolAccess::Off)
+        .unwrap();
+    assert_eq!(
+        tools.toolbox.access_of("switch_tool"),
+        Some(ToolAccess::Off)
+    );
+    assert!(!listed());
+    assert_eq!(
+        run(&tools, &work, "c2", "switch_tool", json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        ToolErrorCode::NotFound
+    );
+    assert_eq!(
+        invoke(&tools, &work, "c3", "switch_tool", json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        ToolErrorCode::Unavailable
+    );
+
+    tools
+        .toolbox
+        .set_access("switch_tool", ToolAccess::Hidden)
+        .unwrap();
+    assert!(!listed());
+    assert!(invoke(&tools, &work, "c4", "switch_tool", json!({}))
+        .await
+        .is_ok());
+
+    tools
+        .toolbox
+        .set_access("switch_tool", ToolAccess::Model)
+        .unwrap();
+    assert!(listed());
+    assert!(run(&tools, &work, "c5", "switch_tool", json!({}))
+        .await
+        .is_ok());
+
+    let missing = tools
+        .toolbox
+        .set_access("missing_tool", ToolAccess::Off)
+        .unwrap_err();
+    assert_eq!(missing.code, ToolErrorCode::NotFound);
+
     tools.shutdown().await;
 }
 
