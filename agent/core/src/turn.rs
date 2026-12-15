@@ -38,8 +38,6 @@ pub struct TurnCtx {
     pub owner: String,
     pub cancel: CancellationToken,
     pub budget: Duration,
-    /// 单次工具调用上限。
-    pub call_timeout: Duration,
     /// 一个 turn 最多执行的工具批数。到上限后由模型收尾并终止；已冻结的批次仍会执行。
     pub max_steps: u32,
     /// 默认目录：相对路径基准与 shell 的 cwd。不是权限边界。
@@ -52,6 +50,33 @@ pub struct TurnCtx {
     pub system_prompt: String,
     /// 系统提示词的估算 token。由组合根填入。
     pub system_tokens: u64,
+}
+
+struct BatchCall {
+    turn: String,
+    session: String,
+    step: u32,
+    workspace: PathBuf,
+    lease: Lease,
+    cancel: CancellationToken,
+    deadline: Instant,
+    call_timeout: Duration,
+}
+
+impl BatchCall {
+    fn ctx<'a>(&'a self, call_id: &'a str) -> ToolCtx<'a> {
+        ToolCtx {
+            turn: &self.turn,
+            session: &self.session,
+            step: self.step,
+            call_id,
+            workspace: &self.workspace,
+            lease: &self.lease,
+            cancel: &self.cancel,
+            deadline: self.deadline,
+            call_timeout: self.call_timeout,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -261,56 +286,32 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
                     .map_err(TurnError::Store)?;
 
                 let deadline = Instant::now() + ctx.budget;
-                let call_timeout = ctx.call_timeout;
-                let step = state.step;
+                let batch = Arc::new(BatchCall {
+                    turn: ctx.turn.clone(),
+                    session: ctx.session.clone(),
+                    step: state.step,
+                    workspace: ctx.workspace.clone(),
+                    lease: lease.clone(),
+                    cancel: ctx.cancel.child_token(),
+                    deadline,
+                    call_timeout: deps.executor.call_timeout(),
+                });
 
                 let class_tools = deps.tools.clone();
-                let class_turn = ctx.turn.clone();
-                let class_session = ctx.session.clone();
-                let class_workspace = ctx.workspace.clone();
-                let class_lease = lease.clone();
-                let class_cancel = ctx.cancel.child_token();
+                let class_batch = batch.clone();
                 let class_of = move |call: &ToolCall| {
-                    let call_ctx = ToolCtx {
-                        turn: &class_turn,
-                        session: &class_session,
-                        step,
-                        call_id: &call.id,
-                        workspace: &class_workspace,
-                        lease: &class_lease,
-                        cancel: &class_cancel,
-                        deadline,
-                        call_timeout,
-                    };
+                    let call_ctx = class_batch.ctx(&call.id);
                     class_tools.class_of(call, &call_ctx)
                 };
 
                 let run_tools = deps.tools.clone();
-                let run_turn = ctx.turn.clone();
-                let run_session = ctx.session.clone();
-                let run_workspace = ctx.workspace.clone();
-                let run_lease = lease.clone();
-                let run_cancel = ctx.cancel.child_token();
+                let run_batch = batch.clone();
                 let run = move |call: ToolCall| {
                     let tools = run_tools.clone();
-                    let turn = run_turn.clone();
-                    let session = run_session.clone();
-                    let workspace = run_workspace.clone();
-                    let lease = run_lease.clone();
-                    let cancel = run_cancel.clone();
+                    let batch = run_batch.clone();
                     async move {
                         let call_id = call.id.clone();
-                        let call_ctx = ToolCtx {
-                            turn: &turn,
-                            session: &session,
-                            step,
-                            call_id: &call_id,
-                            workspace: &workspace,
-                            lease: &lease,
-                            cancel: &cancel,
-                            deadline,
-                            call_timeout,
-                        };
+                        let call_ctx = batch.ctx(&call_id);
                         tools
                             .run(&call_ctx, call)
                             .await
@@ -320,11 +321,11 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
 
                 let results = deps
                     .executor
-                    .execute(
+                    .execute_until(
+                        tokio::time::Instant::from_std(deadline),
                         runnable.clone(),
                         class_of,
-                        ctx.cancel.child_token(),
-                        ctx.budget,
+                        batch.cancel.clone(),
                         run,
                     )
                     .await;
@@ -358,7 +359,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
                     }
                 })
                 .collect();
-            cap_batch_observations(&mut observations);
+            cap_batch_observations(&state.done, &mut observations);
 
             deps.store
                 .append(lease, &ctx.turn, state.step, &observations)
@@ -395,23 +396,57 @@ fn tools_payload_bytes(specs: &[ToolSpec]) -> u64 {
 /// 单个工具批的累计观察 token 上限。超出时后续观察改为 `limit` 错误，不静默截断原文。
 const MAX_BATCH_OBSERVATION_TOKENS: u64 = 40_000;
 
-fn cap_batch_observations(observations: &mut [Observation]) {
-    let mut total = 0u64;
-    for observation in observations.iter_mut() {
-        let cost = estimate_observation(&observation.call_id, &observation.outcome);
-        if total.saturating_add(cost) > MAX_BATCH_OBSERVATION_TOKENS {
-            observation.outcome = Outcome::Err(
-                ToolError::limit(format!(
-                    "batch observation budget of {MAX_BATCH_OBSERVATION_TOKENS} tokens exceeded; \
-                     result omitted. Repeat this call in a smaller batch or page the output."
-                ))
-                .to_string(),
-            );
+fn limit_observation() -> Outcome {
+    Outcome::Err(
+        ToolError::limit(format!(
+            "batch observation budget of {MAX_BATCH_OBSERVATION_TOKENS} tokens exceeded; \
+             result omitted. Repeat this call in a smaller batch or page the output."
+        ))
+        .to_string(),
+    )
+}
+
+/// `prior` 是同批已落盘的观察。每条观察最终要么保留原文，要么替换为 limit 错误；
+/// 为剩余位置预留两者中较小的成本，超出上限时优先保留能放下的原文。
+fn cap_batch_observations(prior: &[Observation], observations: &mut [Observation]) {
+    let mut total: u64 = prior
+        .iter()
+        .map(|observation| estimate_observation(&observation.call_id, &observation.outcome))
+        .sum();
+    let limit = limit_observation();
+    let compact_limit = Outcome::Err("limit".to_owned());
+    let actual: Vec<u64> = observations
+        .iter()
+        .map(|observation| estimate_observation(&observation.call_id, &observation.outcome))
+        .collect();
+    let floors: Vec<u64> = observations
+        .iter()
+        .map(|observation| estimate_observation(&observation.call_id, &limit))
+        .collect();
+    let compact_floors: Vec<u64> = observations
+        .iter()
+        .map(|observation| estimate_observation(&observation.call_id, &compact_limit))
+        .collect();
+    let mut suffix_min = vec![0u64; observations.len() + 1];
+    for idx in (0..observations.len()).rev() {
+        let minimum = actual[idx].min(compact_floors[idx]);
+        suffix_min[idx] = suffix_min[idx + 1].saturating_add(minimum);
+    }
+    for (idx, observation) in observations.iter_mut().enumerate() {
+        let available = MAX_BATCH_OBSERVATION_TOKENS
+            .saturating_sub(total)
+            .saturating_sub(suffix_min[idx + 1]);
+        if actual[idx] <= available {
+            total = total.saturating_add(actual[idx]);
+        } else if floors[idx] <= available {
+            observation.outcome = limit.clone();
+            total = total.saturating_add(floors[idx]);
+        } else if compact_floors[idx] <= available || compact_floors[idx] < actual[idx] {
+            observation.outcome = compact_limit.clone();
+            total = total.saturating_add(compact_floors[idx]);
+        } else {
+            total = total.saturating_add(actual[idx]);
         }
-        total = total.saturating_add(estimate_observation(
-            &observation.call_id,
-            &observation.outcome,
-        ));
     }
 }
 
@@ -909,4 +944,105 @@ fn local_body_exhausted_notice() -> String {
      even after local context reduction. Start a new turn with smaller attachments, \
      or raise max_request_body_bytes in config.toml."
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn observation(call_id: &str, text_bytes: usize) -> Observation {
+        Observation {
+            call_id: call_id.to_owned(),
+            outcome: Outcome::Ok(Value::String("x".repeat(text_bytes))),
+        }
+    }
+
+    fn total(observations: &[Observation]) -> u64 {
+        observations
+            .iter()
+            .map(|observation| estimate_observation(&observation.call_id, &observation.outcome))
+            .sum()
+    }
+
+    #[test]
+    fn cap_counts_prior_done_observations() {
+        let prior = vec![observation("c0", 159_000)];
+        let mut pending = vec![observation("c1", 4_000), observation("c2", 4_000)];
+        let before = total(&prior);
+        assert!(before < MAX_BATCH_OBSERVATION_TOKENS);
+        cap_batch_observations(&prior, &mut pending);
+        assert!(
+            before + total(&pending) <= MAX_BATCH_OBSERVATION_TOKENS,
+            "prior {before} + pending {} exceeds the cap",
+            total(&pending)
+        );
+        assert!(pending.iter().all(|item| matches!(
+            &item.outcome,
+            Outcome::Err(message) if message.contains("batch observation budget")
+        )));
+    }
+
+    #[test]
+    fn replacement_limit_error_does_not_push_the_batch_over_the_cap() {
+        let mut observations = vec![observation("c0", 159_968), observation("c1", 0)];
+        let before = total(&observations[..1]);
+        assert!(before <= MAX_BATCH_OBSERVATION_TOKENS);
+        cap_batch_observations(&[], &mut observations);
+        assert!(
+            total(&observations) <= MAX_BATCH_OBSERVATION_TOKENS,
+            "capped total {} exceeds the cap",
+            total(&observations)
+        );
+        assert!(matches!(
+            &observations[0].outcome,
+            Outcome::Err(message) if message.contains("batch observation budget")
+        ));
+    }
+
+    #[test]
+    fn cap_keeps_batches_that_fit_with_many_small_observations() {
+        let mut observations: Vec<Observation> = (0..1054)
+            .map(|index| Observation {
+                call_id: format!("{index:04}"),
+                outcome: Outcome::Ok(Value::Bool(true)),
+            })
+            .collect();
+        let expected = total(&observations);
+        assert!(expected <= MAX_BATCH_OBSERVATION_TOKENS);
+        cap_batch_observations(&[], &mut observations);
+        assert_eq!(total(&observations), expected);
+        assert!(observations
+            .iter()
+            .all(|item| matches!(item.outcome, Outcome::Ok(_))));
+    }
+
+    #[test]
+    fn cap_keeps_a_large_observation_when_the_batch_still_fits() {
+        let mut observations = vec![observation("c0", 126_000)];
+        observations.extend((0..250).map(|index| Observation {
+            call_id: format!("{index:04}"),
+            outcome: Outcome::Ok(Value::Bool(true)),
+        }));
+        let expected = total(&observations);
+        assert!(expected <= MAX_BATCH_OBSERVATION_TOKENS);
+        cap_batch_observations(&[], &mut observations);
+        assert_eq!(total(&observations), expected);
+        assert!(matches!(observations[0].outcome, Outcome::Ok(_)));
+    }
+
+    #[test]
+    fn cap_uses_compact_limit_error_when_prior_leaves_little_room() {
+        let prior = vec![observation("c0", 159_940)];
+        let mut pending = vec![observation("c1", 10_000)];
+        let before = total(&prior);
+        assert!(before <= MAX_BATCH_OBSERVATION_TOKENS);
+        cap_batch_observations(&prior, &mut pending);
+        assert!(
+            before + total(&pending) <= MAX_BATCH_OBSERVATION_TOKENS,
+            "prior {before} + pending {} exceeds the cap",
+            total(&pending)
+        );
+        assert!(matches!(&pending[0].outcome, Outcome::Err(message) if message == "limit"));
+    }
 }

@@ -77,7 +77,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         owner: "live".to_owned(),
         cancel: CancellationToken::new(),
         budget: config.batch_budget(),
-        call_timeout: config.call_timeout(),
         max_steps: config.max_steps(),
         workspace,
         thinking,

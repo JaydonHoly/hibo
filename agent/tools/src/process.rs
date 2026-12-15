@@ -76,18 +76,6 @@ pub async fn capture(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> std::io::Result<Capture> {
-    let file = tokio::fs::File::create(log).await?;
-    let writer = Arc::new(Mutex::new(LogWriter::new(file, limit)));
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("child stdout is not piped"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("child stderr is not piped"))?;
-
     let pid = child.id();
     #[cfg(windows)]
     let job = match crate::winjob::JobObject::new() {
@@ -100,6 +88,18 @@ pub async fn capture(
         #[cfg(windows)]
         job,
     };
+
+    let file = tokio::fs::File::create(log).await?;
+    let writer = Arc::new(Mutex::new(LogWriter::new(file, limit)));
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stdout is not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stderr is not piped"))?;
 
     let out_task = tokio::spawn(pump(stdout, writer.clone()));
     let err_task = tokio::spawn(pump(stderr, writer.clone()));
@@ -279,16 +279,30 @@ impl KillGuard {
             self.armed = false;
             return true;
         }
-        self.armed = false;
         false
     }
 }
 
 impl Drop for KillGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.kill();
+        if !self.armed {
+            return;
         }
+        #[cfg(windows)]
+        if self.job.is_none() {
+            // Windows 没有信号，Job Object 不可用时用 taskkill 同步兜底。
+            if let Some(pid) = self.pid {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            self.armed = false;
+            return;
+        }
+        let _ = self.kill();
     }
 }
 
@@ -302,6 +316,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[cfg(windows)]
+    fn process_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let wait = WaitForSingleObject(handle, 0);
+            CloseHandle(handle);
+            wait == WAIT_TIMEOUT
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
     }
 
     #[tokio::test]
@@ -355,5 +390,37 @@ mod tests {
 
         assert_eq!(capture.status, CaptureStatus::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn capture_setup_failure_kills_the_spawned_child() {
+        let root = dir("setup-failure");
+        let blocked_log = root.join("blocked-log");
+        std::fs::create_dir_all(&blocked_log).unwrap();
+        let command = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let (program, args) = shell_argv(command);
+        let child = spawn(&program, &args, &root).unwrap();
+        let pid = child.id().unwrap();
+        let error = capture(
+            child,
+            &blocked_log,
+            1024,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(error.is_err());
+
+        for _ in 0..20 {
+            if !process_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("capture setup failure left child process {pid} running");
     }
 }

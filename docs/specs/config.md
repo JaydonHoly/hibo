@@ -60,7 +60,7 @@
 | `limits.parallel` | 整数 | `32` | `1..=4096`；每类并行上限 |
 | `limits.heavy` | 整数 | `4` | `1..=1024`；重任务上限 |
 | `limits.in_flight` | 整数 | `512` | `1..=65536`；三类合计的全局上限 |
-| `limits.call_timeout_s` | 整数 | `120` | `1..=3600`；单次工具调用上限 |
+| `limits.call_timeout_s` | 整数 | `120` | `1..=3600`；工具自限时上限；执行器硬上限另加固定清理宽限（见 [tools.md](../design/tools.md)） |
 | `limits.batch_budget_s` | 整数 | `600` | `1..=86400`；单批工具执行的墙钟上限 |
 | `limits.max_steps` | 整数 | `128` | `1..=10000`；一个 turn 最多执行的工具批数 |
 | `context.keep_recent_tokens` | 整数 | `20000` | `1..=1000000`；压缩时至少保留的近期 token |

@@ -119,7 +119,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// 组装运行所需端口。`call_timeout` 是单次工具调用的基础超时。
+    /// 组装运行所需端口。`call_timeout` 是单次工具调用的自限时，执行器持有唯一一份。
     pub fn new(
         store: Arc<dyn Store>,
         model: Arc<dyn Model>,
@@ -271,7 +271,6 @@ model = "m"
                 owner: "test".to_owned(),
                 cancel: CancellationToken::new(),
                 budget: Duration::from_secs(2),
-                call_timeout: Duration::from_secs(1),
                 max_steps,
                 workspace: root.to_path_buf(),
                 thinking: None,

@@ -270,7 +270,6 @@ fn ctx(turn: &str, session: &str) -> TurnCtx {
         owner: "worker-1".to_owned(),
         cancel: CancellationToken::new(),
         budget: Duration::from_secs(5),
-        call_timeout: Duration::from_secs(2),
         max_steps: 64,
         workspace: std::env::temp_dir(),
         thinking: None,
@@ -569,6 +568,67 @@ async fn shell_tool_runs_through_the_turn() {
 }
 
 #[tokio::test]
+async fn shell_timeout_through_turn_returns_partial_output() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let root = std::env::temp_dir().join(format!(
+        "agent-runtime-shell-timeout-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("work")).unwrap();
+    let tools = agent_tools::standard(&root.join("data")).unwrap();
+
+    let command = if cfg!(windows) {
+        "echo hello-timeout & ping -n 30 127.0.0.1"
+    } else {
+        "echo hello-timeout; sleep 30"
+    };
+    let mut shell_call = call("c1", "shell");
+    shell_call.args = json!({ "command": command });
+    let model = Arc::new(Scripted::new(vec![batch(vec![shell_call]), answer("done")]));
+
+    let runtime = Runtime::new(
+        store.clone(),
+        model,
+        tools.toolbox.clone(),
+        Limits {
+            parallel: 4,
+            heavy: 1,
+            in_flight: 8,
+        },
+        Duration::from_millis(400),
+    );
+    let mut ctx = ctx("t1", "s1");
+    ctx.workspace = root.join("work");
+    runtime.run_turn(&ctx).await.unwrap();
+    tools.shutdown().await;
+
+    let state = store.load("t1").await.unwrap();
+    let result = state
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                call_id,
+                outcome: Outcome::Ok(value),
+            } if call_id == "c1" => Some(value.clone()),
+            _ => None,
+        })
+        .expect("shell timeout observation");
+    assert_eq!(result["status"], "timeout", "{result}");
+    assert!(result["output"]["path"].is_string(), "{result}");
+    assert!(
+        result["output"]["preview"]
+            .as_str()
+            .is_some_and(|preview| preview.contains("hello-timeout")),
+        "{result}"
+    );
+    assert_eq!(state.final_text.as_deref(), Some("done"));
+}
+
+#[tokio::test]
 async fn cancel_stops_the_turn() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
@@ -588,6 +648,54 @@ async fn cancel_stops_the_turn() {
 
     let outcome = handle.await.unwrap();
     assert!(matches!(outcome, Err(TurnError::Cancelled)));
+}
+
+#[tokio::test]
+async fn cancel_during_tool_batch_does_not_start_queued_call() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Scripted::new(vec![batch(vec![
+        call("c1", "a"),
+        call("c2", "b"),
+    ])]));
+    let first = Delayed::new("a", 5_000, Ok(json!(1)));
+    let second = Delayed::new("b", 5, Ok(json!(2)));
+    let mut registry = Registry::new();
+    registry.add(first.clone()).unwrap();
+    registry.add(second.clone()).unwrap();
+    let runtime = Runtime::new(
+        store.clone(),
+        model,
+        Arc::new(registry),
+        Limits {
+            parallel: 1,
+            heavy: 1,
+            in_flight: 4,
+        },
+        Duration::from_secs(2),
+    );
+    let cancel = CancellationToken::new();
+    let mut ctx = ctx("t1", "s1");
+    ctx.cancel = cancel.clone();
+
+    let handle = tokio::spawn(async move { run(&ctx, &runtime).await });
+    for _ in 0..100 {
+        if first.runs() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(first.runs(), 1, "first call must start before cancel");
+    cancel.cancel();
+
+    let outcome = tokio::time::timeout(Duration::from_millis(500), handle)
+        .await
+        .expect("cancellation must wake the queued call")
+        .unwrap();
+    assert!(matches!(outcome, Err(TurnError::Cancelled)), "{outcome:?}");
+    assert_eq!(first.runs(), 1);
+    assert_eq!(second.runs(), 0, "queued call must not start after cancel");
 }
 
 #[tokio::test]

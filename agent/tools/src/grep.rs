@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -15,6 +16,7 @@ const MAX_LINE_CHARS: usize = 300;
 
 pub struct Grep;
 
+#[derive(Debug)]
 struct Hit {
     path: String,
     line: u64,
@@ -79,6 +81,7 @@ impl Tool for Grep {
         let stop_at = ctx
             .deadline
             .min(std::time::Instant::now() + ctx.call_timeout);
+        let cancel = ctx.cancel.clone();
         let (hits, truncated, scanned, deadline_hit) = tokio::task::spawn_blocking(move || {
             scan(
                 &regex,
@@ -87,6 +90,7 @@ impl Tool for Grep {
                 glob.as_deref(),
                 max_results,
                 stop_at,
+                &cancel,
             )
         })
         .await
@@ -112,12 +116,16 @@ fn scan(
     glob: Option<&str>,
     max_results: usize,
     stop_at: std::time::Instant,
+    cancel: &CancellationToken,
 ) -> Result<(Vec<Hit>, bool, usize, bool), ToolError> {
     let mut hits = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
     let mut deadline_hit = false;
 
+    if cancel.is_cancelled() {
+        return Err(ToolError::cancelled("grep cancelled"));
+    }
     if root.is_file() {
         if let Some(glob) = glob {
             if !file_name_matches(glob, root) {
@@ -125,15 +133,17 @@ fn scan(
             }
         }
         scanned = 1;
-        collect_file(
+        let timed_out = collect_file(
             regex,
             root,
             workspace,
             max_results,
             &mut hits,
             &mut truncated,
+            stop_at,
+            cancel,
         )?;
-        return Ok((hits, truncated, scanned, false));
+        return Ok((hits, truncated, scanned, timed_out));
     }
 
     for entry in WalkDir::new(root)
@@ -141,6 +151,9 @@ fn scan(
         .into_iter()
         .filter_entry(|entry| entry.file_name() != ".git")
     {
+        if cancel.is_cancelled() {
+            return Err(ToolError::cancelled("grep cancelled"));
+        }
         if std::time::Instant::now() >= stop_at {
             deadline_hit = true;
             break;
@@ -159,14 +172,20 @@ fn scan(
             }
         }
         scanned += 1;
-        collect_file(
+        let timed_out = collect_file(
             regex,
             path,
             workspace,
             max_results,
             &mut hits,
             &mut truncated,
+            stop_at,
+            cancel,
         )?;
+        if timed_out {
+            deadline_hit = true;
+            break;
+        }
         if truncated {
             break;
         }
@@ -182,20 +201,28 @@ fn collect_file(
     max_results: usize,
     hits: &mut Vec<Hit>,
     truncated: &mut bool,
-) -> Result<(), ToolError> {
+    stop_at: std::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<bool, ToolError> {
+    if cancel.is_cancelled() {
+        return Err(ToolError::cancelled("grep cancelled"));
+    }
+    if std::time::Instant::now() >= stop_at {
+        return Ok(true);
+    }
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
     if meta.len() > MAX_FILE_BYTES {
-        return Ok(());
+        return Ok(false);
     }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
     if bytes.iter().take(8192).any(|byte| *byte == 0) {
-        return Ok(());
+        return Ok(false);
     }
     let text = String::from_utf8_lossy(&bytes);
     let display = path
@@ -205,12 +232,18 @@ fn collect_file(
         .to_string();
 
     for (index, line) in text.lines().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(ToolError::cancelled("grep cancelled"));
+        }
+        if std::time::Instant::now() >= stop_at {
+            return Ok(true);
+        }
         if !regex.is_match(line) {
             continue;
         }
         if hits.len() >= max_results {
             *truncated = true;
-            return Ok(());
+            return Ok(false);
         }
         hits.push(Hit {
             path: display.clone(),
@@ -218,7 +251,7 @@ fn collect_file(
             text: line.chars().take(MAX_LINE_CHARS).collect(),
         });
     }
-    Ok(())
+    Ok(false)
 }
 
 fn file_name_matches(glob: &str, path: &Path) -> bool {
@@ -282,8 +315,9 @@ mod tests {
 
         let regex = Regex::new("main").unwrap();
         let stop_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let cancel = CancellationToken::new();
         let (hits, truncated, _, deadline_hit) =
-            scan(&regex, &root, &root, None, 10, stop_at).unwrap();
+            scan(&regex, &root, &root, None, 10, stop_at, &cancel).unwrap();
         assert!(!truncated);
         assert!(!deadline_hit);
         assert_eq!(hits.len(), 1);
@@ -300,8 +334,56 @@ mod tests {
 
         let regex = Regex::new("needle").unwrap();
         let stop_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let (hits, _, _, deadline_hit) = scan(&regex, &root, &root, None, 10, stop_at).unwrap();
+        let cancel = CancellationToken::new();
+        let (hits, _, _, deadline_hit) =
+            scan(&regex, &root, &root, None, 10, stop_at, &cancel).unwrap();
         assert!(deadline_hit);
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn scan_stops_when_cancelled() {
+        let root = std::env::temp_dir().join(format!("agent-grep-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "needle\n").unwrap();
+
+        let regex = Regex::new("needle").unwrap();
+        let stop_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = scan(&regex, &root, &root, None, 10, stop_at, &cancel).unwrap_err();
+        assert_eq!(error.code, agent_core::ToolErrorCode::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_is_an_error_not_an_empty_result() {
+        let root = std::env::temp_dir().join(format!("agent-grep-call-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "needle\n").unwrap();
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let lease = agent_core::Lease {
+            session: "s".to_owned(),
+            owner: "o".to_owned(),
+        };
+        let ctx = ToolCtx {
+            turn: "t",
+            session: "s",
+            step: 0,
+            call_id: "c",
+            workspace: &root,
+            lease: &lease,
+            cancel: &cancel,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            call_timeout: std::time::Duration::from_secs(5),
+        };
+        let error = Grep
+            .call(&ctx, &json!({ "pattern": "needle" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, agent_core::ToolErrorCode::Cancelled);
     }
 }

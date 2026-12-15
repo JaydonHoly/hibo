@@ -378,14 +378,38 @@ pub struct ToolCtx<'a> {
 
 impl ToolCtx<'_> {
     /// 调用身份。后台 job 目录与 artifact 文件用它做幂等键。
+    ///
+    /// 规范编码包含各字段长度并用稳定摘要收尾，字段含分隔符或 `-` 时也不会撞身份。
     pub fn idem_key(&self) -> String {
-        format!("{}-{}-{}", self.turn, self.step, self.call_id)
+        let canonical = format!(
+            "{}:{}:{}:{}",
+            self.turn.len(),
+            self.turn,
+            self.step,
+            self.call_id
+        );
+        format!(
+            "{}-{}-{}-{:032x}",
+            self.turn,
+            self.step,
+            self.call_id,
+            stable_hash(canonical.as_bytes())
+        )
     }
 
     /// 距批墙钟的剩余时间。已经到点时为 0。
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
+}
+
+fn stable_hash(bytes: &[u8]) -> u128 {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for byte in bytes {
+        hash ^= u128::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    hash
 }
 
 /// 工具失败分类。调用方按 `code` 决定提示与重试。
@@ -502,4 +526,37 @@ pub enum ToolAccess {
     Hidden,
     /// 关闭：模型和其他调用方都调不到。
     Off,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idem_key(turn: &str, step: u32, call_id: &str) -> String {
+        let lease = Lease {
+            session: "s".to_owned(),
+            owner: "o".to_owned(),
+        };
+        let cancel = CancellationToken::new();
+        let ctx = ToolCtx {
+            turn,
+            session: "s",
+            step,
+            call_id,
+            workspace: Path::new("."),
+            lease: &lease,
+            cancel: &cancel,
+            deadline: Instant::now(),
+            call_timeout: Duration::from_secs(1),
+        };
+        ctx.idem_key()
+    }
+
+    #[test]
+    fn idem_key_does_not_collide_across_field_boundaries() {
+        assert_eq!(idem_key("t", 1, "c"), idem_key("t", 1, "c"));
+        assert_ne!(idem_key("t", 1, "2-x"), idem_key("t-1", 2, "x"));
+        assert_ne!(idem_key("t", 1, "c"), idem_key("t", 1, "d"));
+        assert_ne!(idem_key("a:b", 0, "c"), idem_key("a", 0, "b:c"));
+    }
 }

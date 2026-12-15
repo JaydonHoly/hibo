@@ -85,12 +85,14 @@ flowchart LR
 | 能力 | 行为 |
 | --- | --- |
 | 分类 | `Parallel`、`Heavy`、`Exclusive(key)`。类配额与全局 `in_flight` 同时生效。Skill 加载与卸载使用 `Exclusive("skill-session:<session>")`。 |
-| 键互斥 | 同一键在任务内串行。键由工具给出；写文件用绝对路径，不解析 `..` 与符号链接。 |
-| 时限 | 单调用 `call_timeout`；批墙钟 `budget`。工具拿 `deadline` 与 `call_timeout` 的较小值。 |
-| 取消 | turn token → 子 token → 工具。进程类工具在超时或取消后杀树。 |
+| 键互斥 | 同一键在任务内串行。键由工具给出；写文件用绝对路径，不解析 `..` 与符号链接。失效键条目定期清理。 |
+| 时限 | 单调用 `call_timeout` 是工具自限时；执行器硬上限为 `call_timeout` 加固定清理宽限，让工具先杀树、排空并返回超时结果。批墙钟 `budget` 由 Turn 计算一个截止时刻，Executor 与 `ToolCtx.deadline` 共用；批墙钟是硬上限，到点未完成的调用记取消，不等待工具超时结果。工具拿 `deadline` 与 `call_timeout` 的较小值。 |
+| 取消 | turn token → 子 token → 工具。等待类/全局配额与资源键锁也响应取消；取消后不再派发新调用，任务内取消分支优先于运行。进程类工具在超时或取消后杀树。 |
 | 顺序 | 结果按下标回填，观察按模型给出的顺序写。 |
-| panic | 对应位置记 `crash`，同批其他调用不受影响。分类回调 panic 时不执行该调用，同样记 `crash`。 |
+| panic | 对应位置记 `crash`，同批其他调用不受影响；批墙钟到点也不会把已记录的 `crash` 改写为取消。分类回调 panic 时不执行该调用，同样记 `crash`。 |
 | 重试 | 不重试。可重试的错误码在观察里带 `(retryable)`，由模型决定是否原样重发。 |
+
+单次调用超时由 Executor 持有唯一来源；Turn 从 `Executor::call_timeout()` 读取并填入 `ToolCtx.call_timeout`。`TurnCtx` 不携带第二份超时。
 
 已知取舍：同键等待者占用全局 permit。默认 `in_flight = 512` 时概率低，不额外加每 turn 上限。出现饥饿再加。
 
@@ -119,6 +121,7 @@ flowchart LR
 - 文本按 UTF-8 lossy 处理。二进制返回 `invalid_args`。
 - 错误码稳定：`invalid_args`、`not_found`、`io`、`timeout`、`cancelled`、`busy`、`crash`、`unavailable`、`uncertain`、`limit`。
 - 工具名必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。`Registry::add` 拒绝非法名与重名。
+- 调用身份由 `turn`、`step`、`call_id` 的规范编码与稳定摘要组成。文件名规范化遇到字符替换或长度截断时追加原标识摘要；已安全且不超长的名字保持不变，保证重复规范化不变，并避免字符替换或截断造成的身份碰撞。
 
 自定义工具用 `standard_with_tools` 与内置工具一起注册。所有经过 `Registry` 的工具输出都在 128 KiB 内联上限之上落 artifact；观察里只保留引用与 4 KiB 预览。上限按 JSON 序列化后的字节算，换行与反斜杠会翻倍，所以给 48 KiB 的单页留了余量。`read_file` 的单页低于该上限，避免“读文件得到一个指向刚读内容的引用”。
 
@@ -165,7 +168,7 @@ data/jobs/<id>/
 
 ### 6.3 生命周期
 
-- 提交：同一幂等键 (`turn-step-call`) 只产生一个 job。已存在且运行中返回同一句柄。
+- 提交：同一幂等键（`turn`/`step`/`call_id` 的规范编码）只产生一个 job。已存在且运行中返回同一句柄。
 - 并发：全局 16，每会话 8。满了返回 `busy`，不排队。
 - 取消：`job_cancel` 取消 token，任务杀树并写 `cancelled`。
 - TTL：默认 1 小时，可传 `ttl_s`，上限 8 小时。
@@ -187,18 +190,18 @@ data/jobs/<id>/
 | --- | --- |
 | 参数非法 / 未知工具 | 错误观察，不执行 |
 | 模型返回重复 `call_id` | 判协议错误，不执行；避免两个观察塌成一个 |
-| 单调用超时 | 杀树，返回部分输出与 `timeout` |
-| 批墙钟耗尽 | 未完成位置记取消；已完成的观察保留 |
-| turn 取消 | 前台杀树；后台不继承 |
+| 单调用超时 | 工具在 `call_timeout` 内杀树，返回部分输出与 `timeout`；超过清理宽限仍未返回时执行器中止并记 `Timeout` |
+| 批墙钟耗尽 | 硬上限到点，未完成位置记取消；已完成并记录的观察保留；进程由 guard 清理 |
+| turn 取消 | 等待配额/键锁的调用立即取消，不再派发排队调用；前台杀树；后台不继承 |
 | 工具批数到上限 | 不冻结被拒的批次；让模型不带工具收尾，收尾调用失败、拿不到文字或结束语被截断时写系统提示，再终止 |
 | 租约丢失 / 被接管 | Store 写路径按租约校验拒绝写入；不追加观察、不推进 step；未完成 turn 返回 `busy` |
 | 回答被输出上限截断 | 协议把 `length` / `max_tokens` 归一为 `Truncated`；把截断原因回灌给模型，重写一版落在上限内的回答；候选仍截断时交付候选并记 `truncated`；候选为空、带工具调用或调用失败时交付原回答并记 `truncated` |
 | 响应被供应商过滤 | 无论是否带文本，协议层返回 `Protocol`，不重试、不交付过滤文本 |
-| 工具 panic | 记 `crash`，同批其他调用继续 |
+| 工具 panic | 记 `crash`，同批其他调用继续；即使批墙钟随后到点也保留 `crash` |
 | 进程启动失败 | `io` 错误；命令不存在时由 shell 返回 |
-| 进程挂起 | 超时或取消时由 Job Object / 进程组杀树 |
+| 进程挂起 | 超时或取消时由 Job Object / 进程组杀树；capture 在任何 await 之前建立 KillGuard |
 | 输出过大 | 超过 128 KiB 的结果落 artifact；观察里只有引用与 4 KiB 预览 |
-| 单批累计观察过大 | 超过 40000 token 的后续观察改为 `limit` 错误，提示缩小批次或分页读取 |
+| 单批累计观察过大 | 累计含恢复时已落盘的观察；按原文与替换错误中较小的成本为剩余观察预留预算，放不下的观察改为 `limit` 错误；空间不足时用紧凑 `limit` 错误，提示缩小批次或分页读取；恢复时已占满预算的，剩余观察按最小成本写入 |
 | `read_file` 大页 | 单页 48 KiB 上限，返回 `next_line`，不会二次落盘 |
 | 崩溃后重跑 | 执行前写 `attempt`。恢复时这些调用只报“可能已开始”（`uncertain`），不自动重跑，由模型决定 |
 | 部分写 | 临时文件 + 原子替换；失败不留半截 |
@@ -222,14 +225,21 @@ data/jobs/<id>/
 - 动态注册表未实现。组装后不能增删工具；访问级别在组装时按配置确定。
 - job 状态事件写失败被忽略。磁盘满时该 job 会一直显示 `running`，直到下次启动对账标 `lost`。
 - Job Object 在 spawn 之后立即加入。子进程若在加入前的几毫秒内又拉起脱离进程组的守护进程，后者可能逃逸。概率低，未额外处理。
+- Windows Job Object 创建或绑定失败时，drop 路径用同步 `taskkill` 兜底，可能短暂阻塞运行时线程。
+- 旧版本的 `idem_key` 不带摘要后缀。升级后同一逻辑调用生成新键，不会命中旧 job 或 artifact 目录；旧 `job_id` 本身是安全短标识，仍可按原 id 查询。
 
 ## 9. 测试
 
-- `agent/core/src/executor.rs`：配额、键互斥、顺序、超时、取消、panic。
+- `agent/core/src/executor.rs`：配额、键互斥与清理、顺序、超时与清理宽限、取消（含等待配额与资源键）、过期 deadline、panic（含批墙钟）。
+- `agent/core/src/turn.rs`：单批观察累计上限（含已落盘观察、替换错误预留与紧凑回退）。
+- `agent/core/src/types.rs`：调用身份规范编码不因字段边界碰撞。
 - `agent/store/src/jsonl.rs`：attempt 回放、推进清理、写路径租约 fencing、压缩 trigger 与超窗标记回放、`last_usage`。
-- `agent/runtime/tests/turn.rs`：不确定恢复文案、工具批失租不落盘、跨恢复超窗重试守卫、收尾截断回退、shell 走完整 turn、隐藏工具对模型不可见。
+- `agent/runtime/tests/turn.rs`：不确定恢复文案、工具批失租不落盘、跨恢复超窗重试守卫、收尾截断回退、shell 走完整 turn 与超时部分输出、批内排队调用取消、观察上限、隐藏工具对模型不可见。
 - `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页、工具访问级别与组装期覆盖。
 - `agent/tools/tests/jobs.rs`：后台状态、幂等提交、全局与会话并发上限、取消、分页、对账、退出。
+- `agent/tools/src/grep.rs`：扫描取消、截止与取消返回错误。
+- `agent/tools/src/ids.rs`：标识规范化不碰撞与幂等。
+- `agent/tools/src/process.rs`：输出采集、超时杀树、guard 建立失败清理。
 - `agent/tools/src/winjob.rs`：Job Object 关闭杀树。
 
 ## 10. 后续阶段

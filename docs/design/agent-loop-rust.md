@@ -235,7 +235,7 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 
 ## 5. 前台扇出
 
-完整代码在 [agent/core](../../agent/core/src/lib.rs)。`cargo test -p agent-core` 7 个通过。下面是核心片段，省略了 `new`、`Limits` 与测试。
+完整代码在 [agent/core](../../agent/core/src/lib.rs)。下面是早期设计草案的核心片段，省略了 `new`、`Limits` 与测试；当前实现（清理宽限、取消等待与键锁回收）见 [tools.md](tools.md) §4 与 `agent/core/src/executor.rs`。
 
 ```rust
 pub struct Executor {
@@ -352,7 +352,7 @@ impl Executor {
 - 资源键锁用 `Weak` 存表，键没人用就回收。锁不许在 spawn 前拿，否则批派发被长任务卡住。
 - 结果按下标写 `out[idx]`。完成顺序不影响 observation 顺序。
 - 批墙钟到点：取消子 token，`set.shutdown()` 收尾。未完成的位置补 `Cancelled`。
-- 任务 panic 时 `join_next` 返回 `Err`，对应位置补 `Cancelled`。也可以映射成 `Error`。
+- 任务 panic 时 `join_next` 返回 `Err`，对应位置记 `crash`；批墙钟到点后仍保留。
 - 阻塞工具在 `run` 内部用 `spawn_blocking`，或直接走进程。
 
 已验证的测试：
@@ -417,7 +417,7 @@ jobs/<job_id>/
   exit           # 退出码，supervisor 写
 ```
 
-`job_id = sha256(idem_key)` 的前 16 字节。同一幂等键映射同一目录。重试不会产生第二个 job。
+`job_id` = `sanitize_id(idem_key)`：安全且不超长的标识原样保留，其他标识追加稳定摘要。同一幂等键映射同一目录。重试不会产生第二个 job。
 
 状态是 `events.jsonl` 的回放结果。终态只追加一次。
 
