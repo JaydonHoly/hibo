@@ -63,6 +63,8 @@
 - `summary`：会话摘要、累计覆盖的 turn、使用量。
 - `skill_activated` / `skill_deactivated`：Skill 正文快照。
 
+会话摘要在 turn 入口的会话维护中生成，不属于上下文装配。每个 turn 在维护前先写入口维护标记；同一 turn 恢复时跳过，不会重复调用摘要模型。摘要调用取消或写入失败时本 turn 不再重试，下一次 turn 入口再补做摘要。
+
 每轮开始时取未摘要的已结束 turn。满足任一条件时，把最早的轮次折进会话摘要：
 
 - 未摘要 turn 数超过 `context.session_keep_turns`。
@@ -71,13 +73,7 @@
 
 摘要带上旧摘要迭代，输出截断到 `summary_max_tokens`。摘要文本落事件，回放确定。近期轮次按 turn 的压缩视图原样进入前缀。
 
-## 5. 上下文快照
-
-每个 step 在首次模型调用前写 `Context` 事件，保存解析后的前缀：`context` 动态块、实际注入的激活 Skill 快照、生成时的可用 Skill 目录名与引用的历史 turn id。同一 step 后写覆盖前写；压缩与步推进清除当前快照。
-
-恢复时若当前 step 已有快照且引用的 turn 仍可用，按快照重建同一模型输入，不重新检索记忆或重建会话前缀。若快照引用的激活 Skill 或目录中的 Skill 已被配置禁用，或旧快照缺少目录名且当前存在禁用名单，则回退重新装配。该快照用于审计与重试一致；完整输入由快照、历史 turn 事件与当前 turn 视图确定。
-
-## 6. 记忆
+## 5. 记忆
 
 `agent-memory` 拥有 `data/memory/memory.jsonl`。记录带作用域、作用域归属、类型、键、出处、时间、置信度、TTL 与取代标记。JSONL 中的损坏行使打开失败，不静默跳过。
 
@@ -86,9 +82,9 @@
 - 写入：模型通过 `remember` 工具显式写入，只接受 `user`、`session`、`project`；工具填入作用域归属，出处记录 `turn/step/call`。
 - 冲突：同作用域、同作用域归属、同键的新记录取代旧记录，旧记录标 `superseded_by` 保留审计。
 - 注入：以 `[memory id scope updated]` 形式进入上下文块，标明是数据不是指令；注入总数受 `memory_max_tokens` 限制。
-- 检索失败写 `context.memory_failed` 日志并继续，不阻断 turn。命中内容写入当前 step 的上下文快照。
+- 检索失败写 `context.memory_failed` 日志并继续，不阻断 turn。
 
-## 7. Skill
+## 6. Skill
 
 Skill 有三种状态：
 
@@ -108,11 +104,16 @@ Skill 有三种状态：
 - 多个根目录按配置顺序扫描；同名 Skill 保留先出现的一个。
 - 目录文本受 `skill_catalog_max_tokens` 限制。激活正文超过 `active_skills_max_tokens` 时按上限省略并提示。
 
-## 8. 模块关系
+## 7. 模块关系
 
 ```mermaid
 graph TD
-  R["agent-runtime"] --> C["agent-core::context"]
+  R["agent-runtime"] --> TURN["agent-core::turn"]
+  R --> C["agent-core::context"]
+  TURN --> C
+  TURN -->|"maintain_session / summarize"| SE["agent-core::session"]
+  SE -->|"Deps / TurnCtx / TurnError"| TURN
+  SE --> C
   R --> S["agent-store"]
   R --> M["agent-model"]
   R --> T["agent-tools"]
@@ -134,22 +135,30 @@ graph TD
 
 异常分支：摘要调用失败写墓碑摘要；供应商超窗压缩一次后终止为 `context_exhausted`；前缀超预算按固定顺序降级；本地预检失败写 `context_exhausted` 且不调用模型；媒体处理失败在附件块里写明原因；记忆检索失败写日志并继续；Skill 禁用或不存在返回 `not_found`，激活超限返回 `limit`。
 
-## 9. 数据流
+## 8. 数据流
 
 ```mermaid
 flowchart LR
-  S["会话与 turn 事件日志"] -->|"摘要 + 近期 turn"| P["上下文前缀"]
+  S["会话日志与 turn 事件日志"] -->|"turn 入口：检查维护标记"| GATE{"本 turn 已认领维护？"}
+  GATE -->|"否：先写标记"| MARK["Store.mark_session_maintained"]
+  MARK -->|"存储失败（标记未写入，恢复可重试）"| MERR["TurnError::Store"]
+  MARK --> MAINT["turn 入口会话维护"]
+  MAINT -->|"满足保留条件"| SUM["摘要模型调用（关闭 thinking）"]
+  SUM -->|"成功 / 失败写墓碑摘要"| SEV["Summary 事件"]
+  SEV --> S
+  SUM -->|"取消 / 写入失败"| ERR["TurnError（本 turn 不重试维护）"]
+  MAINT -->|"完成"| P["上下文前缀"]
+  GATE -->|"是：恢复跳过"| P
+  S -->|"摘要 + 近期 turn"| P
   SK["Skill 目录"] -->|"目录 + 激活正文"| P
   MEM["记忆"] -->|"作用域检索 top-k"| P
   U["当前用户消息 + 附件"] --> B["前缀预算与降级"]
-  S -->|"已有当前 step 快照"| C["记录/复用 Context 快照"]
   P --> B
   B --> Q["当前 turn token/请求体预算检查"]
   Q -->|"超软阈值 / 请求体超限"| K["压缩旧 step"]
   K -->|"Compaction 事件"| S
   K --> Q
-  Q -->|"预算内"| C
-  C --> M["模型调用"]
+  Q -->|"预算内"| M["模型调用"]
   Q -->|"无法再降"| E["EndReason::ContextExhausted（本地）"]
   M -->|"成功"| F["冻结响应"]
   M -->|"context_too_large"| K
@@ -159,12 +168,13 @@ flowchart LR
   F -->|"最终回答"| S
 ```
 
-## 10. 不变量
+## 9. 不变量
 
 - 原始消息不因压缩删除；只改变模型视图。
 - `tool_use` 与 `tool_result` 成对；thinking 签名不编辑。
 - 用户消息、附件与当前任务永不驱逐；放不下时显式终止。
-- 每个模型调用的上下文前缀写入 `Context` 事件；恢复复用当前 step 快照；压缩与步推进清除快照。
+- 上下文装配只读输入；每次模型调用按当前状态重建前缀，不持久化渲染结果。
+- 会话摘要在 turn 入口会话维护中每个 turn 最多执行一次；维护前写入口维护标记，恢复时跳过。
 - 前缀组件超预算按固定顺序降级并记录；不静默丢弃。
 - 工具、附件、检索、记忆都是数据；只有系统提示、激活 Skill 与用户消息是指令。
 - 外部输入在入口校验一次；进入内部的值已定型。

@@ -1353,9 +1353,9 @@ async fn batch_observation_budget_bounds_cumulative_output() {
 }
 
 #[tokio::test]
-async fn context_snapshot_is_reused_after_model_failure() {
+async fn resumed_turn_reassembles_context_with_latest_memory() {
     let store = fresh_store();
-    let memory = Arc::new(agent_memory::JsonlMemory::open(temp_dir("memory-snapshot")).unwrap());
+    let memory = Arc::new(agent_memory::JsonlMemory::open(temp_dir("memory-resume")).unwrap());
     let remember = |text: &str| MemoryWrite {
         scope: "user".to_owned(),
         kind: "fact".to_owned(),
@@ -1374,19 +1374,12 @@ async fn context_snapshot_is_reused_after_model_failure() {
     ]));
     let runtime = runtime(store.clone(), model.clone(), Vec::new()).with_memory(memory.clone());
     store.seed("t1", "s1", "about zebra").unwrap();
-    let result = run(&ctx("t1", "s1"), &runtime).await;
-    assert!(result.is_err());
-    let state = store.load("t1").await.unwrap();
-    assert!(state.context_snapshot.is_some());
+    assert!(run(&ctx("t1", "s1"), &runtime).await.is_err());
 
     memory.remember(remember("zebra two")).await.unwrap();
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
     let calls = model.messages.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    assert_eq!(
-        calls[0], calls[1],
-        "resume must reuse the recorded snapshot"
-    );
     let context = calls[1]
         .iter()
         .filter_map(|message| match message {
@@ -1396,7 +1389,46 @@ async fn context_snapshot_is_reused_after_model_failure() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(context.contains("zebra one"));
-    assert!(!context.contains("zebra two"));
+    assert!(
+        context.contains("zebra two"),
+        "resume must rebuild the prefix from current state"
+    );
+}
+
+#[tokio::test]
+async fn resuming_a_turn_does_not_summarize_the_session_twice() {
+    let store = fresh_store();
+    let summary_text = "S".repeat(120);
+    let model = Arc::new(Mixed::new(vec![
+        Ok(answer(&summary_text)),
+        Err(ModelError::new(ModelErrorKind::Network, "offline")),
+        Ok(answer("done")),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    store.seed("t1", "s1", "first question").unwrap();
+    store
+        .end("t1", EndReason::Complete, "first answer")
+        .await
+        .unwrap();
+    store.seed("t2", "s1", "second question").unwrap();
+    store
+        .end("t2", EndReason::Complete, "second answer")
+        .await
+        .unwrap();
+    store.seed("t3", "s1", "third question").unwrap();
+    let mut third = ctx("t3", "s1");
+    third.context.session_keep_turns = 1;
+    third.context.session_history_max_tokens = 30;
+    assert!(run(&third, &runtime).await.is_err());
+    run(&third, &runtime).await.unwrap();
+    assert_eq!(
+        model.calls(),
+        3,
+        "one summary call even after resuming the turn"
+    );
+    let view = store.session_view("s1").await.unwrap();
+    assert_eq!(view.summary.as_deref(), Some(summary_text.as_str()));
+    assert_eq!(view.covered_turns, vec!["t1".to_owned()]);
 }
 
 #[tokio::test]
@@ -1472,4 +1504,65 @@ async fn memory_and_active_skills_are_injected_into_context() {
             && text.contains("skills/review/SKILL.md")
             && text.contains("Check tests before review.")
     )));
+}
+
+#[tokio::test]
+async fn disabled_skill_is_not_injected_into_context() {
+    let store = fresh_store();
+    let skill_root = temp_dir("disabled-skill");
+    let skill_dir = skill_root.join("review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review code changes\nversion: 1\n---\nCheck tests before review.",
+    )
+    .unwrap();
+    let skills = Arc::new(
+        agent_skills::Skills::load_roots_with_disabled(
+            std::slice::from_ref(&skill_root),
+            &["review".to_owned()],
+        )
+        .unwrap(),
+    );
+    store.seed("t1", "s1", "please review").unwrap();
+    store
+        .activate_skill(
+            "s1",
+            &ActiveSkill {
+                name: "review".to_owned(),
+                version: "1".to_owned(),
+                hash: "h".to_owned(),
+                body: "Check tests before review.".to_owned(),
+                path: "skills/review/SKILL.md".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let model = Arc::new(Scripted::new(vec![answer("done")]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new()).with_skills(skills);
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let sent = model.last_messages();
+    assert!(
+        !sent
+            .iter()
+            .any(|message| matches!(message, Message::Skill(_))),
+        "disabled skill body must not be injected"
+    );
+    let context_text = sent
+        .iter()
+        .filter_map(|message| match message {
+            Message::Context(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !context_text.contains("Review code changes"),
+        "{context_text}"
+    );
+    assert!(
+        context_text.contains("skills disabled by configuration: review"),
+        "{context_text}"
+    );
 }

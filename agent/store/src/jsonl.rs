@@ -2,8 +2,8 @@
 //! 单写者由租约保证。每次追加后 sync_data。
 //! 事件是唯一事实来源；内存里不保存跨请求状态。
 use agent_core::{
-    ActiveSkill, Compaction, ContentPart, ContextSnapshot, EndReason, Lease, Message,
-    ModelResponse, Observation, Outcome, SessionView, Store, TurnState, Usage,
+    ActiveSkill, Compaction, ContentPart, EndReason, Lease, Message, ModelResponse, Observation,
+    Outcome, SessionView, Store, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -57,11 +57,15 @@ enum Event {
         #[serde(default)]
         usage: Option<Usage>,
     },
-    /// 当前 step 模型调用的上下文前缀快照。同一 step 以最后一条为准。
+    /// 旧版本写入的上下文快照。读取时忽略，不再产生。
     Context {
+        #[serde(default)]
         step: u32,
-        snapshot: ContextSnapshot,
+        #[serde(default)]
+        snapshot: serde_json::Value,
     },
+    /// turn 入口会话维护已认领。同一 turn 只写一次。
+    SessionMaintained,
 }
 
 /// 会话日志事件。turn 日志仍是执行与恢复的事实源；这里记录会话级索引与摘要。
@@ -109,7 +113,7 @@ struct TurnData {
     step_starts: Vec<usize>,
     compaction: Option<Compaction>,
     last_usage: Option<Usage>,
-    context_snapshot: Option<ContextSnapshot>,
+    session_maintained: bool,
     step: u32,
     frozen: Option<ModelResponse>,
     attempts: Vec<String>,
@@ -170,10 +174,9 @@ impl TurnData {
                     self.messages.push(Message::Tool { call_id, outcome });
                 }
             }
-            Event::Context { step, snapshot } => {
-                if self.step == step {
-                    self.context_snapshot = Some(snapshot);
-                }
+            Event::Context { .. } => {}
+            Event::SessionMaintained => {
+                self.session_maintained = true;
             }
             Event::Advance { step } => {
                 if self.step == step {
@@ -181,7 +184,6 @@ impl TurnData {
                     self.frozen = None;
                     self.attempts.clear();
                     self.done.clear();
-                    self.context_snapshot = None;
                 }
             }
             Event::End { reason, text } => {
@@ -203,7 +205,6 @@ impl TurnData {
                     tokens_before,
                     usage,
                 });
-                self.context_snapshot = None;
             }
         }
     }
@@ -551,7 +552,7 @@ impl Store for JsonlStore {
             step_starts: data.step_starts,
             compaction: data.compaction,
             last_usage: data.last_usage,
-            context_snapshot: data.context_snapshot,
+            session_maintained: data.session_maintained,
             frozen: data.frozen,
             attempts: data.attempts,
             done: data.done,
@@ -690,23 +691,9 @@ impl Store for JsonlStore {
         )
     }
 
-    async fn record_context(
-        &self,
-        turn: &str,
-        step: u32,
-        snapshot: &ContextSnapshot,
-    ) -> Result<(), String> {
-        let data = self.fold(turn)?;
-        if data.step != step {
-            return Err(format!("step mismatch: expected {}, got {step}", data.step));
-        }
-        self.write_event(
-            turn,
-            &Event::Context {
-                step,
-                snapshot: snapshot.clone(),
-            },
-        )
+    async fn mark_session_maintained(&self, turn: &str) -> Result<(), String> {
+        self.fold(turn)?;
+        self.write_event(turn, &Event::SessionMaintained)
     }
 
     async fn session_view(&self, session: &str) -> Result<SessionView, String> {
@@ -1096,27 +1083,42 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn context_snapshot_is_replayed_and_cleared_by_compaction() {
-        let store = JsonlStore::open(root("snapshot")).unwrap();
+    async fn session_maintained_survives_reopen() {
+        let dir = root("maintained");
+        {
+            let store = JsonlStore::open(&dir).unwrap();
+            store.seed("t1", "s1", "hi").unwrap();
+            assert!(!store.load("t1").await.unwrap().session_maintained);
+            store.mark_session_maintained("t1").await.unwrap();
+        }
+        let store = JsonlStore::open(&dir).unwrap();
+        assert!(store.load("t1").await.unwrap().session_maintained);
+    }
+
+    #[tokio::test]
+    async fn legacy_context_events_are_ignored() {
+        let store = JsonlStore::open(root("legacy-context")).unwrap();
         store.seed("t1", "s1", "hi").unwrap();
-        let snapshot = ContextSnapshot {
-            context: "Session summary:\nold".to_owned(),
-            skills: vec![ActiveSkill {
-                name: "review".to_owned(),
-                version: "1".to_owned(),
-                hash: "h".to_owned(),
-                body: "Check tests.".to_owned(),
-                path: "skills/review/SKILL.md".to_owned(),
-            }],
-            catalog_skills: Some(vec!["review".to_owned()]),
-            session_turns: vec!["t0".to_owned()],
-        };
-        store.record_context("t1", 0, &snapshot).await.unwrap();
+        let legacy = json!({
+            "type": "context",
+            "step": 0,
+            "snapshot": {
+                "context": "old",
+                "skills": [],
+                "catalog_skills": ["review"],
+                "session_turns": []
+            }
+        });
+        {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(store.turn_path("t1"))
+                .unwrap();
+            writeln!(file, "{legacy}").unwrap();
+        }
         let state = store.load("t1").await.unwrap();
-        assert_eq!(state.context_snapshot.as_ref(), Some(&snapshot));
-        store.compact("t1", 0, 1, "summary", 1, None).await.unwrap();
-        let state = store.load("t1").await.unwrap();
-        assert!(state.context_snapshot.is_none());
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.step, 0);
     }
 
     #[tokio::test]

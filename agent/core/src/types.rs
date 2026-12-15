@@ -177,8 +177,8 @@ pub struct TurnState {
     pub compaction: Option<Compaction>,
     /// 最近一次模型调用报告的 token 用量；用于校准与预算锚点。
     pub last_usage: Option<Usage>,
-    /// 当前 step 最近一次模型调用的上下文快照。用于审计与恢复时复用同一输入。
-    pub context_snapshot: Option<ContextSnapshot>,
+    /// 当前 turn 是否已认领 turn 入口会话维护。
+    pub session_maintained: bool,
     pub frozen: Option<ModelResponse>,
     pub done: Vec<Observation>,
     /// 本步已开始执行、结果未知的 `call_id`。恢复时这些调用不自动重跑。
@@ -270,21 +270,6 @@ pub struct ActiveSkill {
 pub struct SessionTurn {
     pub turn: String,
     pub messages: Vec<Message>,
-}
-
-/// 当前 step 实际使用的上下文前缀。事件日志用它重建和审计完整模型输入。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContextSnapshot {
-    /// 渲染后的动态上下文块：Skill 目录、会话摘要、记忆命中与降级提示。
-    pub context: String,
-    /// 本步实际注入的激活 Skill 快照。
-    pub skills: Vec<ActiveSkill>,
-    /// 生成快照时目录中可用的 Skill 名。恢复时检测 Skill 禁用状态是否变化。
-    /// 旧日志没有该字段时保持 `None`，存在禁用名单时回退重新装配。
-    #[serde(default)]
-    pub catalog_skills: Option<Vec<String>>,
-    /// 前缀引用的历史 turn id，按注入顺序。
-    pub session_turns: Vec<String>,
 }
 
 /// 会话级上下文视图：摘要、未摘要的近期轮次、激活的 Skill。

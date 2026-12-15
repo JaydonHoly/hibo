@@ -125,14 +125,6 @@ impl SkillCatalog for Skills {
     fn is_disabled(&self, name: &str) -> bool {
         self.disabled.contains(name)
     }
-
-    fn disabled_names(&self) -> Vec<String> {
-        self.disabled.iter().cloned().collect()
-    }
-
-    fn catalog_names(&self) -> Vec<String> {
-        self.skills.keys().cloned().collect()
-    }
 }
 
 fn parse_skill(fallback_name: &str, text: &str, path: &Path) -> Skill {

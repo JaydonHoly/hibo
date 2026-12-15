@@ -1,7 +1,6 @@
 use crate::{
-    ActiveSkill, ContextSnapshot, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite, Message,
-    ModelResponse, Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError, TurnState,
-    Usage,
+    ActiveSkill, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite, Message, ModelResponse,
+    Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -154,13 +153,8 @@ pub trait Store: Send + Sync {
         tokens_before: u64,
         usage: Option<Usage>,
     ) -> Result<(), String>;
-    /// 记录当前 step 模型调用的上下文前缀快照。只追加；同一 step 后写覆盖视图。
-    async fn record_context(
-        &self,
-        turn: &str,
-        step: u32,
-        snapshot: &ContextSnapshot,
-    ) -> Result<(), String>;
+    /// 认领当前 turn 的入口会话维护。先写标记再执行；同一 turn 恢复时不再执行。
+    async fn mark_session_maintained(&self, turn: &str) -> Result<(), String>;
     /// 会话视图：最新摘要、未摘要的已结束轮次、激活的 Skill。
     async fn session_view(&self, session: &str) -> Result<SessionView, String>;
     /// 保存会话摘要。`covered_turns` 是累计被覆盖的 turn。
@@ -201,16 +195,6 @@ pub trait SkillCatalog: Send + Sync {
     /// Skill 是否被配置禁用。禁用属于静态状态，目录不列出，加载被拒绝。
     fn is_disabled(&self, _name: &str) -> bool {
         false
-    }
-
-    /// 当前被配置禁用的 Skill 名。用于校验已记录的上下文快照是否失效。
-    fn disabled_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// 当前目录中可用的 Skill 名。用于记录与校验上下文快照。
-    fn catalog_names(&self) -> Vec<String> {
-        Vec::new()
     }
 }
 
