@@ -1,7 +1,8 @@
 use agent_core::{
     ActiveSkill, ContextLimits, EndReason, ExecClass, Limits, Memory, MemoryWrite, Message, Model,
-    ModelError, ModelErrorKind, ModelResponse, Observation, Outcome, Store, Tool, ToolAccess,
-    ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
+    ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest, ModelResponse, Observation,
+    Outcome, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
+    DEFAULT_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -23,6 +24,8 @@ struct Scripted {
     calls: AtomicUsize,
     specs: Mutex<Vec<ToolSpec>>,
     messages: Mutex<Vec<Vec<Message>>>,
+    systems: Mutex<Vec<String>>,
+    purposes: Mutex<Vec<ModelCallPurpose>>,
 }
 
 impl Scripted {
@@ -32,7 +35,17 @@ impl Scripted {
             calls: AtomicUsize::new(0),
             specs: Mutex::new(Vec::new()),
             messages: Mutex::new(Vec::new()),
+            systems: Mutex::new(Vec::new()),
+            purposes: Mutex::new(Vec::new()),
         }
+    }
+
+    fn systems(&self) -> Vec<String> {
+        self.systems.lock().unwrap().clone()
+    }
+
+    fn purposes(&self) -> Vec<ModelCallPurpose> {
+        self.purposes.lock().unwrap().clone()
     }
 
     fn calls(&self) -> usize {
@@ -55,16 +68,14 @@ impl Scripted {
 
 #[async_trait]
 impl Model for Scripted {
-    async fn complete(
-        &self,
-        _turn_id: &str,
-        _thinking: Option<&str>,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        _cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError> {
-        *self.specs.lock().unwrap() = tools.to_vec();
-        self.messages.lock().unwrap().push(messages.to_vec());
+    async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
+        *self.specs.lock().unwrap() = request.tools.to_vec();
+        self.messages
+            .lock()
+            .unwrap()
+            .push(request.messages.to_vec());
+        self.systems.lock().unwrap().push(request.system.to_owned());
+        self.purposes.lock().unwrap().push(request.purpose);
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut queue = self.queue.lock().unwrap();
         queue
@@ -93,15 +104,11 @@ impl ThinkingProbe {
 
 #[async_trait]
 impl Model for ThinkingProbe {
-    async fn complete(
-        &self,
-        _turn_id: &str,
-        thinking: Option<&str>,
-        _messages: &[Message],
-        _tools: &[ToolSpec],
-        _cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError> {
-        self.seen.lock().unwrap().push(thinking.map(str::to_owned));
+    async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(request.thinking.map(str::to_owned));
         Ok(self.response.clone())
     }
 }
@@ -110,14 +117,7 @@ struct Cancelling;
 
 #[async_trait]
 impl Model for Cancelling {
-    async fn complete(
-        &self,
-        _turn_id: &str,
-        _thinking: Option<&str>,
-        _messages: &[Message],
-        _tools: &[ToolSpec],
-        _cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError> {
+    async fn complete(&self, _request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
         Err(ModelError::new(
             ModelErrorKind::Cancelled,
             "model call cancelled",
@@ -132,16 +132,9 @@ struct Slow {
 
 #[async_trait]
 impl Model for Slow {
-    async fn complete(
-        &self,
-        _turn_id: &str,
-        _thinking: Option<&str>,
-        _messages: &[Message],
-        _tools: &[ToolSpec],
-        cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError> {
+    async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
         tokio::select! {
-            _ = cancel.cancelled() => Err(ModelError::new(
+            _ = request.cancel.cancelled() => Err(ModelError::new(
                 ModelErrorKind::Cancelled,
                 "model call cancelled",
             )),
@@ -282,6 +275,7 @@ fn ctx(turn: &str, session: &str) -> TurnCtx {
         workspace: std::env::temp_dir(),
         thinking: None,
         context: Default::default(),
+        system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
         system_tokens: 0,
     }
 }
@@ -954,15 +948,11 @@ impl Mixed {
 
 #[async_trait]
 impl Model for Mixed {
-    async fn complete(
-        &self,
-        _turn_id: &str,
-        _thinking: Option<&str>,
-        messages: &[Message],
-        _tools: &[ToolSpec],
-        _cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError> {
-        self.messages.lock().unwrap().push(messages.to_vec());
+    async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
+        self.messages
+            .lock()
+            .unwrap()
+            .push(request.messages.to_vec());
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.queue.lock().unwrap().pop_front().unwrap_or_else(|| {
             Err(ModelError::new(
@@ -1565,4 +1555,131 @@ async fn disabled_skill_is_not_injected_into_context() {
         context_text.contains("skills disabled by configuration: review"),
         "{context_text}"
     );
+}
+
+#[tokio::test]
+async fn truncated_rewrite_context_overflow_delivers_the_original_answer() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Mixed::new(vec![
+        Ok(truncated("half of the answer")),
+        Err(ModelError::new(
+            ModelErrorKind::ContextTooLarge,
+            "rewrite does not fit",
+        )),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::Truncated));
+    assert_eq!(state.final_text.as_deref(), Some("half of the answer"));
+    assert_eq!(model.calls(), 2, "one rewrite attempt, no overflow retry");
+}
+
+#[tokio::test]
+async fn wrap_up_context_overflow_uses_the_system_notice() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let tool = Delayed::new("a", 1, Ok(json!(1)));
+    let model = Arc::new(Mixed::new(vec![
+        Ok(batch(vec![call("c1", "a")])),
+        Ok(batch(vec![call("c2", "a")])),
+        Err(ModelError::new(
+            ModelErrorKind::ContextTooLarge,
+            "wrap-up too large",
+        )),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), vec![tool.clone()]);
+    let mut limited = ctx("t1", "s1");
+    limited.max_steps = 1;
+    run(&limited, &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::StepLimit));
+    assert_eq!(model.calls(), 3);
+    assert_eq!(tool.runs(), 1);
+    assert!(
+        state
+            .final_text
+            .as_deref()
+            .is_some_and(|text| text.contains("max_steps")),
+        "{:?}",
+        state.final_text
+    );
+}
+
+#[tokio::test]
+async fn summary_call_uses_its_own_system_prompt_and_purpose() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "first question").unwrap();
+    let model = Arc::new(Scripted::new(vec![
+        answer("first answer"),
+        answer("SESSION SUMMARY"),
+        answer("second answer"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    store.seed("t2", "s1", "second question").unwrap();
+    let mut second = ctx("t2", "s1");
+    second.context.session_history_max_tokens = 5;
+    run(&second, &runtime).await.unwrap();
+
+    assert_eq!(
+        model.purposes(),
+        vec![
+            ModelCallPurpose::Step,
+            ModelCallPurpose::Summary,
+            ModelCallPurpose::Step,
+        ]
+    );
+    let systems = model.systems();
+    assert_eq!(systems[0], DEFAULT_SYSTEM_PROMPT);
+    assert_eq!(systems[1], SUMMARY_SYSTEM_PROMPT);
+    assert_eq!(systems[2], DEFAULT_SYSTEM_PROMPT);
+}
+
+#[tokio::test]
+async fn turn_ctx_system_prompt_is_passed_unchanged() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Scripted::new(vec![answer("done")]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    let mut custom = ctx("t1", "s1");
+    custom.system_prompt = "custom agent prompt".to_owned();
+    run(&custom, &runtime).await.unwrap();
+    assert_eq!(model.systems(), vec!["custom agent prompt".to_owned()]);
+}
+
+#[tokio::test]
+async fn empty_or_tool_call_rewrite_delivers_the_original_truncated_answer() {
+    let empty_store = fresh_store();
+    empty_store.seed("t1", "s1", "hi").unwrap();
+    let empty_model = Arc::new(Mixed::new(vec![
+        Ok(truncated("half of the answer")),
+        Ok(answer("")),
+    ]));
+    let empty_runtime = runtime(empty_store.clone(), empty_model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &empty_runtime).await.unwrap();
+    let state = empty_store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::Truncated));
+    assert_eq!(state.final_text.as_deref(), Some("half of the answer"));
+    assert_eq!(empty_model.calls(), 2);
+
+    let tool_store = fresh_store();
+    tool_store.seed("t1", "s1", "hi").unwrap();
+    let tool_model = Arc::new(Mixed::new(vec![
+        Ok(truncated("half of the answer")),
+        Ok(batch(vec![call("c1", "a")])),
+    ]));
+    let tool_runtime = runtime(tool_store.clone(), tool_model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &tool_runtime).await.unwrap();
+    let state = tool_store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::Truncated));
+    assert_eq!(state.final_text.as_deref(), Some("half of the answer"));
+    assert_eq!(tool_model.calls(), 2);
+    assert!(state
+        .messages
+        .iter()
+        .all(|message| !matches!(message, Message::Tool { .. })));
 }

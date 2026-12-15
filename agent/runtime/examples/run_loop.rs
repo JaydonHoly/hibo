@@ -1,8 +1,8 @@
 //! 进程内跑完一个 turn：脚本模型 + JSONL 存储 + 一个工具。
 //! 运行：cargo run -p agent-runtime --example run_loop
 use agent_core::{
-    ExecClass, Limits, Message, Model, ModelError, ModelResponse, Outcome, Store, Tool, ToolCall,
-    ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
+    ExecClass, Limits, Message, Model, ModelError, ModelRequest, ModelResponse, Outcome, Store,
+    Tool, ToolCall, ToolCtx, ToolError, TurnCtx, TurnError, DEFAULT_SYSTEM_PROMPT,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -44,14 +44,7 @@ struct Scripted {
 
 #[async_trait]
 impl Model for Scripted {
-    async fn complete(
-        &self,
-        _turn_id: &str,
-        _thinking: Option<&str>,
-        messages: &[Message],
-        _tools: &[ToolSpec],
-        _cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError> {
+    async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
         let mut step = self.step.lock().unwrap();
         *step += 1;
 
@@ -71,13 +64,17 @@ impl Model for Scripted {
             });
         }
 
-        let last = messages.iter().rev().find_map(|message| match message {
-            Message::Tool {
-                outcome: Outcome::Ok(value),
-                ..
-            } => Some(value.clone()),
-            _ => None,
-        });
+        let last = request
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::Tool {
+                    outcome: Outcome::Ok(value),
+                    ..
+                } => Some(value.clone()),
+                _ => None,
+            });
         Ok(ModelResponse {
             text: format!("received {last:?}"),
             reasoning: None,
@@ -127,6 +124,7 @@ async fn main() -> Result<(), TurnError> {
         workspace: root.clone(),
         thinking: None,
         context: Default::default(),
+        system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
         system_tokens: 0,
     };
 

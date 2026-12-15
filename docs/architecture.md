@@ -21,8 +21,8 @@
 | `agent-media` | 附件接入、原件 artifact、按模型能力生成规范化表示 | `agent-core` | 已实现 |
 | `agent-memory` | 长期记忆、关键词检索、TTL 与冲突取代、记忆工具 | `agent-core` | 已实现 |
 | `agent-skills` | Skill 目录扫描、正文快照、加载与卸载工具 | `agent-core` | 已实现 |
-| `agent-runtime` | 组合根：组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-media`、`agent-memory`、`agent-skills`、`agent-log` | 已实现 |
-| `agent-model` | provider 客户端、协议映射、SSE、重试、结构化诊断事件 | `agent-core` | 已实现 |
+| `agent-runtime` | 组合根：解析配置、组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-media`、`agent-memory`、`agent-skills`、`agent-log` | 已实现 |
+| `agent-model` | 端点客户端配置、协议映射、SSE、重试、错误脱敏与分类、结构化诊断事件 | `agent-core` | 已实现 |
 | `agent-ext` | 工具扩展 supervisor、清单、stdio 协议 | `agent-core`、`agent-tools` | 预留 |
 | `agent-api` | HTTP/SSE 服务、启动器、进程监管 | `agent-runtime`、`agent-model`、`agent-ext`、`agent-log` | 预留 |
 | `agent-scheduler` | 队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
@@ -49,9 +49,10 @@ config.example.toml        # 配置模板，首次启动写入 <home>/config.tom
 agent/
   core/src/
     types.rs               # ContentPart、Message、TurnState、ContextLimits、SessionView
-    context.rs             # token 估算、前缀装配与降级、压缩切点与摘要提示
+    context.rs             # token 估算、前缀装配与降级、压缩切点、摘要与默认提示词
     session.rs             # turn 边界的会话维护与摘要生成
-    ports.rs               # Model、Store、Memory、SkillCatalog、Tool、Toolbox
+    model_call.rs          # 统一模型调用包装：usage 计量与 context.usage 日志
+    ports.rs               # ModelRequest、Model、Store、Memory、SkillCatalog、Tool、Toolbox
     executor.rs            # 三档配额 + 资源键互斥 + 有序扇入
     turn.rs                # Deps、TurnCtx、run_turn
   log/src/
@@ -78,16 +79,18 @@ agent/
     tools.rs               # 文件、搜索、前台 shell、artifact
     jobs.rs                # 后台 job 状态、取消、对账
   runtime/src/
-    config.rs              # 配置定位、加载、校验、隐私
-    lib.rs                 # Runtime：组装并驱动
+    config.rs              # 配置定位、加载、归一化、校验、隐私；ModelEntryConfig 拥有 TOML 与上下文/媒体字段
+    lib.rs                 # Runtime：组装并驱动；公开模型调用边界类型
     main.rs                # agent-config：校验与打印配置
   runtime/tests/
     config.rs              # 配置加载与校验测试
     cli.rs                 # agent-config 端到端测试
     turn.rs                # turn 级集成测试
   model/src/
-    lib.rs                 # Client：Model 端口实现、重试、取消
-    protocol.rs            # 协议派发与共享映射
+    lib.rs                 # Client：Model 端口实现、请求准备、重试、取消、日志
+    settings.rs            # ClientSettings、端点校验、thinking plan 解析
+    error.rs               # 供应商错误文本脱敏、截断与分类
+    protocol.rs            # 请求准备、协议派发、共享工具调用/usage/标记映射
     protocol/openai.rs     # OpenAI Chat Completions
     protocol/anthropic.rs  # Anthropic Messages
     sse.rs                 # SSE 帧解析
@@ -154,10 +157,10 @@ graph TD
   A --> R["agent-runtime"]
   A --> X["agent-ext"]
   A --> LG["agent-log"]
-  R --> C["agent-core"]
+  R -->|"TurnCtx.system_prompt"| C["agent-core"]
   R --> S["agent-store"]
   R --> T["agent-tools"]
-  R --> M["agent-model"]
+  R -->|"ClientSettings"| M["agent-model"]
   R --> MED["agent-media"]
   R --> MEM["agent-memory"]
   R --> SK["agent-skills"]
@@ -177,7 +180,7 @@ graph TD
   MEM --> MD["data/memory"]
   MED --> AD["data/attachments"]
   T --> W["Windows Job Object"]
-  C --> P["端口：Model / Store / Memory / SkillCatalog / Tool / Toolbox"]
+  C --> P["端口：ModelRequest / Model / Store / Memory / SkillCatalog / Tool / Toolbox"]
 ```
 
 异常分支：
@@ -227,10 +230,10 @@ flowchart LR
   PREFIX --> BUDGET["token 与请求体预算；前缀降级"]
   BUDGET -->|"超软阈值 / 请求体超限"| COMPACT["摘要旧 step 并写 Compaction 事件"]
   COMPACT --> BUDGET
-  BUDGET -->|预算内| MODEL["Model.complete"]
+  BUDGET -->|预算内| MODEL["invoke_model(ModelRequest)"]
   BUDGET -->|无法再降| LOCAL["Store.end（context_exhausted，本地）"]
   MODEL -->|供应商错误| MERR["TurnError::Model"]
-  MODEL -->|context_too_large| COMPACT
+  MODEL -->|主调用 context_too_large| COMPACT
   MODEL -->|第二次仍超限| CEND["Store.end（context_exhausted）"]
   MODEL --> STEP{"要执行工具 且 step >= max_steps"}
   STEP -.->|是| ENDS["Store.end 终止（step_limit）"]
@@ -279,7 +282,7 @@ flowchart LR
 新增一层时先改本文件，再写代码。
 
 - **上下文管理**：`agent-core::context` 负责 token 估算、前缀装配与降级、压缩切点与摘要提示；`agent-core` 内部的私有 `session` 模块在 turn 入口维护会话摘要；`turn.rs` 编排循环、压缩与本地预检；事件归 `agent-store`。设计见 [context.md](design/context.md)。
-- **模型客户端**：`agent-model` 实现 `Model`。负责供应商协议、流式累积、总时限、输入上限、重试、取消与结构化诊断事件。模型能力与端点兼容项由 `ModelSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
+- **模型客户端**：`agent-model` 实现 `Model`。负责端点配置 `ClientSettings`、供应商协议、流式累积、总时限、输入上限、重试、取消、错误脱敏与分类以及结构化诊断事件。`[model.*]` TOML 字段、默认值、`context_window`、`input` 与交叉约束由 `agent-runtime` 持有；Agent 默认系统提示词归 `agent-core`，通过 `ModelRequest.system` 显式传入。模型能力与端点兼容项由 `ClientSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
 - **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。

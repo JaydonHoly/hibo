@@ -88,36 +88,48 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
-/// 模型端口。实现方负责供应商协议、流式累积、重试与取消。
+/// 模型调用的诊断用途标签。只用于日志与计量，不改变模型请求语义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelCallPurpose {
+    Step,
+    TruncatedRewrite,
+    WrapUp,
+    Summary,
+}
+
+impl ModelCallPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::TruncatedRewrite => "rewrite",
+            Self::WrapUp => "wrap_up",
+            Self::Summary => "summary",
+        }
+    }
+}
+
+/// 一次模型调用的完整输入。
+///
+/// `system` 是调用方已确定的最终系统提示词；空串表示不发送 system。
+/// `thinking` 覆盖模型的默认级别；`None` 使用模型默认值，`Some("off")` 关闭。
+/// `turn_id` 用于诊断关联和确定性退避抖动，不进入供应商请求体。
+/// 返回的 `tool_calls` 必须带唯一 `id`：观察按 `id` 关联，重复 id 会让两个调用塌成一个。
+#[derive(Clone, Copy)]
+pub struct ModelRequest<'a> {
+    pub turn_id: &'a str,
+    pub step: u32,
+    pub purpose: ModelCallPurpose,
+    pub system: &'a str,
+    pub thinking: Option<&'a str>,
+    pub messages: &'a [Message],
+    pub tools: &'a [ToolSpec],
+    pub cancel: &'a CancellationToken,
+}
+
+/// 模型端口。实现方负责供应商协议、流式累积、重试、取消与 usage 提取。
 #[async_trait]
 pub trait Model: Send + Sync {
-    /// `turn_id` 只用于诊断事件关联，不进入供应商请求体。
-    /// `thinking` 覆盖模型的默认 thinking 级别；`None` 用配置默认值。
-    /// 返回的 `tool_calls` 必须带唯一 `id`：观察按 `id` 关联，重复 id 会让两个调用塌成一个。
-    async fn complete(
-        &self,
-        turn_id: &str,
-        thinking: Option<&str>,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError>;
-
-    /// 用独立系统提示词调用一次模型。摘要等内部调用使用，避免继承 Agent 指令。
-    /// 默认实现忽略覆盖并调用 `complete`，供测试替身复用。
-    async fn complete_with_system(
-        &self,
-        turn_id: &str,
-        thinking: Option<&str>,
-        system_prompt: &str,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ModelError> {
-        let _ = system_prompt;
-        self.complete(turn_id, thinking, messages, tools, cancel)
-            .await
-    }
+    async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError>;
 }
 
 /// Turn 状态的唯一所有者。实现方负责持久化、租约与恢复。

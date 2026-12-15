@@ -46,18 +46,18 @@
 | `sse.close` | Node | info | turn_id, reason |
 | `ext.load` | Node | info | id, version |
 | `ext.reload` | Node | warn | id, ok, error |
-| `model.request` | Rust | debug | turn_id, protocol, model, attempt |
-| `model.retry` | Rust | warn | turn_id, protocol, model, attempt, code, status, delay_ms |
-| `model.error` | Rust | error | turn_id, protocol, model, attempts, code, status, retryable, elapsed_ms |
-| `model.done` | Rust | debug | turn_id, protocol, model, attempts, elapsed_ms, text_len, tool_calls, stop_reason |
-| `context.usage` | Rust | debug | turn_id, step, estimated, input_tokens, output_tokens, ratio |
+| `model.request` | Rust | debug | turn_id, step, purpose, protocol, model, attempt |
+| `model.retry` | Rust | warn | turn_id, step, purpose, protocol, model, attempt, code, status, delay_ms |
+| `model.error` | Rust | error | turn_id, step, purpose, protocol, model, attempts, code, status, retryable, elapsed_ms |
+| `model.done` | Rust | debug | turn_id, step, purpose, protocol, model, attempts, elapsed_ms, text_len, tool_calls, stop_reason |
+| `context.usage` | Rust | debug | turn_id, step, purpose, estimated, input_tokens, output_tokens, ratio |
 | `context.warning` | Rust | warn | turn_id, step, projected, available, ratio, reason（可选） |
 | `context.compact` | Rust | warn | turn_id, step, kept_from_step, projected, available, payload, body_limit |
 | `context.degrade` | Rust | warn | turn_id, step, 各组件截断/省略计数与名称、notices_omitted |
 | `context.memory_failed` | Rust | warn | turn_id, step, error |
 | `context.exhausted` | Rust | warn | turn_id, step, reason, projected, available；请求体分支另带 payload, body_limit |
 
-`code` 稳定，可供脚本匹配。`message` 只供人读。配置/校验错误另有 `field` 与 `fix`；`model.error` 用 `code`、`status`、`retryable` 定位，不带 `field`/`fix`。取消不是失败；`model.error` 在 `code=cancelled` 时降为 `debug`。
+`code` 稳定，可供脚本匹配。`message` 只供人读。配置/校验错误另有 `field` 与 `fix`；`model.error` 用 `code`、`status`、`retryable` 定位，不带 `field`/`fix`。取消不是失败；`model.error` 在 `code=cancelled` 时降为 `debug`。`purpose` 取值 `step`、`rewrite`、`wrap_up`、`summary`，只用于诊断；`model.retry` 只在确实会开始下一次尝试时发出；`model.error` 在任何失败结束时发出一次，入口校验失败或调用尚未尝试时 `attempts` 为 0。
 
 ## 5. 关联字段
 
@@ -82,7 +82,7 @@
 - 不记录 api key、token、供应商响应体。
 - 配置解析错误只写位置与原因，不写配置原文。api_key 的值脱敏。见 [config.md](config.md)。
 - 不默认记录用户消息、prompt、工具参数原文。需要时用 `HIP_LOG=debug` 临时打开，且只在本机。
-- `model.*` 事件只记录元数据：协议、模型 id、尝试次数、错误码、状态码、耗时、文本长度、工具调用数、结束原因。不记录 prompt、messages、工具参数、供应商响应体。
+- `model.*` 事件只记录元数据：协议、模型 id、调用用途与步数、尝试次数、错误码、状态码、耗时、文本长度、工具调用数、结束原因。不记录 prompt、messages、工具参数、供应商响应体。
 - `model.error` 不记录 `message`，因为 message 可能含供应商原文。用 `code`、`status`、`retryable` 定位。
 - 日志目录 `0700`，文件 `0600`（Unix）。
 - 目录或文件不可写时降级为仅 stderr，并在 stderr 说明原因。进程不退出。

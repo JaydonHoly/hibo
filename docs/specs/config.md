@@ -99,7 +99,10 @@
 - Anthropic adaptive 模式需要 effort 能映射到 `low`/`medium`/`high`/`xhigh`/`max`。
 - OpenAI-only 的 compat 字段在 Anthropic 下拒绝，Anthropic-only 字段在 OpenAI 兼容端点下拒绝。
 - `reasoning_effort_map` 的键必须是合法 thinking 级别。值必须是供应商接受的 effort。
-- `Model::complete` 的 thinking 参数可按调用覆盖模型默认值；`None` 用默认值，`off` 禁用。
+- `ModelRequest.thinking` 可按调用覆盖模型默认值；`None` 用默认值，`off` 禁用。
+- `[model.*]` 的 TOML 结构、默认值、归一化、告警、`context_window`、`input` 与 `max_tokens < context_window` 交叉约束归 runtime 配置层。provider、`base_url` 形态与凭据、模型 id、timeout、请求体上限、`max_tokens` 范围、thinking 与 compat 组合由 `agent-model::ClientSettings::validate` 单一实现校验；配置层映射为现有 `CONFIG_*` 字段错误，`Client::new` 对直接库调用者复用同一校验。
+- `agent.system_prompt` 缺省时由 runtime 使用 `agent-core::DEFAULT_SYSTEM_PROMPT`；模型客户端只接收调用方在请求中给出的最终系统提示词。
+- `[model.*]` 按以下顺序校验并返回首个错误：provider/base_url/model → `context_window` → `input` → timeout/总时限/请求体上限/`max_tokens` 范围 → `max_tokens < context_window` → thinking 与 `requires_reasoning_content` → 协议专属 compat 与映射表。
 - 当前 schema 没有 `[server]`。服务端监听地址由启动器固定为 loopback 临时端口，不来自配置。
 - `[web]` 段随 P0 加入，加入时按第 3 节演进。
 - 未知字段拒绝。配置错误不会静默忽略。
@@ -204,7 +207,7 @@ graph TD
   CLI["agent-config"] --> CFG["agent-runtime::config"]
   CLI --> LOG["agent-log"]
   CFG --> CORE["agent-core::Limits"]
-  CFG --> MODEL["agent-model：ModelSettings / Protocol"]
+  CFG --> MODEL["agent-model：ClientSettings::validate / Protocol"]
   CFG --> FILE["<home>/config.toml"]
   CFG --> LOG
   API["agent-api（预留）"] -.-> CFG
@@ -230,7 +233,9 @@ flowchart TD
   PARSE -->|语法或 schema| E3["CONFIG_PARSE（位置 + 脱敏）"]
   PARSE --> NORM["normalize"]
   NORM --> VAL["validate"]
-  VAL -->|字段| E4["CONFIG_FIELD"]
+  VAL -->|端点/协议字段| CS["agent-model::ClientSettings::validate"]
+  VAL -->|上下文窗口/输入模态/交叉约束| CV["runtime 配置约束"]
+  CS -->|字段| E4["CONFIG_FIELD"]
   VAL -->|数值| E5["CONFIG_LIMIT"]
   VAL --> WARN["warnings"]
   WARN --> SHOW["show"]

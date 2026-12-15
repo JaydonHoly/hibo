@@ -51,11 +51,11 @@ dependencies = [
  "chrono",
  "futures-util",
  "reqwest",
- "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

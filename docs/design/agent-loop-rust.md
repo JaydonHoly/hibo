@@ -202,9 +202,9 @@ pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 2. 先写 `tool_result`，再写 `observation`，同一事务。
 3. 每个 await 点都受 turn token 约束。
 4. 调模型后、冻结前检查 `TurnCtx.max_steps`。到上限且响应要执行工具时，让模型在不带工具的情况下收尾，再写 `step_limit` 终止。收尾调用失败时写系统提示，用户总能拿到一句结束语。最终回答不占批数。
-5. 终止只写一次。写入后重入直接返回，不再调模型，也不重复同一个失败。文字回答被截断时，把截断原因回灌给模型重写一次；仍截断时按 `truncated` 终止并交付原文。
+5. 终止只写一次。写入后重入直接返回，不再调模型，也不重复同一个失败。文字回答被截断时，把截断原因回灌给模型重写一次；候选非空且不带工具调用时交付候选，候选仍截断时按 `truncated` 终止；候选为空、带工具调用或调用失败时交付原回答并按 `truncated` 终止。步数收尾调用失败时写系统提示作为结束语。所有模型调用经统一包装记录 usage 与 `ContextMeter` 校准。
 
-`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、冻结重放、调用期间续租、租约丢失取消。模型端口带 `turn_id`，只用于诊断事件关联，不进入供应商请求体。`TurnCtx.thinking` 覆盖模型默认 thinking 级别；`None` 用配置默认值。
+`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、冻结重放、调用期间续租、租约丢失取消。模型端口通过 `ModelRequest` 携带 `turn_id`、`step`、`purpose`、最终系统提示词与 thinking 覆盖值；`turn_id` 用于诊断事件关联和可复现退避抖动，不进入供应商请求体。`TurnCtx.system_prompt` 是 runtime 解析后的最终系统提示词；`TurnCtx.thinking` 覆盖模型默认 thinking 级别，`None` 用配置默认值。
 
 ## 5. 前台扇出
 

@@ -4,8 +4,9 @@ use crate::context::{
     estimate_messages, estimate_payload_bytes, estimate_tokens, summary_prompt, truncate_tokens,
     SUMMARY_SYSTEM_PROMPT,
 };
+use crate::model_call::invoke_model;
 use crate::turn::{Deps, TurnCtx, TurnError};
-use crate::{Message, ModelErrorKind, SessionTurn, Usage};
+use crate::{Message, ModelCallPurpose, ModelErrorKind, ModelRequest, SessionTurn, Usage};
 
 /// 把超出保留条件的已结束 turn 折进会话摘要。
 /// 摘要写入会话日志后再次调用不会重复触发模型调用。
@@ -78,19 +79,19 @@ pub(crate) async fn summarize(
         text: prompt,
         attachments: Vec::new(),
     };
+    let messages = [request];
+    let request = ModelRequest {
+        turn_id: &ctx.turn,
+        step: 0,
+        purpose: ModelCallPurpose::Summary,
+        system: SUMMARY_SYSTEM_PROMPT,
+        thinking: Some("off"),
+        messages: &messages,
+        tools: &[],
+        cancel: &ctx.cancel,
+    };
     let mut usage = None;
-    let summary = match deps
-        .model
-        .complete_with_system(
-            &ctx.turn,
-            Some("off"),
-            SUMMARY_SYSTEM_PROMPT,
-            &[request],
-            &[],
-            &ctx.cancel,
-        )
-        .await
-    {
+    let summary = match invoke_model(deps, request, estimate).await {
         Ok(response) if !response.text.trim().is_empty() => {
             usage = response.usage;
             response.text.trim().to_owned()
@@ -98,9 +99,6 @@ pub(crate) async fn summarize(
         Err(error) if error.kind == ModelErrorKind::Cancelled => return Err(TurnError::Cancelled),
         _ => fallback_summary(previous, dropped.len()),
     };
-    if let Some(reported) = usage {
-        deps.meter.record(estimate.max(1), reported.input_tokens);
-    }
     let summary = truncate_tokens(&summary, ctx.context.summary_max_tokens);
     Ok((summary, usage))
 }

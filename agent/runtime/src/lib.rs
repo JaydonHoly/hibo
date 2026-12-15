@@ -5,7 +5,7 @@
 
 pub mod config;
 
-use agent_core::{estimate_tokens, run_turn, Deps, Executor, Memory, SkillCatalog};
+use agent_core::{estimate_tokens, run_turn, Deps, Executor};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,23 +14,20 @@ pub use config::Config;
 
 pub use agent_core::{
     ActiveSkill, Compaction, ContentPart, ContextLimits, ContextMeter, ContextPressure, EndReason,
-    ExecClass, Lease, Limits, MemoryRecord, MemoryWrite, Message, Model, ModelError, ModelResponse,
-    Observation, Outcome, SessionView, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError,
-    ToolErrorCode, Toolbox, TurnState,
+    ExecClass, Lease, Limits, Memory, MemoryRecord, MemoryWrite, Message, Model, ModelError,
+    ModelErrorKind, ModelResponse, Observation, Outcome, SessionView, SkillCatalog, Store, Tool,
+    ToolAccess, ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox, TurnCtx, TurnError,
+    TurnState, Usage,
 };
 
-/// 用配置中选中的模型条目构造客户端。系统提示词为空时使用内置指令。
+/// 用配置中选中的模型条目构造客户端。系统提示词由调用方在请求中传入。
 pub fn build_model(config: &Config) -> Result<agent_model::Client, ModelError> {
-    agent_model::Client::new(config.model().clone(), config.system_prompt())
+    agent_model::Client::new(config.model().client_settings())
 }
 
 /// 系统提示词的 token 估算，用于上下文预算。
 pub fn system_tokens(config: &Config) -> u64 {
-    let prompt = config
-        .system_prompt()
-        .filter(|prompt| !prompt.trim().is_empty())
-        .unwrap_or(agent_model::DEFAULT_SYSTEM_PROMPT);
-    estimate_tokens(prompt)
+    estimate_tokens(config.system_prompt_or_default())
 }
 
 /// 按配置组装标准工具箱。`[tools]` 覆盖在组装时生效；未知工具名报错。
@@ -202,8 +199,8 @@ api_key = "sk-secret"
         )
         .unwrap();
 
+        assert_eq!(config.system_prompt_or_default(), "be brief");
         let client = build_model(&config).unwrap();
-        assert_eq!(client.system_prompt(), "be brief");
         let text = format!("{client:?}");
         assert!(text.contains("openai-compatible"), "{text}");
         assert!(text.contains("\"m\""), "{text}");
@@ -222,8 +219,134 @@ model = "m"
         )
         .unwrap();
         assert_eq!(
-            build_model(&default_config).unwrap().system_prompt(),
-            agent_model::DEFAULT_SYSTEM_PROMPT
+            default_config.system_prompt_or_default(),
+            agent_core::DEFAULT_SYSTEM_PROMPT
+        );
+    }
+
+    #[tokio::test]
+    async fn rewrite_and_wrap_up_usage_update_the_shared_meter() {
+        use agent_core::{
+            ModelRequest, ModelResponse, ToolCall, TurnCtx, Usage, DEFAULT_SYSTEM_PROMPT,
+        };
+        use agent_store::JsonlStore;
+        use agent_tools::Registry;
+        use async_trait::async_trait;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use tokio_util::sync::CancellationToken;
+
+        struct Scripted(Mutex<VecDeque<ModelResponse>>);
+
+        #[async_trait]
+        impl Model for Scripted {
+            async fn complete(
+                &self,
+                _request: ModelRequest<'_>,
+            ) -> Result<ModelResponse, ModelError> {
+                Ok(self.0.lock().unwrap().pop_front().unwrap())
+            }
+        }
+
+        fn response(
+            text: &str,
+            stop_reason: Option<&str>,
+            tool_calls: Vec<ToolCall>,
+            usage: Option<Usage>,
+        ) -> ModelResponse {
+            ModelResponse {
+                text: text.to_owned(),
+                reasoning: None,
+                thinking: Vec::new(),
+                tool_calls,
+                stop_reason: stop_reason.map(str::to_owned),
+                usage,
+            }
+        }
+
+        fn turn_ctx(root: &Path, max_steps: u32) -> TurnCtx {
+            TurnCtx {
+                turn: "t1".to_owned(),
+                session: "s1".to_owned(),
+                owner: "test".to_owned(),
+                cancel: CancellationToken::new(),
+                budget: Duration::from_secs(2),
+                call_timeout: Duration::from_secs(1),
+                max_steps,
+                workspace: root.to_path_buf(),
+                thinking: None,
+                context: ContextLimits::default(),
+                system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
+                system_tokens: 0,
+            }
+        }
+
+        let usage = Some(Usage {
+            input_tokens: 1000,
+            output_tokens: 5,
+        });
+        let rewrite_root = std::env::temp_dir().join(format!(
+            "agent-runtime-meter-rewrite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&rewrite_root);
+        let store = Arc::new(JsonlStore::open(&rewrite_root).unwrap());
+        store.seed("t1", "s1", "hi").unwrap();
+        let model = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            response("cut", Some("length"), Vec::new(), None),
+            response("complete", None, Vec::new(), usage),
+        ]))));
+        let runtime = Runtime::new(
+            store,
+            model,
+            Arc::new(Registry::new()),
+            Limits {
+                parallel: 1,
+                heavy: 1,
+                in_flight: 2,
+            },
+            Duration::from_secs(1),
+        );
+        runtime.run_turn(&turn_ctx(&rewrite_root, 8)).await.unwrap();
+        assert!(
+            runtime.deps.meter.ratio() > 1.0,
+            "rewrite usage must calibrate the shared meter"
+        );
+
+        let wrap_root =
+            std::env::temp_dir().join(format!("agent-runtime-meter-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wrap_root);
+        let store = Arc::new(JsonlStore::open(&wrap_root).unwrap());
+        store.seed("t1", "s1", "hi").unwrap();
+        let model = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            response(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "c1".to_owned(),
+                    name: "echo".to_owned(),
+                    args: serde_json::json!({}),
+                    invalid: None,
+                }],
+                None,
+            ),
+            response("closing", None, Vec::new(), usage),
+        ]))));
+        let runtime = Runtime::new(
+            store,
+            model,
+            Arc::new(Registry::new()),
+            Limits {
+                parallel: 1,
+                heavy: 1,
+                in_flight: 2,
+            },
+            Duration::from_secs(1),
+        );
+        runtime.run_turn(&turn_ctx(&wrap_root, 0)).await.unwrap();
+        assert!(
+            runtime.deps.meter.ratio() > 1.0,
+            "wrap-up usage must calibrate the shared meter"
         );
     }
 }

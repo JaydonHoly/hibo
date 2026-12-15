@@ -5,6 +5,7 @@
 
 pub mod context;
 mod executor;
+mod model_call;
 mod ports;
 mod session;
 mod turn;
@@ -13,12 +14,12 @@ mod types;
 pub use context::{
     context_pressure, estimate_message, estimate_messages, estimate_payload_bytes, estimate_tokens,
     estimate_tools, plan_kept_step, render_skill, summary_prompt, truncate_tokens, ContextMeter,
-    ContextPressure, SUMMARY_SYSTEM_PROMPT,
+    ContextPressure, DEFAULT_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT,
 };
 pub use executor::{Executor, KeyedLock, Limits};
 pub use ports::{
-    resolve_path, Memory, Model, ModelError, ModelErrorKind, SkillCatalog, Store, Tool, ToolSpec,
-    Toolbox,
+    resolve_path, Memory, Model, ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest,
+    SkillCatalog, Store, Tool, ToolSpec, Toolbox,
 };
 pub use turn::{run_turn, Deps, TurnCtx, TurnError};
 pub use types::{

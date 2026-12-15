@@ -3,11 +3,12 @@ use crate::context::{
     estimate_payload_bytes, estimate_tools, plan_kept_step, ContextMeter, ContextPressure,
     PrefixDegrade, PrefixSources,
 };
+use crate::model_call::invoke_model;
 use crate::session::{summarize, summary_char_budget};
 use crate::{
-    ContextLimits, EndReason, Executor, Memory, Message, Model, ModelError, ModelErrorKind,
-    ModelResponse, Observation, Outcome, SessionView, SkillCatalog, Store, ToolCall, ToolCtx,
-    ToolError, ToolSpec, Toolbox,
+    ContextLimits, EndReason, Executor, Memory, Message, Model, ModelCallPurpose, ModelError,
+    ModelErrorKind, ModelRequest, ModelResponse, Observation, Outcome, SessionView, SkillCatalog,
+    Store, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -47,6 +48,8 @@ pub struct TurnCtx {
     pub thinking: Option<String>,
     /// 上下文预算与压缩参数。
     pub context: ContextLimits,
+    /// 本次 turn 使用的最终系统提示词。由组合根填入。
+    pub system_prompt: String,
     /// 系统提示词的估算 token。由组合根填入。
     pub system_tokens: u64,
 }
@@ -179,17 +182,18 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                         return Ok(());
                     }
                 };
-                let response = match deps
-                    .model
-                    .complete(
-                        &ctx.turn,
-                        ctx.thinking.as_deref(),
-                        &messages,
-                        &specs,
-                        &ctx.cancel,
-                    )
-                    .await
-                {
+                let request = ModelRequest {
+                    turn_id: &ctx.turn,
+                    step: state.step,
+                    purpose: ModelCallPurpose::Step,
+                    system: &ctx.system_prompt,
+                    thinking: ctx.thinking.as_deref(),
+                    messages: &messages,
+                    tools: &specs,
+                    cancel: &ctx.cancel,
+                };
+                let estimate = estimate_tokens_before(ctx, &messages, &specs);
+                let response = match invoke_model(deps, request, estimate).await {
                     Ok(response) => response,
                     Err(error) if error.kind == ModelErrorKind::ContextTooLarge => {
                         match recover_overflow(
@@ -208,19 +212,6 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                     Err(error) => return Err(model_failure(error)),
                 };
                 overflow_retry_step = None;
-                if let Some(usage) = response.usage {
-                    let estimate = estimate_tokens_before(ctx, &messages, &specs).max(1);
-                    deps.meter.record(estimate, usage.input_tokens);
-                    tracing::debug!(
-                        event = "context.usage",
-                        turn_id = %ctx.turn,
-                        step = state.step,
-                        estimated = estimate,
-                        input_tokens = usage.input_tokens,
-                        output_tokens = usage.output_tokens,
-                        ratio = deps.meter.ratio()
-                    );
-                }
                 // 观察按 call_id 关联。重复 id 无法一一对应，冻结后推进会永远失败。
                 // 协议实现已拒绝，这里拦住其他 Model 实现，避免写出无法推进的状态。
                 if let Some(id) = duplicate_tool_call_id(&response.tool_calls) {
@@ -231,49 +222,16 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 }
                 // 上限只拦新的工具批。已冻结的批次照常执行，文字回答直接终止。
                 if !response.tool_calls.is_empty() && state.step >= ctx.max_steps {
-                    match wrap_up(ctx, deps, &messages).await? {
-                        WrapOutcome::Text(closing) => {
-                            deps.store
-                                .end(&ctx.turn, EndReason::StepLimit, &closing)
-                                .await
-                                .map_err(TurnError::Store)?;
-                            return Ok(());
-                        }
-                        WrapOutcome::ContextTooLarge => {
-                            match recover_overflow(
-                                ctx,
-                                deps,
-                                &messages,
-                                &specs,
-                                &mut overflow_retry_step,
-                            )
-                            .await?
-                            {
-                                OverflowAction::Continue => continue,
-                                OverflowAction::Ended => return Ok(()),
-                            }
-                        }
-                    }
+                    let closing = wrap_up(ctx, deps, state.step, &messages).await?;
+                    deps.store
+                        .end(&ctx.turn, EndReason::StepLimit, &closing)
+                        .await
+                        .map_err(TurnError::Store)?;
+                    return Ok(());
                 }
                 // 文字回答被截断时先让模型重写一版。冻结的是最终交付的那一版。
                 let response = if response.tool_calls.is_empty() {
-                    match fit_within_limit(ctx, deps, &messages, response).await? {
-                        FitOutcome::Response(response) => response,
-                        FitOutcome::ContextTooLarge => {
-                            match recover_overflow(
-                                ctx,
-                                deps,
-                                &messages,
-                                &specs,
-                                &mut overflow_retry_step,
-                            )
-                            .await?
-                            {
-                                OverflowAction::Continue => continue,
-                                OverflowAction::Ended => return Ok(()),
-                            }
-                        }
-                    }
+                    fit_within_limit(ctx, deps, state.step, &messages, response).await?
                 } else {
                     response
                 };
@@ -391,6 +349,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 .into_iter()
                 .map(|call| {
                     let outcome = if let Some(reason) = call.invalid {
+                        let reason = format!("{reason}; retry the call with valid JSON");
                         Outcome::Err(ToolError::invalid_args(reason).to_string())
                     } else if attempted(&call) {
                         Outcome::Err(ToolError::uncertain(
@@ -847,21 +806,18 @@ async fn recover_overflow(
     Ok(OverflowAction::Ended)
 }
 
-enum FitOutcome {
-    Response(ModelResponse),
-    ContextTooLarge,
-}
-
 /// 输出被截断时，把截断原因告诉模型，让它重写一版落在上限内的回答。
-/// 只重试一次：仍被截断、回答为空或调用失败时，交付原文并保留 `truncated`。
+/// 只重试一次：候选非空且不带工具调用时交付候选（仍截断也交付并记 `truncated`）；
+/// 候选为空、带工具调用或调用失败时交付原回答并保留 `truncated`。
 async fn fit_within_limit(
     ctx: &TurnCtx,
     deps: &Deps,
+    step: u32,
     messages: &[Message],
     response: ModelResponse,
-) -> Result<FitOutcome, TurnError> {
+) -> Result<ModelResponse, TurnError> {
     if end_reason(&response) != EndReason::Truncated {
-        return Ok(FitOutcome::Response(response));
+        return Ok(response);
     }
     let mut retry = messages.to_vec();
     retry.push(Message::Assistant {
@@ -874,25 +830,24 @@ async fn fit_within_limit(
         text: TRUNCATED_NOTICE.to_owned(),
         attachments: Vec::new(),
     });
-    match deps
-        .model
-        .complete(&ctx.turn, ctx.thinking.as_deref(), &retry, &[], &ctx.cancel)
-        .await
-    {
+    let estimate = estimate_tokens_before(ctx, &retry, &[]);
+    let request = ModelRequest {
+        turn_id: &ctx.turn,
+        step,
+        purpose: ModelCallPurpose::TruncatedRewrite,
+        system: &ctx.system_prompt,
+        thinking: ctx.thinking.as_deref(),
+        messages: &retry,
+        tools: &[],
+        cancel: &ctx.cancel,
+    };
+    match invoke_model(deps, request, estimate).await {
         Ok(candidate) if !candidate.text.trim().is_empty() && candidate.tool_calls.is_empty() => {
-            Ok(FitOutcome::Response(candidate))
+            Ok(candidate)
         }
         Err(error) if error.kind == ModelErrorKind::Cancelled => Err(TurnError::Cancelled),
-        Err(error) if error.kind == ModelErrorKind::ContextTooLarge => {
-            Ok(FitOutcome::ContextTooLarge)
-        }
-        _ => Ok(FitOutcome::Response(response)),
+        _ => Ok(response),
     }
-}
-
-enum WrapOutcome {
-    Text(String),
-    ContextTooLarge,
 }
 
 /// 到上限后由模型收尾，用户拿到的是一句完整的结束语，不是中断。
@@ -900,25 +855,24 @@ enum WrapOutcome {
 async fn wrap_up(
     ctx: &TurnCtx,
     deps: &Deps,
+    step: u32,
     messages: &[Message],
-) -> Result<WrapOutcome, TurnError> {
-    let closing = deps
-        .model
-        .complete(
-            &ctx.turn,
-            ctx.thinking.as_deref(),
-            messages,
-            &[],
-            &ctx.cancel,
-        )
-        .await;
-    match closing {
-        Ok(response) if !response.text.trim().is_empty() => Ok(WrapOutcome::Text(response.text)),
+) -> Result<String, TurnError> {
+    let estimate = estimate_tokens_before(ctx, messages, &[]);
+    let request = ModelRequest {
+        turn_id: &ctx.turn,
+        step,
+        purpose: ModelCallPurpose::WrapUp,
+        system: &ctx.system_prompt,
+        thinking: ctx.thinking.as_deref(),
+        messages,
+        tools: &[],
+        cancel: &ctx.cancel,
+    };
+    match invoke_model(deps, request, estimate).await {
+        Ok(response) if !response.text.trim().is_empty() => Ok(response.text),
         Err(error) if error.kind == ModelErrorKind::Cancelled => Err(TurnError::Cancelled),
-        Err(error) if error.kind == ModelErrorKind::ContextTooLarge => {
-            Ok(WrapOutcome::ContextTooLarge)
-        }
-        _ => Ok(WrapOutcome::Text(step_limit_notice(ctx.max_steps))),
+        _ => Ok(step_limit_notice(ctx.max_steps)),
     }
 }
 

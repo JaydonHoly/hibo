@@ -20,6 +20,18 @@ pub enum Outcome {
     Cancelled,
 }
 
+impl Outcome {
+    /// 工具观察进入模型上下文时的文本。协议映射与上下文估算共用这一份渲染。
+    pub fn text(&self) -> String {
+        match self {
+            Self::Ok(value) => value.to_string(),
+            Self::Err(message) => message.clone(),
+            Self::Timeout => "tool timed out".to_owned(),
+            Self::Cancelled => "tool cancelled".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
@@ -147,7 +159,7 @@ pub struct Lease {
 pub enum EndReason {
     /// 最终回答完整。
     Complete,
-    /// 重写一次后仍被输出上限截断。
+    /// 输出被上限截断：改写候选仍截断，或改写失败后交付原截断回答。
     Truncated,
     /// 达到工具批数上限。模型收尾后终止。
     StepLimit,
@@ -175,7 +187,7 @@ pub struct TurnState {
     pub step_starts: Vec<usize>,
     /// 最近一次压缩。`view_messages` 用它构造模型视图。
     pub compaction: Option<Compaction>,
-    /// 最近一次模型调用报告的 token 用量；用于校准与预算锚点。
+    /// 最近一次冻结模型响应的 token 用量；跨多次调用的校准由共享 `ContextMeter` 负责。
     pub last_usage: Option<Usage>,
     /// 当前 turn 是否已认领 turn 入口会话维护。
     pub session_maintained: bool,

@@ -7,8 +7,8 @@
 
 use agent_core::{ContextLimits, Limits, ToolAccess};
 use agent_model::{
-    is_thinking_level, AnthropicThinking, MaxTokensField, ModelSettings, Protocol,
-    DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_THINKING_BUDGET,
+    AnthropicThinking, ClientSettings, MaxTokensField, ModelCompat, Protocol, SettingIssueKind,
+    SettingsIssue, ThinkingFormat, DEFAULT_ANTHROPIC_MAX_TOKENS,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -29,9 +29,6 @@ const MAX_IN_FLIGHT: usize = 65536;
 const MAX_CALL_TIMEOUT_S: u64 = 3600;
 const MAX_BATCH_BUDGET_S: u64 = 86400;
 const MAX_STEPS: u32 = 10_000;
-const MAX_MODEL_TIMEOUT_S: u64 = 3600;
-const MAX_MODEL_BODY_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_MODEL_MAX_TOKENS: u64 = 1_000_000;
 const IO_FIX: &str = "check that the file is readable and not open in another program";
 
 #[derive(Debug, Clone)]
@@ -195,6 +192,201 @@ pub struct Normalized {
     pub change: &'static str,
 }
 
+/// `[model.<name>.compat]` 的 TOML schema。字段名、未知字段拒绝与默认值归 runtime。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CompatConfig {
+    pub requires_reasoning_content: bool,
+    pub requires_non_null_assistant_content: bool,
+    pub supports_usage_in_streaming: bool,
+    pub supports_finish_reason: bool,
+    #[serde(deserialize_with = "deserialize_thinking_format")]
+    pub thinking_format: Option<ThinkingFormat>,
+    pub reasoning_effort_map: BTreeMap<String, String>,
+    #[serde(deserialize_with = "deserialize_max_tokens_field")]
+    pub max_tokens_field: MaxTokensField,
+    #[serde(deserialize_with = "deserialize_anthropic_thinking")]
+    pub anthropic_thinking: AnthropicThinking,
+    pub thinking_budget_map: BTreeMap<String, u64>,
+}
+
+impl Default for CompatConfig {
+    fn default() -> Self {
+        Self {
+            requires_reasoning_content: false,
+            requires_non_null_assistant_content: false,
+            supports_usage_in_streaming: false,
+            supports_finish_reason: true,
+            thinking_format: None,
+            reasoning_effort_map: BTreeMap::new(),
+            max_tokens_field: MaxTokensField::MaxTokens,
+            anthropic_thinking: AnthropicThinking::Budget,
+            thinking_budget_map: BTreeMap::new(),
+        }
+    }
+}
+
+impl CompatConfig {
+    fn client_compat(&self) -> ModelCompat {
+        ModelCompat {
+            requires_reasoning_content: self.requires_reasoning_content,
+            requires_non_null_assistant_content: self.requires_non_null_assistant_content,
+            supports_usage_in_streaming: self.supports_usage_in_streaming,
+            supports_finish_reason: self.supports_finish_reason,
+            thinking_format: self.thinking_format,
+            reasoning_effort_map: self.reasoning_effort_map.clone(),
+            max_tokens_field: self.max_tokens_field,
+            anthropic_thinking: self.anthropic_thinking,
+            thinking_budget_map: self.thinking_budget_map.clone(),
+        }
+    }
+}
+
+fn deserialize_thinking_format<'de, D>(deserializer: D) -> Result<Option<ThinkingFormat>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value.as_deref() {
+        None => Ok(None),
+        Some("openai") => Ok(Some(ThinkingFormat::Openai)),
+        Some("deepseek") => Ok(Some(ThinkingFormat::Deepseek)),
+        Some("qwen") => Ok(Some(ThinkingFormat::Qwen)),
+        Some("zai") => Ok(Some(ThinkingFormat::Zai)),
+        Some(other) => Err(<D::Error as serde::de::Error>::unknown_variant(
+            other,
+            &["openai", "deepseek", "qwen", "zai"],
+        )),
+    }
+}
+
+fn deserialize_max_tokens_field<'de, D>(deserializer: D) -> Result<MaxTokensField, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "max_tokens" => Ok(MaxTokensField::MaxTokens),
+        "max_completion_tokens" => Ok(MaxTokensField::MaxCompletionTokens),
+        other => Err(<D::Error as serde::de::Error>::unknown_variant(
+            other,
+            &["max_tokens", "max_completion_tokens"],
+        )),
+    }
+}
+
+fn deserialize_anthropic_thinking<'de, D>(deserializer: D) -> Result<AnthropicThinking, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "budget" => Ok(AnthropicThinking::Budget),
+        "adaptive" => Ok(AnthropicThinking::Adaptive),
+        other => Err(<D::Error as serde::de::Error>::unknown_variant(
+            other,
+            &["budget", "adaptive"],
+        )),
+    }
+}
+
+/// `[model.*]` 条目的 TOML 配置。端点字段转成 `ClientSettings`；上下文与媒体能力留在 runtime。
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEntryConfig {
+    #[serde(default = "default_model_provider")]
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_model_timeout_s")]
+    pub timeout_s: u64,
+    #[serde(default = "default_model_total_timeout_s")]
+    pub call_total_timeout_s: u64,
+    #[serde(default = "default_model_body_bytes")]
+    pub max_request_body_bytes: u64,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
+    #[serde(default = "default_input")]
+    pub input: Vec<String>,
+    #[serde(default)]
+    pub compat: CompatConfig,
+}
+
+fn default_model_provider() -> String {
+    "openai-compatible".to_owned()
+}
+
+fn default_model_timeout_s() -> u64 {
+    120
+}
+
+fn default_model_total_timeout_s() -> u64 {
+    300
+}
+
+fn default_model_body_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+
+fn default_context_window() -> u64 {
+    128_000
+}
+
+fn default_input() -> Vec<String> {
+    vec!["text".to_owned()]
+}
+
+impl ModelEntryConfig {
+    pub fn client_settings(&self) -> ClientSettings {
+        ClientSettings {
+            provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            api_key: self.api_key.clone(),
+            timeout_s: self.timeout_s,
+            call_total_timeout_s: self.call_total_timeout_s,
+            max_request_body_bytes: self.max_request_body_bytes,
+            reasoning: self.reasoning,
+            thinking: self.thinking.clone(),
+            max_tokens: self.max_tokens,
+            compat: self.compat.client_compat(),
+        }
+    }
+
+    /// 模型是否接受某个输入模态。
+    pub fn accepts(&self, modality: &str) -> bool {
+        self.input.iter().any(|item| item == modality)
+    }
+}
+
+impl fmt::Debug for ModelEntryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelEntryConfig")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("timeout_s", &self.timeout_s)
+            .field("call_total_timeout_s", &self.call_total_timeout_s)
+            .field("max_request_body_bytes", &self.max_request_body_bytes)
+            .field("reasoning", &self.reasoning)
+            .field("thinking", &self.thinking)
+            .field("max_tokens", &self.max_tokens)
+            .field("context_window", &self.context_window)
+            .field("input", &self.input)
+            .field("compat", &self.compat)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -204,7 +396,7 @@ pub struct Config {
     pub storage: StorageConfig,
     pub agent: AgentConfig,
     #[serde(default)]
-    pub model: BTreeMap<String, ModelSettings>,
+    pub model: BTreeMap<String, ModelEntryConfig>,
     #[serde(default)]
     pub limits: LimitsConfig,
     /// 上下文预算与压缩参数。
@@ -441,13 +633,19 @@ impl Config {
     }
 
     /// 当前选中的模型条目。`validate` 保证该条目存在。
-    pub fn model(&self) -> &ModelSettings {
+    pub fn model(&self) -> &ModelEntryConfig {
         &self.model[&self.agent.model]
     }
 
-    /// 用户提供的系统提示词。缺省时由模型客户端使用内置指令。
+    /// 用户提供的系统提示词。缺省时使用内置指令。
     pub fn system_prompt(&self) -> Option<&str> {
         self.agent.system_prompt.as_deref()
+    }
+
+    /// 最终生效的系统提示词。模型客户端只接收调用方传入的值。
+    pub fn system_prompt_or_default(&self) -> &str {
+        self.system_prompt()
+            .unwrap_or(agent_core::DEFAULT_SYSTEM_PROMPT)
     }
 
     pub fn limits(&self) -> Limits {
@@ -776,31 +974,10 @@ impl Config {
                     "rename one of them",
                 ));
             }
-            if Protocol::parse(&model.provider).is_none() {
-                let fix = format!("use one of: {}", Protocol::IDS.join(", "));
-                return Err(self.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.provider"),
-                    format!("provider {:?} is not supported; {fix}", model.provider),
-                    &fix,
-                ));
-            }
-            if let Err(message) = validate_base_url(&model.base_url) {
-                return Err(self.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.base_url"),
-                    message,
-                    "use a full URL, for example https://api.deepseek.com",
-                ));
-            }
-            if model.model.is_empty() {
-                return Err(self.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.model"),
-                    "model name is empty",
-                    "set the provider model id",
-                ));
-            }
+            let settings = model.client_settings();
+            settings
+                .validate_identity()
+                .map_err(|issue| self.model_issue(name, issue))?;
             if model.context_window == 0 || model.context_window > 100_000_000 {
                 return Err(self.error(
                     "CONFIG_LIMIT",
@@ -819,49 +996,10 @@ impl Config {
                     ));
                 }
             }
-            if model.timeout_s == 0 || model.timeout_s > MAX_MODEL_TIMEOUT_S {
-                return Err(self.error(
-                    "CONFIG_LIMIT",
-                    &format!("model.{name}.timeout_s"),
-                    format!("timeout_s must be between 1 and {MAX_MODEL_TIMEOUT_S}"),
-                    "pick a timeout in seconds",
-                ));
-            }
-            if model.call_total_timeout_s == 0 || model.call_total_timeout_s > MAX_MODEL_TIMEOUT_S {
-                return Err(self.error(
-                    "CONFIG_LIMIT",
-                    &format!("model.{name}.call_total_timeout_s"),
-                    format!("call_total_timeout_s must be between 1 and {MAX_MODEL_TIMEOUT_S}"),
-                    "pick a total budget in seconds",
-                ));
-            }
-            if model.call_total_timeout_s < model.timeout_s {
-                return Err(self.error(
-                    "CONFIG_LIMIT",
-                    &format!("model.{name}.call_total_timeout_s"),
-                    "call_total_timeout_s must be at least timeout_s",
-                    "raise call_total_timeout_s or lower timeout_s",
-                ));
-            }
-            if model.max_request_body_bytes == 0
-                || model.max_request_body_bytes > MAX_MODEL_BODY_BYTES
-            {
-                return Err(self.error(
-                    "CONFIG_LIMIT",
-                    &format!("model.{name}.max_request_body_bytes"),
-                    format!("max_request_body_bytes must be between 1 and {MAX_MODEL_BODY_BYTES}"),
-                    "pick a request body limit in bytes",
-                ));
-            }
+            settings
+                .validate_limits()
+                .map_err(|issue| self.model_issue(name, issue))?;
             if let Some(max_tokens) = model.max_tokens {
-                if max_tokens == 0 || max_tokens > MAX_MODEL_MAX_TOKENS {
-                    return Err(self.error(
-                        "CONFIG_LIMIT",
-                        &format!("model.{name}.max_tokens"),
-                        format!("max_tokens must be between 1 and {MAX_MODEL_MAX_TOKENS}"),
-                        "pick an output token limit",
-                    ));
-                }
                 if max_tokens >= model.context_window {
                     return Err(self.error(
                         "CONFIG_LIMIT",
@@ -874,116 +1012,12 @@ impl Config {
                     ));
                 }
             }
-            if let Some(level) = &model.thinking {
-                if !is_thinking_level(level) {
-                    return Err(self.error(
-                        "CONFIG_FIELD",
-                        &format!("model.{name}.thinking"),
-                        format!(
-                            "thinking level {level:?} is not supported; use off, minimal, low, medium, high, xhigh, or max"
-                        ),
-                        "pick a supported thinking level",
-                    ));
-                }
-                if level != "off" {
-                    if !model.reasoning {
-                        return Err(self.error(
-                            "CONFIG_FIELD",
-                            &format!("model.{name}.thinking"),
-                            "thinking requires reasoning = true",
-                            "set reasoning = true for a thinking model",
-                        ));
-                    }
-                    if model.provider == "anthropic" {
-                        if model.compat.thinking_format.is_some() {
-                            return Err(self.error(
-                                "CONFIG_FIELD",
-                                &format!("model.{name}.compat.thinking_format"),
-                                "thinking_format is only for openai-compatible",
-                                "remove compat.thinking_format for Anthropic models",
-                            ));
-                        }
-                        validate_anthropic_thinking_config(self, name, model, level)?;
-                    } else if model.compat.thinking_format.is_none() {
-                        return Err(self.error(
-                            "CONFIG_FIELD",
-                            &format!("model.{name}.compat.thinking_format"),
-                            "thinking requires compat.thinking_format",
-                            "set compat.thinking_format to openai, deepseek, qwen, or zai",
-                        ));
-                    }
-                }
-            }
-            if model.compat.requires_reasoning_content && !model.reasoning {
-                return Err(self.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.compat.requires_reasoning_content"),
-                    "requires_reasoning_content needs reasoning = true",
-                    "set reasoning = true or remove the compat flag",
-                ));
-            }
-            if model.provider == "anthropic" {
-                if model.compat.requires_reasoning_content
-                    || model.compat.requires_non_null_assistant_content
-                    || model.compat.supports_usage_in_streaming
-                    || model.compat.thinking_format.is_some()
-                    || model.compat.max_tokens_field != MaxTokensField::MaxTokens
-                    || !model.compat.supports_finish_reason
-                {
-                    return Err(self.error(
-                        "CONFIG_FIELD",
-                        &format!("model.{name}.compat"),
-                        "this compat field is only for openai-compatible",
-                        "remove the OpenAI-only compat fields for Anthropic models",
-                    ));
-                }
-                if model.compat.anthropic_thinking == AnthropicThinking::Adaptive
-                    && !model.compat.thinking_budget_map.is_empty()
-                {
-                    return Err(self.error(
-                        "CONFIG_FIELD",
-                        &format!("model.{name}.compat.thinking_budget_map"),
-                        "thinking_budget_map is only for budget thinking",
-                        "remove the budget map or set anthropic_thinking = \"budget\"",
-                    ));
-                }
-                validate_thinking_budget_map(self, name, model)?;
-            } else if model.compat.anthropic_thinking != AnthropicThinking::Budget
-                || !model.compat.thinking_budget_map.is_empty()
-            {
-                return Err(self.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.compat.anthropic_thinking"),
-                    "anthropic_thinking fields are only for Anthropic models",
-                    "remove them for openai-compatible models",
-                ));
-            }
-            for level in model.compat.reasoning_effort_map.keys() {
-                if !is_thinking_level(level) {
-                    return Err(self.error(
-                        "CONFIG_FIELD",
-                        &format!("model.{name}.compat.reasoning_effort_map"),
-                        format!("reasoning_effort_map key {level:?} is not a thinking level"),
-                        "use off, minimal, low, medium, high, xhigh, or max as keys",
-                    ));
-                }
-            }
-            if model.provider == "anthropic"
-                && model.compat.anthropic_thinking == AnthropicThinking::Adaptive
-            {
-                for effort in model.compat.reasoning_effort_map.values() {
-                    if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-                        return Err(self.error(
-                            "CONFIG_FIELD",
-                            &format!("model.{name}.compat.reasoning_effort_map"),
-                            format!(
-                                "adaptive thinking effort {effort:?} must be low, medium, high, xhigh, or max"
-                            ),
-                            "map thinking levels to a supported effort",
-                        ));
-                    }
-                }
-            }
+            settings
+                .validate_thinking()
+                .map_err(|issue| self.model_issue(name, issue))?;
+            settings
+                .validate_compat()
+                .map_err(|issue| self.model_issue(name, issue))?;
         }
         let limits = &self.limits;
         if limits.parallel == 0 || limits.parallel > MAX_PARALLEL {
@@ -1079,6 +1113,19 @@ impl Config {
         }
         Ok(())
     }
+    fn model_issue(&self, name: &str, issue: SettingsIssue) -> ConfigError {
+        let code = match issue.kind {
+            SettingIssueKind::Field => "CONFIG_FIELD",
+            SettingIssueKind::Limit => "CONFIG_LIMIT",
+        };
+        self.error(
+            code,
+            &format!("model.{name}.{}", issue.field),
+            issue.message,
+            &issue.fix,
+        )
+    }
+
     fn error(
         &self,
         code: &'static str,
@@ -1167,172 +1214,6 @@ fn secret_values(raw: &str) -> Vec<String> {
         }
     }
     values
-}
-
-fn validate_base_url(base_url: &str) -> Result<(), String> {
-    let (scheme, rest) = base_url
-        .split_once("://")
-        .ok_or_else(|| "base_url must start with http:// or https://".to_owned())?;
-    if scheme != "http" && scheme != "https" {
-        return Err("base_url must start with http:// or https://".to_owned());
-    }
-    if rest.is_empty() {
-        return Err("base_url has no host".to_owned());
-    }
-    if rest.contains(['?', '#']) {
-        return Err("base_url must not contain a query or fragment".to_owned());
-    }
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() {
-        return Err("base_url has no host".to_owned());
-    }
-    if authority.contains('@') {
-        return Err("base_url must not contain credentials; use api_key".to_owned());
-    }
-    if authority.chars().any(char::is_whitespace) {
-        return Err("base_url host contains whitespace".to_owned());
-    }
-    let (host, port) = split_host_port(authority)?;
-    if host.is_empty() {
-        return Err("base_url has no host".to_owned());
-    }
-    if port == Some(0) {
-        return Err("base_url port must be between 1 and 65535".to_owned());
-    }
-    Ok(())
-}
-
-fn split_host_port(authority: &str) -> Result<(&str, Option<u16>), String> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, tail) = rest
-            .split_once(']')
-            .ok_or_else(|| "base_url has an unterminated IPv6 host".to_owned())?;
-        let port = match tail.strip_prefix(':') {
-            Some(port) => Some(parse_port(port)?),
-            None if tail.is_empty() => None,
-            None => return Err("base_url has an invalid host:port".to_owned()),
-        };
-        return Ok((host, port));
-    }
-    match authority.rsplit_once(':') {
-        None => Ok((authority, None)),
-        Some((host, port)) => {
-            if host.contains(':') {
-                return Err(
-                    "base_url must bracket the IPv6 host, for example http://[::1]:8080".to_owned(),
-                );
-            }
-            Ok((host, Some(parse_port(port)?)))
-        }
-    }
-}
-
-fn parse_port(value: &str) -> Result<u16, String> {
-    if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
-        return Err("base_url port is not a number".to_owned());
-    }
-    value
-        .parse::<u16>()
-        .map_err(|_| "base_url port must be between 1 and 65535".to_owned())
-}
-
-fn validate_anthropic_thinking_config(
-    config: &Config,
-    name: &str,
-    model: &ModelSettings,
-    level: &str,
-) -> Result<(), ConfigError> {
-    if level == "off" {
-        return Ok(());
-    }
-    let max_tokens = model.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
-    match model.compat.anthropic_thinking {
-        AnthropicThinking::Budget => {
-            let budget = model
-                .compat
-                .thinking_budget_map
-                .get(level)
-                .copied()
-                .ok_or_else(|| {
-                    config.error(
-                        "CONFIG_FIELD",
-                        &format!("model.{name}.compat.thinking_budget_map"),
-                        format!("no thinking budget configured for level {level:?}"),
-                        "add the level to compat.thinking_budget_map",
-                    )
-                })?;
-            if budget < MIN_THINKING_BUDGET {
-                return Err(config.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.compat.thinking_budget_map"),
-                    format!("thinking budget {budget} is below {MIN_THINKING_BUDGET}"),
-                    "raise the budget to at least 1024 tokens",
-                ));
-            }
-            if budget >= max_tokens {
-                return Err(config.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.compat.thinking_budget_map"),
-                    format!("thinking budget {budget} must be less than max_tokens {max_tokens}"),
-                    "raise max_tokens or lower the thinking budget",
-                ));
-            }
-        }
-        AnthropicThinking::Adaptive => {
-            let effort = model
-                .compat
-                .reasoning_effort_map
-                .get(level)
-                .map(String::as_str)
-                .unwrap_or(level);
-            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
-                return Err(config.error(
-                    "CONFIG_FIELD",
-                    &format!("model.{name}.compat.reasoning_effort_map"),
-                    format!(
-                        "adaptive thinking level {level:?} needs an effort mapping to low, medium, high, xhigh, or max"
-                    ),
-                    "map the level to a supported effort",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_thinking_budget_map(
-    config: &Config,
-    name: &str,
-    model: &ModelSettings,
-) -> Result<(), ConfigError> {
-    let max_tokens = model.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
-    for (level, budget) in &model.compat.thinking_budget_map {
-        if !is_thinking_level(level) {
-            return Err(config.error(
-                "CONFIG_FIELD",
-                &format!("model.{name}.compat.thinking_budget_map"),
-                format!("thinking_budget_map key {level:?} is not a thinking level"),
-                "use off, minimal, low, medium, high, xhigh, or max as keys",
-            ));
-        }
-        if *budget < MIN_THINKING_BUDGET {
-            return Err(config.error(
-                "CONFIG_FIELD",
-                &format!("model.{name}.compat.thinking_budget_map"),
-                format!("thinking budget {budget} is below {MIN_THINKING_BUDGET}"),
-                "raise the budget to at least 1024 tokens",
-            ));
-        }
-        if *budget >= max_tokens {
-            return Err(config.error(
-                "CONFIG_FIELD",
-                &format!("model.{name}.compat.thinking_budget_map"),
-                format!("thinking budget {budget} must be less than max_tokens {max_tokens}"),
-                "raise max_tokens or lower the thinking budget",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// 创建 home 目录。新目录在 Unix 设为 0700。已存在的目录不改权限。

@@ -1464,3 +1464,78 @@ disabled = [" bad "]
     .unwrap_err();
     assert_eq!(error.field(), Some("skills.disabled"));
 }
+
+#[test]
+fn context_window_and_max_tokens_cross_limit_are_runtime_rules() {
+    let zero = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+context_window = 0
+"#,
+        "zero-window",
+    )
+    .unwrap_err();
+    assert_eq!(zero.code(), "CONFIG_LIMIT");
+    assert_eq!(zero.field(), Some("model.m.context_window"));
+
+    let cross = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+context_window = 4096
+max_tokens = 4096
+"#,
+        "cross-limit",
+    )
+    .unwrap_err();
+    assert_eq!(cross.code(), "CONFIG_LIMIT");
+    assert_eq!(cross.field(), Some("model.m.max_tokens"));
+    assert!(cross.message().contains("context_window"), "{cross}");
+}
+
+#[test]
+fn model_validation_keeps_field_order_when_multiple_fields_are_invalid() {
+    let first = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+context_window = 0
+timeout_s = 0
+"#,
+        "order-context-before-timeout",
+    )
+    .unwrap_err();
+    assert_eq!(first.code(), "CONFIG_LIMIT");
+    assert_eq!(first.field(), Some("model.m.context_window"));
+
+    let second = parse(
+        r#"
+[agent]
+model = "m"
+
+[model.m]
+base_url = "https://example.com"
+model = "m"
+context_window = 4096
+max_tokens = 4096
+thinking = "high"
+"#,
+        "order-cross-before-thinking",
+    )
+    .unwrap_err();
+    assert_eq!(second.code(), "CONFIG_LIMIT");
+    assert_eq!(second.field(), Some("model.m.max_tokens"));
+}

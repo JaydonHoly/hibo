@@ -82,6 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace,
         thinking,
         context: config.context_limits(),
+        system_prompt: config.system_prompt_or_default().to_owned(),
         system_tokens: agent_runtime::system_tokens(&config),
     };
 
