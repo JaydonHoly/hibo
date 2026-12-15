@@ -37,7 +37,7 @@
 - `agent-log` 是叶子。它只写诊断记录，不读状态，不参与恢复。
 - 端口在 `agent-core` 定义，实现在外层。新增实现放对应的外层 crate。
 - 调用方不绕过 `agent-runtime` 直接写存储。写入路径只有一条。
-- `Store` 写方法（`seed` / `seed_parts` 创建入口除外）接收调用方租约；实现在写入前校验 session、owner 与有效期，租约不符时不写状态。
+- `Store` 写方法接收调用方租约；`JsonlStore` 的 `seed` / `seed_parts` 创建入口除外。实现在写入前校验 session、owner 与有效期，租约不符时不写状态。
 - 前端只调 `agent-api`，且必须经过 BFF。浏览器不直连 Rust，不持有 token。
 - BFF 不持有领域状态，不读 `data/`，不调模型。它只做协议转换与 UI 组合。
 - 配置只由 Rust 解析。Node 接收解析后的环境变量，不直接读 `config.toml`。合同见 [config.md](specs/config.md)。
@@ -264,9 +264,9 @@ flowchart LR
 
 | 状态 | 所有者 | 访问方式 |
 | --- | --- | --- |
-| 对话记录、冻结步、完成标记、压缩视图、入口维护标记 | `agent-store` | `Store` 端口；只追加；除 `seed` / `seed_parts` 创建 `User` 事件外，写前校验租约，回放得到状态 |
-| 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill`；除 `seed` 创建 `TurnStarted` 外，写方法校验租约 |
-| 会话租约与写路径 fencing | `agent-store` | `Store::acquire` / `renew` / `release`；除 `seed` / `seed_parts` 外的写方法校验 session、owner 与有效期 |
+| 对话记录、冻结步、完成标记、压缩视图、入口维护标记 | `agent-store` | `Store` 端口；只追加；除 `JsonlStore` 的 `seed` / `seed_parts` 创建 `User` 事件外，写前校验租约，回放得到状态 |
+| 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill`；除 `JsonlStore` 的 `seed` / `seed_parts` 创建 `TurnStarted` 外，写方法校验租约 |
+| 会话租约与写路径 fencing | `agent-store` | `Store::acquire` / `renew` / `release`；除 `JsonlStore` 的 `seed` / `seed_parts` 外的写方法校验 session、owner 与有效期 |
 | 长期记忆记录 | `agent-memory` | `Memory` 端口；`data/memory`；显式写入、TTL、取代标记 |
 | 附件原件与规范化表示 | `agent-media` | `data/attachments`；按内容哈希存储 |
 | Skill 目录 | `agent-skills` | 配置根目录下的 `SKILL.md`；激活状态在会话日志 |

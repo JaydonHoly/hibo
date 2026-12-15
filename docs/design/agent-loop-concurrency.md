@@ -65,8 +65,8 @@ N 是 worker 实例数。C 是每实例的 turn 槽位数。
 
 - 结果按 call_id 收集。
 - observation 顺序等于模型给出的顺序。完成顺序不影响结果。
-- 单个失败写 tool_result(error)，循环继续。
-- 单工具超时写 tool_result(timeout)，循环继续。
+- 单个失败写错误观察，循环继续。
+- 单工具超时写超时观察，循环继续。
 - 单批墙钟到期时，未完成的调用记 cancelled，循环继续。
 - 超过上限的调用排队，按到达顺序执行。不丢弃。
 
@@ -86,7 +86,7 @@ N 是 worker 实例数。C 是每实例的 turn 槽位数。
 
 - 身份：tool_call 的幂等键 = turn_id + step_index + call_id。执行前冻结。重试复用同一身份。
 - Step 落盘：模型响应完整落盘后冻结本批 tool_use。恢复时复用落盘批次，不再调模型。
-- 检查点：先写 tool_result，再写 observation。恢复时按 call_id 跳过已有结果的调用。
+- 检查点：`append` 按 call_id 逐条写 observation 并 `sync_data`，不是整批事务。`advance` 在观察数等于本批调用数时推进 step。恢复时按 call_id 跳过已有观察的调用；已 `attempt` 但无观察的调用写 `uncertain` 观察。
 - 租约：TTL 加心跳，按 TTL/3 续租。续租失败立即取消 turn，按 busy 上报。租约过期后，其他 worker 可接管。Store 的每次状态写入都在写锁内校验租约 session、owner 与有效期；失租后的写入被拒绝，不推进状态。
 - 取消：turn 级取消令牌广播到所有前台工具。等全部前台子任务结束后释放租约。turn 取消后循环终止。后台 job 不受影响。
 - 重试：模型调用有上限与退避。工具不自动重试副作用类调用。由模型决定是否再调。

@@ -618,7 +618,10 @@ impl Store for JsonlStore {
         let _guard = self.write.lock().unwrap();
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
-        if data.step != step || data.done.len() != expected {
+        if data.step != step {
+            return Err(format!("step mismatch: expected {}, got {step}", data.step));
+        }
+        if data.done.len() != expected {
             return Ok(false);
         }
         self.write_event_locked(turn, &Event::Advance { step })?;
@@ -917,6 +920,19 @@ mod tests {
         assert_eq!(store.load("t1").await.unwrap().attempts.len(), 3);
         assert!(store.advance(&lease, "t1", 0, 0).await.unwrap());
         assert!(store.load("t1").await.unwrap().attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn advance_requires_current_step_and_complete_batch() {
+        let store = JsonlStore::open(root("advance-check")).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+
+        assert!(store.advance(&lease, "t1", 1, 0).await.is_err());
+        assert!(!store.advance(&lease, "t1", 0, 1).await.unwrap());
+        assert_eq!(store.load("t1").await.unwrap().step, 0);
+        assert!(store.advance(&lease, "t1", 0, 0).await.unwrap());
+        assert_eq!(store.load("t1").await.unwrap().step, 1);
     }
 
     #[tokio::test]

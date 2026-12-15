@@ -194,7 +194,7 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 
             // 5. 写 observation 并推进 step；写入都校验租约。
             deps.store
-                .append(&lease, &ctx.turn, state.step, &outcomes)
+                .append(&lease, &ctx.turn, state.step, &observations)
                 .await
                 .map_err(TurnError::Store)?;
             if !deps
@@ -225,11 +225,11 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 顺序约束：
 
 1. 先冻结模型响应，再执行工具。否则恢复时会重新调模型，`call_id` 变化，幂等键失效。
-2. 先写 `tool_result`，再写 `observation`，同一事务。
+2. 工具结果只写 `observation` 事件。`append` 按 `call_id` 去重并保持输入顺序，逐条写事件并 `sync_data`；整批不是原子事务，崩溃可留下已写前缀。恢复时已落盘的观察跳过；已 `attempt` 但未落盘结果的调用写 `uncertain` 观察；`advance` 仅在观察数等于本批调用数时写。
 3. 每个 await 点都受 turn token 约束。
 4. 调模型后、冻结前检查 `TurnCtx.max_steps`。到上限且响应要执行工具时，让模型在不带工具的情况下收尾，再写 `step_limit` 终止。收尾调用失败、拿不到文字或结束语被截断时写系统提示，用户总能拿到完整结束语。最终回答不占批数。
 5. 终止只写一次。写入后重入直接返回，不再调模型，也不重复同一个失败。文字回答被截断时，把截断原因回灌给模型重写一次；候选非空且不带工具调用时交付候选，候选仍截断时按 `truncated` 终止；候选为空、带工具调用或调用失败时交付原回答并按 `truncated` 终止。主调用超窗时同一 step 的压缩重试标记随 `Compaction` 事件持久化，恢复后不重复压缩。所有模型调用经统一包装记录 usage 与 `ContextMeter` 校准。
-6. 除 turn 创建入口 `seed` / `seed_parts` 外，所有状态写入都携带租约并在 Store 写锁内校验；租约丢失或过期时写失败，Turn 不推进状态。工具通过 `ToolCtx.lease` 写入会话状态。响应结构校验只在 `agent-model` 协议入口执行。
+6. 除 turn 创建入口 `JsonlStore::seed` / `seed_parts` 外，所有状态写入都携带租约并在 Store 写锁内校验；租约丢失或过期时写失败，Turn 不推进状态。工具通过 `ToolCtx.lease` 写入会话状态。响应结构校验只在 `agent-model` 协议入口执行。
 
 `agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、工具批失租拒绝写入、冻结重放、调用期间续租、租约丢失取消、跨恢复超窗重试守卫、收尾截断回退。模型端口通过 `ModelRequest` 携带 `turn_id`、`step`、`purpose`、最终系统提示词与 thinking 覆盖值；`turn_id` 用于诊断事件关联和可复现退避抖动，不进入供应商请求体。`TurnCtx.system_prompt` 是 runtime 解析后的最终系统提示词；`TurnCtx.thinking` 覆盖模型默认 thinking 级别，`None` 用配置默认值。响应结束原因由 `agent-model` 归一为 `ModelResponse.finish`；Turn 不再解析供应商原始字符串，也不重复校验响应结构。
 
@@ -576,16 +576,18 @@ wake turn 幂等：队列里用 `<session>.<job>.wake` 文件名。已存在就�
 turns/<turn>.jsonl
   {"type":"user","session":"s1","text":"…"}
   {"type":"frozen","step":0,"response":{…}}
+  {"type":"attempt","step":0,"calls":["c1"]}
   {"type":"observation","step":0,"call_id":"c1","outcome":{"kind":"Ok","value":…}}
   {"type":"advance","step":0}
-  {"type":"finish","text":"…"}
+  {"type":"end","reason":"complete","text":"…"}
 ```
 
 规则：
 
 - 一行一个事件。写完 `sync_data`。
 - 回放顺序 fold。同一 `call_id` 只记一次。
-- `advance` 只在观察数等于本批调用数时写。
+- `append` 要求 step 是当前 step；按 `call_id` 去重并保持输入顺序。每条观察单独持久化，不是整批事务。
+- `advance` 要求 step 是当前 step；step 不匹配返回错误。观察数不等于本批调用数时返回 `Ok(false)` 不写。成功后推进 step，清空 frozen / attempts / done / overflow_retried_step。
 - `frozen` 行先于任何工具副作用。
 - 文件名只允许字母、数字、`-`、`_`、`.`。禁止 `..`。
 

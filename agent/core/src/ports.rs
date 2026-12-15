@@ -142,7 +142,7 @@ pub trait Model: Send + Sync {
 ///
 /// 所有会修改 turn 或会话记录的方法都接收调用方持有的 `lease`。
 /// 实现方必须在写入前校验该租约仍属于调用方（session 匹配、owner 匹配、未过期）；
-/// 租约不匹配时不得写入任何状态。`seed` / `seed_parts` 是 turn 创建入口，不受租约约束。
+/// 租约不匹配时不得写入任何状态。turn 创建入口不在本 trait 上，不受租约约束。
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, String>;
@@ -167,6 +167,10 @@ pub trait Store: Send + Sync {
         step: u32,
         calls: &[String],
     ) -> Result<(), String>;
+    /// 追加本 step 的工具观察。
+    /// 前置：租约有效；`step` 是当前 step；调用方保证 observations 属于本 step 的冻结批次。
+    /// 按输入顺序逐条写入，跳过已存在于 done 的 `call_id`。每条观察单独持久化并 sync，
+    /// 不是整批事务；失败时已写入的前缀保留。实现方不校验 `call_id` 归属。
     async fn append(
         &self,
         lease: &Lease,
@@ -174,6 +178,12 @@ pub trait Store: Send + Sync {
         step: u32,
         observations: &[Observation],
     ) -> Result<(), String>;
+    /// 观察齐备时推进 step。
+    /// 前置：租约有效；`step` 是当前 step；`expected` 是本 step 冻结批次的调用数。
+    /// 返回 `Ok(false)` 表示观察数不等于 `expected`，不写状态。
+    /// step 不匹配、租约无效或 I/O 失败返回 `Err`。
+    /// 后置（返回 `Ok(true)`）：step 加一，清空 frozen、attempts、done 与 overflow_retried_step。
+    /// 观察数按 done 计数，不校验 `call_id` 是否属于冻结批次。
     async fn advance(
         &self,
         lease: &Lease,
