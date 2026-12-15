@@ -31,12 +31,17 @@ async fn run(
     args: Value,
 ) -> Result<Value, ToolError> {
     let cancel = CancellationToken::new();
+    let lease = agent_core::Lease {
+        session: "s1".to_owned(),
+        owner: "w1".to_owned(),
+    };
     let ctx = ToolCtx {
         turn: "t1",
         session: "s1",
         step: 0,
         call_id: id,
         workspace,
+        lease: &lease,
         cancel: &cancel,
         deadline: Instant::now() + Duration::from_secs(10),
         call_timeout: Duration::from_secs(5),
@@ -58,12 +63,17 @@ async fn invoke(
     args: Value,
 ) -> Result<Value, ToolError> {
     let cancel = CancellationToken::new();
+    let lease = agent_core::Lease {
+        session: "s1".to_owned(),
+        owner: "w1".to_owned(),
+    };
     let ctx = ToolCtx {
         turn: "t1",
         session: "s1",
         step: 0,
         call_id: id,
         workspace,
+        lease: &lease,
         cancel: &cancel,
         deadline: Instant::now() + Duration::from_secs(10),
         call_timeout: Duration::from_secs(5),

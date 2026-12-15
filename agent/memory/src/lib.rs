@@ -573,12 +573,17 @@ mod tests {
         };
         let cancel = tokio_util::sync::CancellationToken::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let lease = agent_core::Lease {
+            session: "s1".to_owned(),
+            owner: "w1".to_owned(),
+        };
         let ctx = agent_core::ToolCtx {
             turn: "t1",
             session: "s1",
             step: 2,
             call_id: &call.id,
             workspace: std::path::Path::new("."),
+            lease: &lease,
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),

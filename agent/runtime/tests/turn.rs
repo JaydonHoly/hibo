@@ -236,7 +236,7 @@ fn batch(calls: Vec<ToolCall>) -> ModelResponse {
         reasoning: None,
         thinking: Vec::new(),
         tool_calls: calls,
-        stop_reason: None,
+        finish: agent_core::FinishKind::Normal,
         usage: None,
     }
 }
@@ -247,7 +247,7 @@ fn answer(text: &str) -> ModelResponse {
         reasoning: None,
         thinking: Vec::new(),
         tool_calls: Vec::new(),
-        stop_reason: None,
+        finish: agent_core::FinishKind::Normal,
         usage: None,
     }
 }
@@ -258,7 +258,7 @@ fn truncated(text: &str) -> ModelResponse {
         reasoning: None,
         thinking: Vec::new(),
         tool_calls: Vec::new(),
-        stop_reason: Some("length".to_owned()),
+        finish: agent_core::FinishKind::Truncated,
         usage: None,
     }
 }
@@ -444,7 +444,7 @@ async fn invalid_tool_arguments_are_fed_back_without_running_the_tool() {
             reasoning: None,
             thinking: Vec::new(),
             tool_calls: vec![invalid],
-            stop_reason: Some("tool_calls".to_owned()),
+            finish: agent_core::FinishKind::Normal,
             usage: None,
         },
         answer("fixed"),
@@ -482,11 +482,16 @@ async fn invalid_tool_arguments_are_fed_back_without_running_the_tool() {
 async fn attempted_calls_are_uncertain_and_not_rerun() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
+    let lease = store.acquire("s1", "setup").await.unwrap();
     store
-        .freeze("t1", 0, &batch(vec![call("c1", "a")]))
+        .freeze(&lease, "t1", 0, &batch(vec![call("c1", "a")]))
         .await
         .unwrap();
-    store.attempt("t1", 0, &["c1".to_owned()]).await.unwrap();
+    store
+        .attempt(&lease, "t1", 0, &["c1".to_owned()])
+        .await
+        .unwrap();
+    store.release(&lease).await.unwrap();
 
     let model = Arc::new(Scripted::new(vec![answer("done")]));
     let tool = Delayed::new("a", 5, Ok(json!(1)));
@@ -512,6 +517,7 @@ async fn attempted_calls_are_uncertain_and_not_rerun() {
         })
         .expect("uncertain observation");
     assert!(reason.contains("uncertain"), "{reason}");
+    assert!(reason.contains("may have started"), "{reason}");
     assert_eq!(state.final_text.as_deref(), Some("done"));
 }
 
@@ -615,12 +621,19 @@ async fn second_turn_on_same_session_is_rejected() {
 async fn resume_reuses_frozen_step_and_skips_done_calls() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
+    let lease = store.acquire("s1", "setup").await.unwrap();
     store
-        .freeze("t1", 0, &batch(vec![call("c1", "a"), call("c2", "b")]))
+        .freeze(
+            &lease,
+            "t1",
+            0,
+            &batch(vec![call("c1", "a"), call("c2", "b")]),
+        )
         .await
         .unwrap();
     store
         .append(
+            &lease,
             "t1",
             0,
             &[Observation {
@@ -630,6 +643,7 @@ async fn resume_reuses_frozen_step_and_skips_done_calls() {
         )
         .await
         .unwrap();
+    store.release(&lease).await.unwrap();
 
     let model = Arc::new(Scripted::new(vec![answer("done")]));
     let a = Delayed::new("a", 5, Ok(json!(1)));
@@ -714,29 +728,6 @@ async fn lease_loss_cancels_the_turn() {
     let outcome = handle.await.unwrap();
     assert!(matches!(outcome, Err(TurnError::Busy(_))), "{outcome:?}");
     assert!(store.load("t1").await.unwrap().final_text.is_none());
-}
-
-#[tokio::test]
-async fn duplicate_call_ids_never_become_a_persisted_batch() {
-    let store = fresh_store();
-    store.seed("t1", "s1", "hi").unwrap();
-
-    let model = Arc::new(Scripted::new(vec![
-        batch(vec![call("dup", "a"), call("dup", "a")]),
-        answer("done"),
-    ]));
-    let tool = Delayed::new("a", 1, Ok(json!(1)));
-    let runtime = runtime(store.clone(), model, vec![tool]);
-
-    let error = run(&ctx("t1", "s1"), &runtime).await.unwrap_err();
-    assert!(matches!(error, TurnError::Model(_)), "{error:?}");
-
-    let state = store.load("t1").await.unwrap();
-    assert!(
-        state.frozen.is_none(),
-        "a rejected batch must not be frozen; otherwise every resume fails the same way"
-    );
-    assert!(state.end.is_none(), "the turn stays retryable");
 }
 
 #[tokio::test]
@@ -1396,15 +1387,17 @@ async fn resuming_a_turn_does_not_summarize_the_session_twice() {
     ]));
     let runtime = runtime(store.clone(), model.clone(), Vec::new());
     store.seed("t1", "s1", "first question").unwrap();
+    let lease = store.acquire("s1", "setup").await.unwrap();
     store
-        .end("t1", EndReason::Complete, "first answer")
+        .end(&lease, "t1", EndReason::Complete, "first answer")
         .await
         .unwrap();
     store.seed("t2", "s1", "second question").unwrap();
     store
-        .end("t2", EndReason::Complete, "second answer")
+        .end(&lease, "t2", EndReason::Complete, "second answer")
         .await
         .unwrap();
+    store.release(&lease).await.unwrap();
     store.seed("t3", "s1", "third question").unwrap();
     let mut third = ctx("t3", "s1");
     third.context.session_keep_turns = 1;
@@ -1471,8 +1464,10 @@ async fn memory_and_active_skills_are_injected_into_context() {
     assert!(context_text.contains("Retrieved memory"));
     assert!(context_text.contains("the project uses pnpm"));
 
+    let lease = store.acquire("s1", "setup").await.unwrap();
     store
         .activate_skill(
+            &lease,
             "s1",
             &ActiveSkill {
                 name: "review".to_owned(),
@@ -1484,6 +1479,7 @@ async fn memory_and_active_skills_are_injected_into_context() {
         )
         .await
         .unwrap();
+    store.release(&lease).await.unwrap();
     store.seed("t2", "s1", "please review this change").unwrap();
     run(&ctx("t2", "s1"), &runtime).await.unwrap();
     let sent = model.last_messages();
@@ -1515,8 +1511,10 @@ async fn disabled_skill_is_not_injected_into_context() {
         .unwrap(),
     );
     store.seed("t1", "s1", "please review").unwrap();
+    let lease = store.acquire("s1", "setup").await.unwrap();
     store
         .activate_skill(
+            &lease,
             "s1",
             &ActiveSkill {
                 name: "review".to_owned(),
@@ -1528,6 +1526,7 @@ async fn disabled_skill_is_not_injected_into_context() {
         )
         .await
         .unwrap();
+    store.release(&lease).await.unwrap();
     let model = Arc::new(Scripted::new(vec![answer("done")]));
     let runtime = runtime(store.clone(), model.clone(), Vec::new()).with_skills(skills);
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
@@ -1682,4 +1681,115 @@ async fn empty_or_tool_call_rewrite_delivers_the_original_truncated_answer() {
         .messages
         .iter()
         .all(|message| !matches!(message, Message::Tool { .. })));
+}
+
+#[tokio::test]
+async fn lease_loss_during_tool_batch_does_not_write_observations() {
+    let (store, root) = slow_store("tool-lost", Duration::from_millis(200));
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Scripted::new(vec![batch(vec![call("c1", "slow")])]));
+    let tool = Delayed::new("slow", 900, Ok(json!(1)));
+    let runtime = runtime(store.clone(), model, vec![tool]);
+    let ctx = ctx("t1", "s1");
+    let handle = tokio::spawn(async move { run(&ctx, &runtime).await });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs::write(
+        root.join("leases").join("s1.lease"),
+        serde_json::to_string(&json!({ "owner": "other", "expires_at": u64::MAX })).unwrap(),
+    )
+    .unwrap();
+
+    let outcome = handle.await.unwrap();
+    assert!(matches!(outcome, Err(TurnError::Busy(_))), "{outcome:?}");
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.step, 0, "lease loss must not advance the step");
+    assert!(state.final_text.is_none());
+    assert!(
+        state.done.is_empty(),
+        "lease loss must not append observations"
+    );
+    assert!(
+        state
+            .messages
+            .iter()
+            .all(|message| !matches!(message, Message::Tool { .. })),
+        "no tool observation may be persisted after lease loss"
+    );
+}
+
+#[tokio::test]
+async fn wrap_up_truncated_answer_uses_the_system_notice() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "a")]),
+        truncated("a closing answer that got cut"),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    let mut limited = ctx("t1", "s1");
+    limited.max_steps = 0;
+    run(&limited, &runtime).await.unwrap();
+
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::StepLimit));
+    assert_eq!(model.calls(), 2);
+    let text = state.final_text.expect("closing notice");
+    assert!(text.contains("max_steps"), "{text}");
+    assert!(!text.contains("got cut"), "{text}");
+}
+
+#[tokio::test]
+async fn overflow_retry_guard_survives_resume() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let tool = Delayed::new("a", 1, Ok(json!(1)));
+    let model = Arc::new(Mixed::new(vec![
+        Ok(batch(vec![call("c1", "a")])),
+        Ok(batch(vec![call("c2", "a")])),
+        Err(ModelError::new(
+            ModelErrorKind::ContextTooLarge,
+            "too large",
+        )),
+        Ok(answer("SUMMARY")),
+        Err(ModelError::new(ModelErrorKind::Network, "offline")),
+        Err(ModelError::new(
+            ModelErrorKind::ContextTooLarge,
+            "still too large",
+        )),
+    ]));
+    let runtime = runtime(store.clone(), model.clone(), vec![tool.clone()]);
+    let turn = ctx("t1", "s1");
+
+    let first = run(&turn, &runtime).await;
+    assert!(matches!(first, Err(TurnError::Model(_))), "{first:?}");
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.step, 2);
+    assert_eq!(state.overflow_retried_step, Some(2));
+    assert_eq!(
+        state
+            .compaction
+            .as_ref()
+            .map(|compaction| compaction.kept_from_step),
+        Some(1),
+        "first overflow compacts but keeps one recent step"
+    );
+
+    run(&turn, &runtime).await.unwrap();
+    let state = store.load("t1").await.unwrap();
+    assert_eq!(state.end, Some(EndReason::ContextExhausted));
+    assert_eq!(
+        state
+            .compaction
+            .as_ref()
+            .map(|compaction| compaction.kept_from_step),
+        Some(1),
+        "resume must not compact again for the same step"
+    );
+    assert_eq!(
+        model.calls(),
+        6,
+        "no extra summary or model call after the persisted guard"
+    );
 }

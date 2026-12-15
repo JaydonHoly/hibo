@@ -6,11 +6,11 @@ use crate::context::{
 use crate::model_call::invoke_model;
 use crate::session::{summarize, summary_char_budget};
 use crate::{
-    ContextLimits, EndReason, Executor, Memory, Message, Model, ModelCallPurpose, ModelError,
-    ModelErrorKind, ModelRequest, ModelResponse, Observation, Outcome, SessionView, SkillCatalog,
-    Store, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox,
+    CompactionTrigger, ContextLimits, EndReason, Executor, FinishKind, Lease, Memory, Message,
+    Model, ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest, ModelResponse, Observation,
+    Outcome, SessionView, SkillCatalog, Store, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,18 +92,21 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         let state = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
         if state.end.is_none() && !state.session_maintained {
             deps.store
-                .mark_session_maintained(&ctx.turn)
+                .mark_session_maintained(&lease, &ctx.turn)
                 .await
                 .map_err(TurnError::Store)?;
-            crate::session::maintain_session(ctx, deps).await?;
+            crate::session::maintain_session(ctx, deps, &lease).await?;
         }
-        run_loop(ctx, deps).await
+        run_loop(ctx, deps, &lease).await
     }
     .await;
-    let lease_lost = heartbeat.stop().await;
+    let mut lease_lost = heartbeat.stop().await;
+    if !lease_lost && result.is_err() {
+        lease_lost = deps.store.renew(&lease).await.is_err();
+    }
     let released = deps.store.release(&lease).await;
 
-    // 续租失败说明会话可能已被接管。已完成的结果保留；未完成的结果按 busy 上报。
+    // 续租或写入 fencing 失败说明会话可能已被接管。已完成的结果保留；未完成的结果按 busy 上报。
     let result = if lease_lost && !matches!(result, Ok(())) {
         Err(TurnError::Busy("session lease was lost".to_owned()))
     } else {
@@ -155,8 +158,7 @@ impl Drop for LeaseHeartbeat {
     }
 }
 
-async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
-    let mut overflow_retry_step: Option<u32> = None;
+async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnError> {
     loop {
         if ctx.cancel.is_cancelled() {
             return Err(TurnError::Cancelled);
@@ -172,11 +174,11 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         let response = match state.frozen.clone() {
             Some(frozen) => frozen,
             None => {
-                let messages = match prepare_messages(ctx, deps, &state, &specs).await? {
+                let messages = match prepare_messages(ctx, deps, &state, &specs, lease).await? {
                     ContextReady::Messages(messages) => messages,
                     ContextReady::Exhausted(notice) => {
                         deps.store
-                            .end(&ctx.turn, EndReason::ContextExhausted, &notice)
+                            .end(lease, &ctx.turn, EndReason::ContextExhausted, &notice)
                             .await
                             .map_err(TurnError::Store)?;
                         return Ok(());
@@ -196,35 +198,18 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 let response = match invoke_model(deps, request, estimate).await {
                     Ok(response) => response,
                     Err(error) if error.kind == ModelErrorKind::ContextTooLarge => {
-                        match recover_overflow(
-                            ctx,
-                            deps,
-                            &messages,
-                            &specs,
-                            &mut overflow_retry_step,
-                        )
-                        .await?
-                        {
+                        match recover_overflow(ctx, deps, &messages, &specs, lease).await? {
                             OverflowAction::Continue => continue,
                             OverflowAction::Ended => return Ok(()),
                         }
                     }
                     Err(error) => return Err(model_failure(error)),
                 };
-                overflow_retry_step = None;
-                // 观察按 call_id 关联。重复 id 无法一一对应，冻结后推进会永远失败。
-                // 协议实现已拒绝，这里拦住其他 Model 实现，避免写出无法推进的状态。
-                if let Some(id) = duplicate_tool_call_id(&response.tool_calls) {
-                    return Err(TurnError::Model(ModelError::new(
-                        ModelErrorKind::Protocol,
-                        format!("model returned duplicate tool call id {id:?}"),
-                    )));
-                }
                 // 上限只拦新的工具批。已冻结的批次照常执行，文字回答直接终止。
                 if !response.tool_calls.is_empty() && state.step >= ctx.max_steps {
                     let closing = wrap_up(ctx, deps, state.step, &messages).await?;
                     deps.store
-                        .end(&ctx.turn, EndReason::StepLimit, &closing)
+                        .end(lease, &ctx.turn, EndReason::StepLimit, &closing)
                         .await
                         .map_err(TurnError::Store)?;
                     return Ok(());
@@ -236,7 +221,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                     response
                 };
                 deps.store
-                    .freeze(&ctx.turn, state.step, &response)
+                    .freeze(lease, &ctx.turn, state.step, &response)
                     .await
                     .map_err(TurnError::Store)?;
                 response
@@ -245,7 +230,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 
         if response.tool_calls.is_empty() {
             deps.store
-                .end(&ctx.turn, end_reason(&response), &response.text)
+                .end(lease, &ctx.turn, end_reason(&response), &response.text)
                 .await
                 .map_err(TurnError::Store)?;
             return Ok(());
@@ -271,7 +256,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 // 先登记，再执行。崩溃后这些调用只报不确定，不自动重跑。
                 let calls: Vec<String> = runnable.iter().map(|call| call.id.clone()).collect();
                 deps.store
-                    .attempt(&ctx.turn, state.step, &calls)
+                    .attempt(lease, &ctx.turn, state.step, &calls)
                     .await
                     .map_err(TurnError::Store)?;
 
@@ -283,6 +268,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 let class_turn = ctx.turn.clone();
                 let class_session = ctx.session.clone();
                 let class_workspace = ctx.workspace.clone();
+                let class_lease = lease.clone();
                 let class_cancel = ctx.cancel.child_token();
                 let class_of = move |call: &ToolCall| {
                     let call_ctx = ToolCtx {
@@ -291,6 +277,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                         step,
                         call_id: &call.id,
                         workspace: &class_workspace,
+                        lease: &class_lease,
                         cancel: &class_cancel,
                         deadline,
                         call_timeout,
@@ -302,12 +289,14 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 let run_turn = ctx.turn.clone();
                 let run_session = ctx.session.clone();
                 let run_workspace = ctx.workspace.clone();
+                let run_lease = lease.clone();
                 let run_cancel = ctx.cancel.child_token();
                 let run = move |call: ToolCall| {
                     let tools = run_tools.clone();
                     let turn = run_turn.clone();
                     let session = run_session.clone();
                     let workspace = run_workspace.clone();
+                    let lease = run_lease.clone();
                     let cancel = run_cancel.clone();
                     async move {
                         let call_id = call.id.clone();
@@ -317,6 +306,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                             step,
                             call_id: &call_id,
                             workspace: &workspace,
+                            lease: &lease,
                             cancel: &cancel,
                             deadline,
                             call_timeout,
@@ -344,7 +334,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                 }
             }
 
-            // 保持模型给出的调用顺序。无效参数只写错误观察；已开始的调用只报不确定。
+            // 保持模型给出的调用顺序。无效参数只写错误观察；已尝试的调用只报可能已开始。
             let mut observations: Vec<Observation> = pending
                 .into_iter()
                 .map(|call| {
@@ -353,8 +343,8 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
                         Outcome::Err(ToolError::invalid_args(reason).to_string())
                     } else if attempted(&call) {
                         Outcome::Err(ToolError::uncertain(
-                            "tool call started before the process stopped; the result is unknown. \
-                             Check the state before running it again",
+                            "tool call may have started before the process stopped; the result is \
+                             unknown. Check the state before running it again",
                         )
                         .to_string())
                     } else {
@@ -371,14 +361,14 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
             cap_batch_observations(&mut observations);
 
             deps.store
-                .append(&ctx.turn, state.step, &observations)
+                .append(lease, &ctx.turn, state.step, &observations)
                 .await
                 .map_err(TurnError::Store)?;
         }
 
         let advanced = deps
             .store
-            .advance(&ctx.turn, state.step, response.tool_calls.len())
+            .advance(lease, &ctx.turn, state.step, response.tool_calls.len())
             .await
             .map_err(TurnError::Store)?;
 
@@ -431,6 +421,7 @@ async fn prepare_messages(
     deps: &Deps,
     state: &crate::TurnState,
     specs: &[ToolSpec],
+    lease: &Lease,
 ) -> Result<ContextReady, TurnError> {
     let session = deps
         .store
@@ -438,7 +429,7 @@ async fn prepare_messages(
         .await
         .map_err(TurnError::Store)?;
     let sources = load_prefix_sources(ctx, deps, state, session).await;
-    context_messages(ctx, deps, state, &sources, specs).await
+    context_messages(ctx, deps, state, &sources, specs, lease).await
 }
 
 enum ContextReady {
@@ -538,6 +529,7 @@ async fn context_messages(
     state: &crate::TurnState,
     sources: &PrefixSources,
     specs: &[ToolSpec],
+    lease: &Lease,
 ) -> Result<ContextReady, TurnError> {
     let available = ctx
         .context
@@ -615,7 +607,16 @@ async fn context_messages(
                 payload = payload,
                 body_limit = body_limit
             );
-            compact_turn(ctx, deps, &current, next, raw).await?;
+            compact_turn(
+                ctx,
+                deps,
+                &current,
+                next,
+                raw,
+                CompactionTrigger::Budget,
+                lease,
+            )
+            .await?;
             current = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
             continue;
         }
@@ -663,6 +664,8 @@ async fn compact_turn(
     state: &crate::TurnState,
     kept_from_step: u32,
     tokens_before: u64,
+    trigger: CompactionTrigger,
+    lease: &Lease,
 ) -> Result<(), TurnError> {
     let previous_kept = state
         .compaction
@@ -699,12 +702,14 @@ async fn compact_turn(
     let (summary, usage) = summarize(ctx, deps, previous, dropped, char_budget).await?;
     deps.store
         .compact(
+            lease,
             &ctx.turn,
             state.step,
             kept_from_step,
             &summary,
             tokens_before,
             usage,
+            trigger,
         )
         .await
         .map_err(TurnError::Store)
@@ -741,21 +746,10 @@ fn describe_tool_error(error: ToolError) -> String {
 
 /// 供应商说明输出被截断时，回答不完整，但仍然交付。
 fn end_reason(response: &ModelResponse) -> EndReason {
-    match response.stop_reason.as_deref() {
-        Some("length" | "max_tokens") => EndReason::Truncated,
-        _ => EndReason::Complete,
+    match response.finish {
+        FinishKind::Truncated => EndReason::Truncated,
+        FinishKind::Normal => EndReason::Complete,
     }
-}
-
-/// 返回第一个重复的 `call_id`。没有重复时返回 `None`。
-fn duplicate_tool_call_id(calls: &[ToolCall]) -> Option<String> {
-    let mut seen = HashSet::with_capacity(calls.len());
-    for call in calls {
-        if !seen.insert(call.id.as_str()) {
-            return Some(call.id.clone());
-        }
-    }
-    None
 }
 
 /// 被输出上限截断时的回灌说明。模型看到它才会重写一版。
@@ -767,13 +761,13 @@ enum OverflowAction {
     Ended,
 }
 
-/// 供应商报超窗时的统一恢复：压缩一次后重试；已重试或无可压缩内容则终止。
+/// 供应商报超窗时的统一恢复：同一 step 只压缩重试一次；已重试或无可压缩内容则终止。
 async fn recover_overflow(
     ctx: &TurnCtx,
     deps: &Deps,
     messages: &[Message],
     specs: &[ToolSpec],
-    overflow_retry_step: &mut Option<u32>,
+    lease: &Lease,
 ) -> Result<OverflowAction, TurnError> {
     let current = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
     let current_kept = current
@@ -781,7 +775,7 @@ async fn recover_overflow(
         .as_ref()
         .map(|compaction| compaction.kept_from_step)
         .unwrap_or(0);
-    if *overflow_retry_step != Some(current.step) && current.step > current_kept {
+    if current.overflow_retried_step != Some(current.step) && current.step > current_kept {
         let planned = plan_kept_step(
             &current.step_starts,
             &current.messages,
@@ -791,12 +785,21 @@ async fn recover_overflow(
         .unwrap_or(current_kept + 1);
         let kept = planned.max(current_kept + 1).min(current.step);
         let tokens = estimate_tokens_before(ctx, messages, specs);
-        compact_turn(ctx, deps, &current, kept, tokens).await?;
-        *overflow_retry_step = Some(current.step);
+        compact_turn(
+            ctx,
+            deps,
+            &current,
+            kept,
+            tokens,
+            CompactionTrigger::OverflowRetry,
+            lease,
+        )
+        .await?;
         return Ok(OverflowAction::Continue);
     }
     deps.store
         .end(
+            lease,
             &ctx.turn,
             EndReason::ContextExhausted,
             &context_exhausted_notice(),
@@ -816,7 +819,7 @@ async fn fit_within_limit(
     messages: &[Message],
     response: ModelResponse,
 ) -> Result<ModelResponse, TurnError> {
-    if end_reason(&response) != EndReason::Truncated {
+    if response.finish != FinishKind::Truncated {
         return Ok(response);
     }
     let mut retry = messages.to_vec();
@@ -870,7 +873,11 @@ async fn wrap_up(
         cancel: &ctx.cancel,
     };
     match invoke_model(deps, request, estimate).await {
-        Ok(response) if !response.text.trim().is_empty() => Ok(response.text),
+        Ok(response)
+            if !response.text.trim().is_empty() && response.finish != FinishKind::Truncated =>
+        {
+            Ok(response.text)
+        }
         Err(error) if error.kind == ModelErrorKind::Cancelled => Err(TurnError::Cancelled),
         _ => Ok(step_limit_notice(ctx.max_steps)),
     }

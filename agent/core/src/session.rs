@@ -6,11 +6,15 @@ use crate::context::{
 };
 use crate::model_call::invoke_model;
 use crate::turn::{Deps, TurnCtx, TurnError};
-use crate::{Message, ModelCallPurpose, ModelErrorKind, ModelRequest, SessionTurn, Usage};
+use crate::{Lease, Message, ModelCallPurpose, ModelErrorKind, ModelRequest, SessionTurn, Usage};
 
 /// 把超出保留条件的已结束 turn 折进会话摘要。
 /// 摘要写入会话日志后再次调用不会重复触发模型调用。
-pub(crate) async fn maintain_session(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
+pub(crate) async fn maintain_session(
+    ctx: &TurnCtx,
+    deps: &Deps,
+    lease: &Lease,
+) -> Result<(), TurnError> {
     let mut view = deps
         .store
         .session_view(&ctx.session)
@@ -59,7 +63,14 @@ pub(crate) async fn maintain_session(ctx: &TurnCtx, deps: &Deps) -> Result<(), T
     let (summary, usage) = summarize(ctx, deps, previous, &dropped, char_budget).await?;
     let tokens_before = estimate_messages(&dropped);
     deps.store
-        .save_session_summary(&ctx.session, &summary, &covered, tokens_before, usage)
+        .save_session_summary(
+            lease,
+            &ctx.session,
+            &summary,
+            &covered,
+            tokens_before,
+            usage,
+        )
         .await
         .map_err(TurnError::Store)?;
     Ok(())

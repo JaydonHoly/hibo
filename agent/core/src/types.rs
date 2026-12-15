@@ -127,6 +127,22 @@ pub struct Usage {
     pub output_tokens: u64,
 }
 
+/// 模型交付响应时的语义终态。`agent-model` 负责把供应商结束原因归一化到这里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishKind {
+    Normal,
+    Truncated,
+}
+
+/// 触发一次上下文压缩的原因。只有 `OverflowRetry` 消耗该 step 的超窗重试机会。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    Budget,
+    OverflowRetry,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub text: String,
@@ -138,10 +154,8 @@ pub struct ModelResponse {
     #[serde(default)]
     pub thinking: Vec<ThinkingBlock>,
     pub tool_calls: Vec<ToolCall>,
-    /// 供应商的原始结束原因：OpenAI 的 `finish_reason`，Anthropic 的 `stop_reason`。
-    /// `length` / `max_tokens` 表示回答被截断；`content_filter` / `refusal` 表示被过滤。
-    #[serde(default)]
-    pub stop_reason: Option<String>,
+    /// 语义化结束状态。core 只按该字段分流，不解析供应商原串。
+    pub finish: FinishKind,
     /// 供应商报告的 token 用量。供应商没有返回时为 `None`。
     #[serde(default)]
     pub usage: Option<Usage>,
@@ -189,11 +203,13 @@ pub struct TurnState {
     pub compaction: Option<Compaction>,
     /// 最近一次冻结模型响应的 token 用量；跨多次调用的校准由共享 `ContextMeter` 负责。
     pub last_usage: Option<Usage>,
+    /// 已因供应商 `ContextTooLarge` 压缩并重试过的 step。跨恢复保留。
+    pub overflow_retried_step: Option<u32>,
     /// 当前 turn 是否已认领 turn 入口会话维护。
     pub session_maintained: bool,
     pub frozen: Option<ModelResponse>,
     pub done: Vec<Observation>,
-    /// 本步已开始执行、结果未知的 `call_id`。恢复时这些调用不自动重跑。
+    /// 本步已登记执行、结果可能未知的 `call_id`。恢复时这些调用只报可能已开始，不自动重跑。
     pub attempts: Vec<String>,
     pub final_text: Option<String>,
     /// 终止原因。`None` 表示 turn 未终止。终止时 `final_text` 一定已写入。
@@ -344,12 +360,16 @@ pub struct MemoryWrite {
 ///
 /// `workspace` 只是默认目录：相对路径的基准、`shell` 的 cwd。
 /// 它不是权限边界，工具不检查路径。
+///
+/// `lease` 是本次 turn 持有的会话租约。写 Store 状态的工具必须转交它，
+/// 由 Store 校验写权限。
 pub struct ToolCtx<'a> {
     pub turn: &'a str,
     pub session: &'a str,
     pub step: u32,
     pub call_id: &'a str,
     pub workspace: &'a Path,
+    pub lease: &'a Lease,
     pub cancel: &'a CancellationToken,
     pub deadline: Instant,
     /// 单次调用上限。工具取它与剩余批预算的较小值。
@@ -379,7 +399,7 @@ pub enum ToolErrorCode {
     Busy,
     Crash,
     Unavailable,
-    /// 进程停止前调用已开始、结果未知。恢复时使用，不自动重跑。
+    /// 进程停止前调用可能已开始、结果未知。恢复时使用，不自动重跑。
     Uncertain,
     /// 资源或预算上限。改变参数或先释放资源后重试。
     Limit,

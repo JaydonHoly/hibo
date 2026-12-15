@@ -4,7 +4,9 @@ mod anthropic;
 mod openai;
 
 use crate::settings::{ClientSettings, Protocol, ThinkingPlan};
-use agent_core::{Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec, Usage};
+use agent_core::{
+    FinishKind, Message, ModelError, ModelErrorKind, ModelResponse, ToolCall, ToolSpec, Usage,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -151,15 +153,21 @@ pub(crate) fn incomplete() -> ModelError {
     )
 }
 
-/// 终止事件之后的统一校验。空回答既不是正常结果，也不是可交付的最终回答。
-pub(crate) fn done(response: ModelResponse) -> Result<Progress, ModelError> {
+/// 把供应商的原始结束原因归一成 core 可消费的语义终态与过滤标记。
+pub(crate) fn classify_finish(reason: Option<&str>) -> (FinishKind, bool) {
+    match reason {
+        Some("content_filter" | "refusal") => (FinishKind::Normal, true),
+        Some("length" | "max_tokens") => (FinishKind::Truncated, false),
+        _ => (FinishKind::Normal, false),
+    }
+}
+
+/// 终止事件之后的统一校验。过滤响应与空回答都不可交付。
+pub(crate) fn done(response: ModelResponse, filtered: bool) -> Result<Progress, ModelError> {
+    if filtered {
+        return Err(protocol_error("provider filtered the response"));
+    }
     if response.text.trim().is_empty() && response.tool_calls.is_empty() {
-        if matches!(
-            response.stop_reason.as_deref(),
-            Some("content_filter" | "refusal")
-        ) {
-            return Err(protocol_error("provider filtered the response"));
-        }
         return Err(ModelError::new(
             ModelErrorKind::Incomplete,
             "provider returned an empty response",

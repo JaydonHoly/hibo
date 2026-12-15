@@ -59,7 +59,7 @@ impl Model for Scripted {
                     args: json!({ "hi": true }),
                     invalid: None,
                 }],
-                stop_reason: None,
+                finish: agent_core::FinishKind::Normal,
                 usage: None,
             });
         }
@@ -80,7 +80,7 @@ impl Model for Scripted {
             reasoning: None,
             thinking: Vec::new(),
             tool_calls: Vec::new(),
-            stop_reason: None,
+            finish: agent_core::FinishKind::Normal,
             usage: None,
         })
     }

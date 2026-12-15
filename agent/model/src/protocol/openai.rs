@@ -1,8 +1,8 @@
 //! OpenAI Chat Completions 协议。DeepSeek、Ollama、vLLM 等兼容端点共用。
 
 use super::{
-    context_text, done, file_text, incomplete, protocol_error, skill_text, unsupported_text,
-    Progress, ToolCallCollector, UsageAccumulator,
+    classify_finish, context_text, done, file_text, incomplete, protocol_error, skill_text,
+    unsupported_text, Progress, ToolCallCollector, UsageAccumulator,
 };
 use crate::settings::{ClientSettings, MaxTokensField, OpenAiThinking};
 use crate::sse::SseEvent;
@@ -244,7 +244,8 @@ impl Accumulator {
             return Ok(Progress::Continue);
         }
         if data == "[DONE]" {
-            return done(self.build()?);
+            let (response, filtered) = self.build()?;
+            return done(response, filtered);
         }
         let value: Value = serde_json::from_str(data)
             .map_err(|error| protocol_error(format!("invalid stream event: {error}")))?;
@@ -322,10 +323,11 @@ impl Accumulator {
         if !self.finished && self.supports_finish_reason {
             return Err(incomplete());
         }
-        done(self.build()?)
+        let (response, filtered) = self.build()?;
+        done(response, filtered)
     }
 
-    fn build(&mut self) -> Result<ModelResponse, ModelError> {
+    fn build(&mut self) -> Result<(ModelResponse, bool), ModelError> {
         let mut collector = ToolCallCollector::new();
         for (_, call) in std::mem::take(&mut self.calls) {
             let PartialCall {
@@ -336,14 +338,19 @@ impl Accumulator {
             collector.push(id, name, &arguments)?;
         }
         let reasoning = (!self.reasoning.is_empty()).then(|| std::mem::take(&mut self.reasoning));
-        Ok(ModelResponse {
-            text: std::mem::take(&mut self.text),
-            reasoning,
-            thinking: Vec::new(),
-            tool_calls: collector.into_calls(),
-            stop_reason: self.stop_reason.take(),
-            usage: self.usage.build(),
-        })
+        let stop_reason = self.stop_reason.take();
+        let (finish, filtered) = classify_finish(stop_reason.as_deref());
+        Ok((
+            ModelResponse {
+                text: std::mem::take(&mut self.text),
+                reasoning,
+                thinking: Vec::new(),
+                tool_calls: collector.into_calls(),
+                finish,
+                usage: self.usage.build(),
+            },
+            filtered,
+        ))
     }
 }
 

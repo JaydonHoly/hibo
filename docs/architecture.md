@@ -22,7 +22,7 @@
 | `agent-memory` | 长期记忆、关键词检索、TTL 与冲突取代、记忆工具 | `agent-core` | 已实现 |
 | `agent-skills` | Skill 目录扫描、正文快照、加载与卸载工具 | `agent-core` | 已实现 |
 | `agent-runtime` | 组合根：解析配置、组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-media`、`agent-memory`、`agent-skills`、`agent-log` | 已实现 |
-| `agent-model` | 端点客户端配置、协议映射、SSE、重试、错误脱敏与分类、结构化诊断事件 | `agent-core` | 已实现 |
+| `agent-model` | 端点客户端配置、协议映射、SSE、重试、错误脱敏与分类、结束原因归一化、结构化诊断事件 | `agent-core` | 已实现 |
 | `agent-ext` | 工具扩展 supervisor、清单、stdio 协议 | `agent-core`、`agent-tools` | 预留 |
 | `agent-api` | HTTP/SSE 服务、启动器、进程监管 | `agent-runtime`、`agent-model`、`agent-ext`、`agent-log` | 预留 |
 | `agent-scheduler` | 队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
@@ -37,6 +37,7 @@
 - `agent-log` 是叶子。它只写诊断记录，不读状态，不参与恢复。
 - 端口在 `agent-core` 定义，实现在外层。新增实现放对应的外层 crate。
 - 调用方不绕过 `agent-runtime` 直接写存储。写入路径只有一条。
+- `Store` 写方法（`seed` / `seed_parts` 创建入口除外）接收调用方租约；实现在写入前校验 session、owner 与有效期，租约不符时不写状态。
 - 前端只调 `agent-api`，且必须经过 BFF。浏览器不直连 Rust，不持有 token。
 - BFF 不持有领域状态，不读 `data/`，不调模型。它只做协议转换与 UI 组合。
 - 配置只由 Rust 解析。Node 接收解析后的环境变量，不直接读 `config.toml`。合同见 [config.md](specs/config.md)。
@@ -219,34 +220,37 @@ flowchart LR
   CHECK -->|已终止| REL["Store.release 释放租约"]
   CHECK -->|未终止| GATE{"本 turn 已认领维护？"}
   GATE -->|已认领：恢复跳过| LOAD["Store.load 回放"]
-  GATE -->|未认领| MARK["Store.mark_session_maintained"]
+  GATE -->|未认领| MARK["Store.mark_session_maintained（校验租约）"]
   MARK -->|存储失败| REL
   MARK --> MAINT["turn 入口会话维护"]
-  MAINT -->|"满足保留条件：失败写墓碑摘要"| SSUM["摘要模型调用 + Store.save_session_summary"]
+  MAINT -->|"满足保留条件：失败写墓碑摘要"| SSUM["摘要模型调用 + Store.save_session_summary（校验租约）"]
   SSUM --> LOAD
   MAINT -->|"取消 / 存储失败"| REL
   MAINT -->|完成| LOAD
   LOAD --> PREFIX["会话摘要 + 近期 turn + Skill + 记忆前缀"]
   PREFIX --> BUDGET["token 与请求体预算；前缀降级"]
-  BUDGET -->|"超软阈值 / 请求体超限"| COMPACT["摘要旧 step 并写 Compaction 事件"]
+  BUDGET -->|"超软阈值 / 请求体超限"| COMPACT["摘要旧 step + Compaction(trigger=Budget)"]
   COMPACT --> BUDGET
   BUDGET -->|预算内| MODEL["invoke_model(ModelRequest)"]
-  BUDGET -->|无法再降| LOCAL["Store.end（context_exhausted，本地）"]
+  BUDGET -->|无法再降| LOCAL["Store.end（context_exhausted，本地，校验租约）"]
   MODEL -->|供应商错误| MERR["TurnError::Model"]
-  MODEL -->|主调用 context_too_large| COMPACT
-  MODEL -->|第二次仍超限| CEND["Store.end（context_exhausted）"]
+  MODEL -->|主调用 context_too_large| OVER["压缩旧 step + Compaction(trigger=OverflowRetry)；每 step 一次并持久化"]
+  OVER --> BUDGET
+  MODEL -->|该 step 已重试仍超限| CEND["Store.end（context_exhausted，校验租约）"]
   MODEL --> STEP{"要执行工具 且 step >= max_steps"}
-  STEP -.->|是| ENDS["Store.end 终止（step_limit）"]
-  STEP -->|否| FREEZE["Store.freeze 冻结响应"]
-  FREEZE --> ATT["Store.attempt 登记本批调用"]
+  STEP -.->|是| WRAP["wrap_up 收尾（截断回退系统提示）"]
+  WRAP --> ENDS["Store.end 终止（step_limit）"]
+  STEP -->|否| FREEZE["Store.freeze 冻结响应（校验租约）"]
+  FREEZE --> ATT["Store.attempt 登记本批调用（校验租约）"]
   ATT --> EXEC["Executor 批量执行"]
-  EXEC --> TOOL["Toolbox.run"]
-  EXEC -->|崩溃后重放| UNC["uncertain 观察，不自动重跑"]
-  TOOL --> APPEND["Store.append 写观察"]
-  APPEND --> ADV["Store.advance 推进步"]
+  EXEC --> TOOL["Toolbox.run（写状态工具带 ToolCtx.lease）"]
+  EXEC -->|崩溃后重放| UNC["可能已开始：uncertain 观察，不自动重跑"]
+  TOOL --> APPEND["Store.append 写观察（校验租约）"]
+  APPEND -. 租约丢失/被接管 .-> BUSY
+  APPEND --> ADV["Store.advance 推进步（校验租约）"]
   ADV -->|批未齐| INC["TurnError::Incomplete（可恢复）"]
   ADV --> LOAD
-  MODEL -->|无 tool_calls| FIN["Store.end 终止（complete / truncated）"]
+  MODEL -->|"无 tool_calls（finish 归一）"| FIN["Store.end 终止（complete / truncated，校验租约）"]
   R -.取消.-> REL
   BUSY -.-> REL
   MERR -.-> REL
@@ -260,9 +264,9 @@ flowchart LR
 
 | 状态 | 所有者 | 访问方式 |
 | --- | --- | --- |
-| 对话记录、冻结步、完成标记、压缩视图、入口维护标记 | `agent-store` | `Store` 端口；只追加，回放得到状态 |
-| 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill` |
-| 会话租约 | `agent-store` | `Store::acquire` / `renew` / `release` |
+| 对话记录、冻结步、完成标记、压缩视图、入口维护标记 | `agent-store` | `Store` 端口；只追加；除 `seed` / `seed_parts` 创建 `User` 事件外，写前校验租约，回放得到状态 |
+| 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill`；除 `seed` 创建 `TurnStarted` 外，写方法校验租约 |
+| 会话租约与写路径 fencing | `agent-store` | `Store::acquire` / `renew` / `release`；除 `seed` / `seed_parts` 外的写方法校验 session、owner 与有效期 |
 | 长期记忆记录 | `agent-memory` | `Memory` 端口；`data/memory`；显式写入、TTL、取代标记 |
 | 附件原件与规范化表示 | `agent-media` | `data/attachments`；按内容哈希存储 |
 | Skill 目录 | `agent-skills` | 配置根目录下的 `SKILL.md`；激活状态在会话日志 |
@@ -281,8 +285,8 @@ flowchart LR
 
 新增一层时先改本文件，再写代码。
 
-- **上下文管理**：`agent-core::context` 负责 token 估算、前缀装配与降级、压缩切点与摘要提示；`agent-core` 内部的私有 `session` 模块在 turn 入口维护会话摘要；`turn.rs` 编排循环、压缩与本地预检；事件归 `agent-store`。设计见 [context.md](design/context.md)。
-- **模型客户端**：`agent-model` 实现 `Model`。负责端点配置 `ClientSettings`、供应商协议、流式累积、总时限、输入上限、重试、取消、错误脱敏与分类以及结构化诊断事件。`[model.*]` TOML 字段、默认值、`context_window`、`input` 与交叉约束由 `agent-runtime` 持有；Agent 默认系统提示词归 `agent-core`，通过 `ModelRequest.system` 显式传入。模型能力与端点兼容项由 `ClientSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
+- **上下文管理**：`agent-core::context` 负责 token 估算、前缀装配与降级、压缩切点与摘要提示；`agent-core` 内部的私有 `session` 模块在 turn 入口维护会话摘要；`turn.rs` 编排循环、压缩与本地预检；事件归 `agent-store`。超窗重试守卫由 `Compaction` 的 trigger 持久化，跨恢复不重复。设计见 [context.md](design/context.md)。
+- **模型客户端**：`agent-model` 实现 `Model`。负责端点配置 `ClientSettings`、供应商协议、流式累积、总时限、输入上限、重试、取消、错误脱敏与分类、结束原因归一化为 `FinishKind`、响应结构校验以及结构化诊断事件。`[model.*]` TOML 字段、默认值、`context_window`、`input` 与交叉约束由 `agent-runtime` 持有；Agent 默认系统提示词归 `agent-core`，通过 `ModelRequest.system` 显式传入。模型能力与端点兼容项由 `ClientSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
 - **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。
@@ -304,4 +308,4 @@ cargo run -p agent-runtime --bin agent-config -- validate
 # pnpm -C test/e2e test
 ```
 
-测试分布：`agent-core` 执行器、`agent-store` 回放、租约与 attempt、`agent-tools` 工具集、前台进程、后台 job、Windows Job Object、`agent-runtime` 配置与 Turn 集成、`agent-config` 端到端。Web 层用 BFF 单测与 Playwright e2e 覆盖双服务链路。测试不依赖仓库内的固定路径，临时目录在系统临时根下每次新建。
+测试分布：`agent-core` 执行器、`agent-store` 回放、租约 fencing、压缩 trigger 与 attempt、`agent-tools` 工具集、前台进程、后台 job、Windows Job Object、`agent-runtime` 配置与 Turn 集成（含失租不落盘、跨恢复超窗守卫、截断/过滤边界）、`agent-config` 端到端。Web 层用 BFF 单测与 Playwright e2e 覆盖双服务链路。测试不依赖仓库内的固定路径，临时目录在系统临时根下每次新建。

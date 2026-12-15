@@ -1,8 +1,9 @@
 //! 模型客户端行为：两个协议、重试、超时与取消。
 
 use agent_core::{
-    ContentPart, Message, Model, ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest,
-    ModelResponse, Outcome, ThinkingBlock, ToolCall, ToolSpec, Usage, DEFAULT_SYSTEM_PROMPT,
+    ContentPart, FinishKind, Message, Model, ModelCallPurpose, ModelError, ModelErrorKind,
+    ModelRequest, ModelResponse, Outcome, ThinkingBlock, ToolCall, ToolSpec, Usage,
+    DEFAULT_SYSTEM_PROMPT,
 };
 use agent_model::{
     AnthropicThinking, Client, ClientSettings, MaxTokensField, Protocol, ThinkingFormat,
@@ -901,6 +902,52 @@ async fn filtered_responses_are_not_retried() {
 }
 
 #[tokio::test]
+async fn filtered_nonempty_responses_are_rejected() {
+    let openai = Stub::start(vec![Reply::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+    )])
+    .await;
+    let openai_client = Client::new(settings(&openai, "openai-compatible")).unwrap();
+    let error = complete(
+        &openai_client,
+        "t1",
+        None,
+        &[],
+        &[],
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ModelErrorKind::Protocol);
+    assert!(error.message.contains("filtered"), "{error}");
+    assert_eq!(openai.requests().len(), 1);
+
+    let anthropic = Stub::start(vec![Reply::sse(
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"partial\"}}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    )])
+    .await;
+    let anthropic_client = Client::new(settings(&anthropic, "anthropic")).unwrap();
+    let error = complete(
+        &anthropic_client,
+        "t1",
+        None,
+        &[],
+        &[],
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ModelErrorKind::Protocol);
+    assert!(error.message.contains("filtered"), "{error}");
+    assert_eq!(anthropic.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn openai_stream_rate_limits_are_retried() {
     let stub = Stub::start(vec![
         Reply::sse("data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow\"}}\n\n"),
@@ -1160,7 +1207,7 @@ async fn plain_text_context_errors_are_normalized_without_echo() {
 }
 
 #[tokio::test]
-async fn openai_stop_reason_is_preserved() {
+async fn openai_length_finish_is_normalized_to_truncated() {
     let stub = Stub::start(vec![Reply::sse(
         "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
     )])
@@ -1172,7 +1219,7 @@ async fn openai_stop_reason_is_preserved() {
         .unwrap();
 
     assert_eq!(response.text, "partial");
-    assert_eq!(response.stop_reason.as_deref(), Some("length"));
+    assert_eq!(response.finish, FinishKind::Truncated);
 }
 
 #[tokio::test]
@@ -1596,7 +1643,7 @@ async fn anthropic_usage_is_preserved() {
 }
 
 #[tokio::test]
-async fn anthropic_stop_reason_is_preserved() {
+async fn anthropic_max_tokens_finish_is_normalized_to_truncated() {
     let stub = Stub::start(vec![Reply::sse(
         "event: content_block_start\n\
          data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
@@ -1615,7 +1662,7 @@ async fn anthropic_stop_reason_is_preserved() {
         .unwrap();
 
     assert_eq!(response.text, "partial");
-    assert_eq!(response.stop_reason.as_deref(), Some("max_tokens"));
+    assert_eq!(response.finish, FinishKind::Truncated);
 }
 
 fn anthropic_thinking_settings(stub: &Stub) -> ClientSettings {

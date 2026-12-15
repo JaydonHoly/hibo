@@ -4,7 +4,7 @@
 
 `agent-model` 实现 [`Model`](../../agent/core/src/ports.rs) 端口。一次调用按 [ModelRequest](../../agent/core/src/ports.rs) 把最终系统提示词、transcript、工具声明与 thinking 覆盖值发给供应商，把流式响应累积成一个 `ModelResponse`。
 
-本模块负责：端点配置（`ClientSettings`）与客户端校验、协议映射、鉴权头、SSE 解析、请求体一次序列化与硬上限检查、单次等待超时、调用总时限、重试、取消、供应商错误归一化与脱敏、工具参数解析事实、思维内容回传、Anthropic thinking 块回放、token 用量提取、结构化诊断事件。模型能力与端点差异由 `ClientSettings` 的 `reasoning`、`thinking`、`max_tokens`、`compat` 描述，不在协议层按品牌写分支。thinking 级别可由调用方按次覆盖模型默认值。
+本模块负责：端点配置（`ClientSettings`）与客户端校验、协议映射、鉴权头、SSE 解析、请求体一次序列化与硬上限检查、单次等待超时、调用总时限、重试、取消、供应商错误归一化与脱敏、结束原因归一化为 `FinishKind`、工具参数解析事实、响应结构校验、思维内容回传、Anthropic thinking 块回放、token 用量提取、结构化诊断事件。模型能力与端点差异由 `ClientSettings` 的 `reasoning`、`thinking`、`max_tokens`、`compat` 描述，不在协议层按品牌写分支。thinking 级别可由调用方按次覆盖模型默认值。
 
 本模块不负责：`[model.*]` TOML 解析与默认值、上下文窗口与输入模态配置、`max_tokens < context_window` 交叉约束、Agent 默认系统提示词、上下文预算与压缩、附件能力上限、Turn 失败策略、持久化、日志落盘与轮转、HTTP API、模型目录、计费。上述配置与策略由 `agent-runtime` 和 `agent-core` 负责。
 
@@ -52,10 +52,10 @@ flowchart TD
   POST -->|2xx 非 SSE| CLS
   POST -->|2xx| SSE["SSE 帧解析"]
   SSE --> ACC["累积文本、工具调用参数、stop_reason、usage"]
-  ACC -->|message_stop / [DONE] / finish_reason| DONE{"空回答检查"}
-  DONE -->|有文本或工具调用| OUT["ModelResponse"]
-  DONE -->|空且被过滤| CLS
-  DONE -->|空| CLS
+  ACC -->|message_stop / [DONE] / finish_reason| DONE{"过滤与空回答检查"}
+  DONE -->|"过滤（无论是否带文本）"| CLS
+  DONE -->|"非过滤且有文本或工具调用"| OUT["ModelResponse"]
+  DONE -->|"非过滤空回答"| CLS
   CLS -->|可重试且预算内| WAIT["退避等待"]
   WAIT --> POST
   CLS -->|不可重试或预算尽| SAN["脱敏后截断 → ModelError"]
@@ -89,7 +89,7 @@ flowchart TD
 - 工具参数是流式拼接的 JSON 文本。终止时由两个协议共用的收尾器校验 name/id、拒绝重复 id 并解析参数。空文本按 `{}`。
 - 参数解析失败不终止调用。该调用保留在 `tool_calls` 里，`args` 置为 `{}`，`invalid` 写入解析事实；Turn 在写观察时附加纠错提示。Turn 不执行这个调用，下一步模型能看到问题并改正。
 - 工具调用缺 `id` 或 `name` 时返回 `Protocol`，不生成不可恢复的 `call_id`。没有 id 无法关联观察，没有 name 无法回放工具声明。
-- 同一条响应里出现重复 `id` 时返回 `Protocol`。观察按 `call_id` 关联，重复 id 会让两个调用塌成一个，turn 无法推进。
+- 同一条响应里出现重复 `id` 时返回 `Protocol`。观察按 `call_id` 关联，重复 id 会让两个调用塌成一个，turn 无法推进。响应结构校验只在协议收尾器执行一次；Turn 按 `Model` 端口合同信任结果。
 - Anthropic 要求 `max_tokens`。配置 `max_tokens` 可覆盖，缺省 `8192`。
 - OpenAI 兼容端点按 `max_tokens` 发送输出上限；字段名由 `compat.max_tokens_field` 选择 `max_tokens` 或 `max_completion_tokens`。
 - OpenAI 兼容端点的 `delta.reasoning_content`（也接受 `delta.reasoning`）累积到 `ModelResponse.reasoning`。`compat.requires_reasoning_content = true` 时，回放 assistant 消息会写 `reasoning_content`；缺失补空串。
@@ -97,11 +97,12 @@ flowchart TD
 - Anthropic extended thinking 的 `thinking` / `redacted_thinking` 块和 signature 按原始顺序写入 `ModelResponse.thinking`。回放时放在 assistant content 最前面，后面才是 text 和 tool_use。
 - thinking 请求参数由客户端配置 resolver 在每次调用开始时解析成确定的 `ThinkingPlan`：OpenAI 兼容按 `compat.thinking_format` 生成 `reasoning_effort` / `thinking.type` / `enable_thinking`；Anthropic 按 `compat.anthropic_thinking` 生成 `budget_tokens` 或 `output_config.effort`。协议序列化只消费 plan，不再重复校验配置。
 - 当前调用关闭 thinking 时，历史 Anthropic thinking 块从请求中省略。thinking 块缺 signature 返回 `Protocol`。
-- OpenAI 的 `finish_reason` 与 Anthropic 的 `stop_reason` 原样写入 `ModelResponse.stop_reason`。`length` / `max_tokens` 表示截断，`content_filter` / `refusal` 表示过滤。
+- OpenAI 的 `finish_reason` 与 Anthropic 的 `stop_reason` 只在协议层解析并归一为 `ModelResponse.finish`：`length` / `max_tokens` 映射为 `Truncated`，其余正常结束映射为 `Normal`；`content_filter` / `refusal` 判为过滤。core 不读取原始结束原因字符串。
 - 供应商返回 usage 时，OpenAI 认 `prompt_tokens` / `completion_tokens`，也认 `input_tokens` / `output_tokens`；Anthropic 从 `message_start` 与 `message_delta` 合并。两个协议都按字段累积，缺失字段不伪造 0；输入与输出计数都已知时才写入 `ModelResponse.usage`。需要强制 usage 时由 `compat.supports_usage_in_streaming` 打开 `stream_options.include_usage`；默认关闭，避免不支持的端点拒绝请求。
 - 端点不给 `finish_reason` 时，`compat.supports_finish_reason = false` 让流结束即视为完成；默认 `true`，流缺少终止事件仍报 `Incomplete`。Anthropic 不支持关闭 `message_stop` 要求。
 - 纯工具调用的 assistant 消息默认发 `content: null`。需要空串的端点设 `compat.requires_non_null_assistant_content = true`。
-- 终止后没有任何文本和工具调用：若 `stop_reason` 表示过滤，返回 `Protocol`；否则返回 `Incomplete` 并重试。空回答不会写成最终回答。
+- 响应被供应商过滤（`content_filter` / `refusal`，无论是否带文本）一律返回 `Protocol`，不重试，不交付过滤文本。协议收尾器是响应结构校验的唯一入口：空 `id` / 空 `name`、重复 `id`、非法参数 JSON 在此判定。
+- 终止后没有任何文本和工具调用：非过滤情况返回 `Incomplete` 并重试。空回答不会写成最终回答。
 - 2xx 响应的 `Content-Type` 存在且不是 `text/event-stream` 时，返回 `Protocol`，不尝试解析。错误提示检查 `base_url`。
 - 流内 `error` 事件：OpenAI 按 `error.type` / `error.code` 映射；Anthropic 按 `error.type` 映射。映射结果决定是否重试。
 
@@ -139,7 +140,7 @@ flowchart TD
 | `Network` | `network` | 连接、DNS、传输失败 | 是 |
 | `Incomplete` | `incomplete` | 流未到终止事件、空回答 | 是 |
 | `Server` | `server` | 5xx、供应商过载 | 是 |
-| `Protocol` | `protocol` | 请求无效、响应不符合协议、非 SSE、空回答且被过滤 | 否 |
+| `Protocol` | `protocol` | 请求无效、响应不符合协议、非 SSE、响应被过滤 | 否 |
 | `ContextTooLarge` | `context_too_large` | 请求体超过 `max_request_body_bytes`，或 413，或 400/422 的错误表示上下文超限 | 否 |
 | `Cancelled` | `cancelled` | 调用方取消 | 否 |
 
@@ -268,7 +269,7 @@ ModelRequest.thinking
 - 事件带 `turn_id`、`step`、`purpose`、`protocol`、`model`。`turn_id` 用于关联与可复现抖动，不进入供应商请求体；`purpose` 只用于诊断，不改变行为。
 - 重试事件带 `attempt`、`code`、`status`、`delay_ms`；只有确实开始下一次尝试时才发。
 - 错误事件带 `attempts`、`code`、`status`、`retryable`、`elapsed_ms`；任何失败结束都发且只发一次，入口取消/参数校验失败时 `attempts = 0`。
-- 完成事件带 `attempts`、`elapsed_ms`、`text_len`、`tool_calls`、`stop_reason`。
+- 完成事件带 `attempts`、`elapsed_ms`、`text_len`、`tool_calls`、`finish`（语义终态）。
 - 不记录 prompt、messages、工具参数、api_key、供应商响应体。
 - `model.error` 不记录 `message`，因为 message 可能含供应商原文。用 `code`、`status`、`retryable` 定位。
 - 默认 `info` 只输出 `model.retry` 与 `model.error`；`model.request` 与 `model.done` 需要 `HIP_LOG=info,agent_model=debug`。取消时 `model.error` 降为 debug。
@@ -292,7 +293,7 @@ cargo test -p agent-model
 cargo test --workspace
 ```
 
-集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤、非 SSE 响应、请求体上限、`stop_reason`、`reasoning_content` 采集与回放、Anthropic thinking 块与 signature 回放、thinking 参数格式、运行时 thinking 覆盖、`max_tokens` 字段、usage、取消、未知 provider、错误正文脱敏、截断边界脱敏、上下文分类负例、Anthropic 缺 `message_stop` 重试、部分 usage 合并。配置拆分后模型测试不再构造上下文窗口和输入模态字段。
+集成测试用 loopback stub 服务，覆盖两个协议的请求映射与流累积、429 重试、认证错误不重试、流中断重试、单次超时、总时限、坏工具参数回灌、空回答、内容过滤（含非空过滤响应）、非 SSE 响应、请求体上限、结束原因归一为 `FinishKind`、`reasoning_content` 采集与回放、Anthropic thinking 块与 signature 回放、thinking 参数格式、运行时 thinking 覆盖、`max_tokens` 字段、usage、取消、未知 provider、错误正文脱敏、截断边界脱敏、上下文分类负例、Anthropic 缺 `message_stop` 重试、部分 usage 合并。配置拆分后模型测试不再构造上下文窗口和输入模态字段。
 
 手动验收真实供应商：
 

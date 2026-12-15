@@ -1,8 +1,8 @@
 //! Anthropic Messages 协议。Claude 端点。
 
 use super::{
-    context_text, done, file_text, incomplete, protocol_error, skill_text, unsupported_text,
-    Progress, ToolCallCollector, UsageAccumulator,
+    classify_finish, context_text, done, file_text, incomplete, protocol_error, skill_text,
+    unsupported_text, Progress, ToolCallCollector, UsageAccumulator,
 };
 use crate::settings::{AnthropicPlan, AnthropicWire, ClientSettings, DEFAULT_ANTHROPIC_MAX_TOKENS};
 use crate::sse::SseEvent;
@@ -337,7 +337,10 @@ impl Accumulator {
                     self.stop_reason = Some(reason.to_owned());
                 }
             }
-            "message_stop" => return done(self.build()?),
+            "message_stop" => {
+                let (response, filtered) = self.build()?;
+                return done(response, filtered);
+            }
             "error" => {
                 let error = value.get("error");
                 let type_text = string_or_empty(error.and_then(|error| error.get("type")));
@@ -362,7 +365,7 @@ impl Accumulator {
         Err(incomplete())
     }
 
-    fn build(&mut self) -> Result<ModelResponse, ModelError> {
+    fn build(&mut self) -> Result<(ModelResponse, bool), ModelError> {
         let mut text = String::new();
         let mut thinking = Vec::new();
         let mut collector = ToolCallCollector::new();
@@ -392,14 +395,19 @@ impl Accumulator {
                 }
             }
         }
-        Ok(ModelResponse {
-            text,
-            reasoning: None,
-            thinking,
-            tool_calls: collector.into_calls(),
-            stop_reason: self.stop_reason.take(),
-            usage: self.usage.build(),
-        })
+        let stop_reason = self.stop_reason.take();
+        let (finish, filtered) = classify_finish(stop_reason.as_deref());
+        Ok((
+            ModelResponse {
+                text,
+                reasoning: None,
+                thinking,
+                tool_calls: collector.into_calls(),
+                finish,
+                usage: self.usage.build(),
+            },
+            filtered,
+        ))
     }
 
     fn merge_usage(&mut self, value: &Value) {

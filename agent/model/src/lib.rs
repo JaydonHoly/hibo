@@ -212,7 +212,7 @@ impl Client {
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         text_len = response.text.chars().count(),
                         tool_calls = response.tool_calls.len(),
-                        stop_reason = ?response.stop_reason
+                        finish = ?response.finish
                     );
                     return Ok(response);
                 }

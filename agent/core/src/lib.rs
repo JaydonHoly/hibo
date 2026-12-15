@@ -23,7 +23,8 @@ pub use ports::{
 };
 pub use turn::{run_turn, Deps, TurnCtx, TurnError};
 pub use types::{
-    ActiveSkill, Compaction, ContentPart, ContextLimits, EndReason, ExecClass, Lease, MemoryRecord,
-    MemoryWrite, Message, ModelResponse, Observation, Outcome, SessionTurn, SessionView,
-    ThinkingBlock, ToolAccess, ToolCall, ToolCtx, ToolError, ToolErrorCode, TurnState, Usage,
+    ActiveSkill, Compaction, CompactionTrigger, ContentPart, ContextLimits, EndReason, ExecClass,
+    FinishKind, Lease, MemoryRecord, MemoryWrite, Message, ModelResponse, Observation, Outcome,
+    SessionTurn, SessionView, ThinkingBlock, ToolAccess, ToolCall, ToolCtx, ToolError,
+    ToolErrorCode, TurnState, Usage,
 };

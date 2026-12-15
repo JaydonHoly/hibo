@@ -10,7 +10,7 @@
 
 | 层 | 负责 | 不负责 |
 | --- | --- | --- |
-| Turn 循环 | 决定跑哪些调用、冻结、写观察、顺序 | 工具语义、并发、IO |
+| Turn 循环 | 决定跑哪些调用、冻结、写观察、顺序；向状态写入工具传递租约 | 工具语义、并发、IO、租约校验 |
 | Executor | 配额、键互斥、时限、取消、结果归并、panic 归一 | 重试、路径策略、审批 |
 | 工具集 | 参数校验、访问级别、进程采集、原子写、输出整形、幂等 | 调度、持久化、跨批决策 |
 | JobManager | 后台进程、状态、输出分页、对账 | 前台调用、turn 取消树 |
@@ -35,6 +35,8 @@ graph TD
   TB --> EF["edit_file"]
   TB --> GR["grep"]
   TB --> JO["job_output / job_cancel"]
+  T -->|ToolCtx.lease| SK["load_skill / unload_skill"]
+  SK --> ST["Store 会话事件"]
   SH --> CAP["进程采集 capture"]
   SH --> JM["JobManager"]
   JO --> JM
@@ -51,13 +53,14 @@ graph TD
 - `capture` 超时或取消时杀进程树，保留已产生的输出。
 - `JobManager` 并发满返回 `busy`，不创建 job 目录。
 - Windows Job Object 创建失败时降级为显式杀树，不影响前台调用。
+- `load_skill` / `unload_skill` 写会话日志时由 `Store` 校验 `ToolCtx.lease`；租约丢失或被接管时写入失败，随后观察写入也被拒绝，不落观察、不推进 step，未完成 turn 返回 `busy`。租约仅过期且未被接管时写入同样被拒，错误按 `Store` 上报。
 
 ## 3. 数据流
 
 ```mermaid
 flowchart LR
   M["模型 tool_calls"] --> FZ["Turn 冻结"]
-  FZ --> AT["Store.attempt"]
+  FZ --> AT["Store.attempt（校验租约）"]
   AT --> EX["Executor"]
   EX --> TB["Toolbox.run"]
   TB --> FI["文件 / 搜索工具"]
@@ -71,9 +74,10 @@ flowchart LR
   JM --> JD["job 目录 + log"]
   JD --> JO["job_output"]
   JO --> OC
-  OC --> OB["Store.append 观察"]
+  OC --> OB["Store.append 观察（校验租约）"]
   OB --> NX["下一步模型"]
-  AT -. 崩溃后 .-> UC["uncertain 观察，不自动重跑"]
+  AT -. 崩溃后 .-> UC["可能已开始：uncertain 观察，不自动重跑"]
+  FZ -. 租约丢失/被接管 .-> REJ["Store 写拒绝；Turn 返回 Busy"]
 ```
 
 ## 4. 执行器
@@ -130,6 +134,7 @@ flowchart LR
 
 - 模型通道是 `Toolbox` 端口：`specs()` 只列 `Model`，`run()` 只执行 `Model`。两者读同一份访问级别。
 - 非模型通道是 `Registry::invoke()`：`Model` 与 `Hidden` 可调用。它不经过执行器的配额、时限与 panic 隔离；调用方提供 `ToolCtx`，并保证同一逻辑调用的 `idem_key` 唯一。
+- `ToolCtx.lease` 是本次 turn 的会话租约。写会话状态的工具（`load_skill` / `unload_skill`）把租约交给 `Store`；`Store` 写前校验，失租时拒绝写入。
 - 访问级别在组装时确定，运行期不再变化。改配置后重启生效。
 
 ## 6. 后台 job
@@ -185,15 +190,17 @@ data/jobs/<id>/
 | 单调用超时 | 杀树，返回部分输出与 `timeout` |
 | 批墙钟耗尽 | 未完成位置记取消；已完成的观察保留 |
 | turn 取消 | 前台杀树；后台不继承 |
-| 工具批数到上限 | 不冻结被拒的批次；让模型不带工具收尾，收尾调用失败或拿不到文字时写系统提示，再终止 |
-| 回答被输出上限截断 | 把截断原因回灌给模型，重写一版落在上限内的回答；候选仍截断时交付候选并记 `truncated`；候选为空、带工具调用或调用失败时交付原回答并记 `truncated` |
+| 工具批数到上限 | 不冻结被拒的批次；让模型不带工具收尾，收尾调用失败、拿不到文字或结束语被截断时写系统提示，再终止 |
+| 租约丢失 / 被接管 | Store 写路径按租约校验拒绝写入；不追加观察、不推进 step；未完成 turn 返回 `busy` |
+| 回答被输出上限截断 | 协议把 `length` / `max_tokens` 归一为 `Truncated`；把截断原因回灌给模型，重写一版落在上限内的回答；候选仍截断时交付候选并记 `truncated`；候选为空、带工具调用或调用失败时交付原回答并记 `truncated` |
+| 响应被供应商过滤 | 无论是否带文本，协议层返回 `Protocol`，不重试、不交付过滤文本 |
 | 工具 panic | 记 `crash`，同批其他调用继续 |
 | 进程启动失败 | `io` 错误；命令不存在时由 shell 返回 |
 | 进程挂起 | 超时或取消时由 Job Object / 进程组杀树 |
 | 输出过大 | 超过 128 KiB 的结果落 artifact；观察里只有引用与 4 KiB 预览 |
 | 单批累计观察过大 | 超过 40000 token 的后续观察改为 `limit` 错误，提示缩小批次或分页读取 |
 | `read_file` 大页 | 单页 48 KiB 上限，返回 `next_line`，不会二次落盘 |
-| 崩溃后重跑 | 执行前写 `attempt`。恢复时返回 `uncertain`，由模型决定 |
+| 崩溃后重跑 | 执行前写 `attempt`。恢复时这些调用只报“可能已开始”（`uncertain`），不自动重跑，由模型决定 |
 | 部分写 | 临时文件 + 原子替换；失败不留半截 |
 | 并发写同一文件 | `Exclusive(path)` 串行 |
 | app 崩溃 | Windows Job Object 杀子进程树；POSIX 依赖正常退出，强杀可能残留 |
@@ -219,8 +226,8 @@ data/jobs/<id>/
 ## 9. 测试
 
 - `agent/core/src/executor.rs`：配额、键互斥、顺序、超时、取消、panic。
-- `agent/store/src/jsonl.rs`：attempt 回放与推进清理。
-- `agent/runtime/tests/turn.rs`：不确定恢复、shell 走完整 turn、隐藏工具对模型不可见。
+- `agent/store/src/jsonl.rs`：attempt 回放、推进清理、写路径租约 fencing、压缩 trigger 与超窗标记回放、`last_usage`。
+- `agent/runtime/tests/turn.rs`：不确定恢复文案、工具批失租不落盘、跨恢复超窗重试守卫、收尾截断回退、shell 走完整 turn、隐藏工具对模型不可见。
 - `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页、工具访问级别与组装期覆盖。
 - `agent/tools/tests/jobs.rs`：后台状态、幂等提交、全局与会话并发上限、取消、分页、对账、退出。
 - `agent/tools/src/winjob.rs`：Job Object 关闭杀树。

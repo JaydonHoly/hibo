@@ -1,9 +1,9 @@
 //! JSONL 持久化：一个 turn 一个文件，追加事件，回放得到状态。
-//! 单写者由租约保证。每次追加后 sync_data。
+//! 写路径在写锁内校验调用方租约；租约不符时不写状态。每次追加后 sync_data。
 //! 事件是唯一事实来源；内存里不保存跨请求状态。
 use agent_core::{
-    ActiveSkill, Compaction, ContentPart, EndReason, Lease, Message, ModelResponse, Observation,
-    Outcome, SessionView, Store, TurnState, Usage,
+    ActiveSkill, Compaction, CompactionTrigger, ContentPart, EndReason, Lease, Message,
+    ModelResponse, Observation, Outcome, SessionView, Store, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ enum Event {
         step: u32,
         response: ModelResponse,
     },
-    /// 执行前登记本批调用。恢复时据此区分“没跑”和“可能跑了”。
+    /// 执行前登记本批调用。恢复时这些调用视为可能已执行。
     Attempt {
         step: u32,
         calls: Vec<String>,
@@ -54,15 +54,8 @@ enum Event {
         kept_from_step: u32,
         summary: String,
         tokens_before: u64,
-        #[serde(default)]
         usage: Option<Usage>,
-    },
-    /// 旧版本写入的上下文快照。读取时忽略，不再产生。
-    Context {
-        #[serde(default)]
-        step: u32,
-        #[serde(default)]
-        snapshot: serde_json::Value,
+        trigger: CompactionTrigger,
     },
     /// turn 入口会话维护已认领。同一 turn 只写一次。
     SessionMaintained,
@@ -113,6 +106,7 @@ struct TurnData {
     step_starts: Vec<usize>,
     compaction: Option<Compaction>,
     last_usage: Option<Usage>,
+    overflow_retried_step: Option<u32>,
     session_maintained: bool,
     step: u32,
     frozen: Option<ModelResponse>,
@@ -140,9 +134,7 @@ impl TurnData {
                         self.step_starts.resize(index + 1, 0);
                     }
                     self.step_starts[index] = self.messages.len();
-                    if response.usage.is_some() {
-                        self.last_usage = response.usage;
-                    }
+                    self.last_usage = response.usage;
                     self.frozen = Some(response.clone());
                     self.messages.push(Message::Assistant {
                         text: response.text,
@@ -174,7 +166,6 @@ impl TurnData {
                     self.messages.push(Message::Tool { call_id, outcome });
                 }
             }
-            Event::Context { .. } => {}
             Event::SessionMaintained => {
                 self.session_maintained = true;
             }
@@ -184,6 +175,7 @@ impl TurnData {
                     self.frozen = None;
                     self.attempts.clear();
                     self.done.clear();
+                    self.overflow_retried_step = None;
                 }
             }
             Event::End { reason, text } => {
@@ -193,11 +185,12 @@ impl TurnData {
                 }
             }
             Event::Compaction {
-                step: _,
+                step,
                 kept_from_step,
                 summary,
                 tokens_before,
                 usage,
+                trigger,
             } => {
                 self.compaction = Some(Compaction {
                     kept_from_step,
@@ -205,6 +198,9 @@ impl TurnData {
                     tokens_before,
                     usage,
                 });
+                if trigger == CompactionTrigger::OverflowRetry {
+                    self.overflow_retried_step = Some(step);
+                }
             }
         }
     }
@@ -289,10 +285,11 @@ impl JsonlStore {
     ) -> Result<(), String> {
         ensure_id(turn)?;
         ensure_id(session)?;
+        let _guard = self.write.lock().unwrap();
         if self.turn_path(turn).exists() {
             return Err(format!("turn exists: {turn}"));
         }
-        self.write_event(
+        self.write_event_locked(
             turn,
             &Event::User {
                 session: session.to_owned(),
@@ -300,8 +297,7 @@ impl JsonlStore {
                 attachments: attachments.to_vec(),
             },
         )?;
-        self.migrate_legacy_session(session)?;
-        self.append_session_event(
+        self.append_session_event_locked(
             session,
             &SessionEvent::TurnStarted {
                 turn: turn.to_owned(),
@@ -318,11 +314,13 @@ impl JsonlStore {
         self.root.join("sessions").join(format!("{session}.jsonl"))
     }
 
-    fn append_session_event(&self, session: &str, event: &SessionEvent) -> Result<(), String> {
-        ensure_id(session)?;
+    fn append_session_event_locked(
+        &self,
+        session: &str,
+        event: &SessionEvent,
+    ) -> Result<(), String> {
         fs::create_dir_all(self.root.join("sessions")).map_err(|error| error.to_string())?;
         let line = serde_json::to_string(event).map_err(|error| error.to_string())?;
-        let _guard = self.write.lock().unwrap();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -355,67 +353,12 @@ impl JsonlStore {
         Ok(data)
     }
 
-    /// 升级前的 turn 日志没有会话索引事件。首次为旧会话写索引时补写一次。
-    fn migrate_legacy_session(&self, session: &str) -> Result<(), String> {
-        if self.session_path(session).exists() {
-            return Ok(());
-        }
-        let turns_dir = self.root.join("turns");
-        let Ok(entries) = fs::read_dir(&turns_dir) else {
-            return Ok(());
-        };
-        let mut legacy: Vec<(u64, String, EndReason)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(turn) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(events) = self.events(turn) else {
-                continue;
-            };
-            let mut belongs = false;
-            let mut end = None;
-            for event in &events {
-                match event {
-                    Event::User { session: owner, .. } => belongs = owner == session,
-                    Event::End { reason, .. } => end = Some(*reason),
-                    _ => {}
-                }
-            }
-            if !belongs {
-                continue;
-            }
-            let Some(reason) = end else {
-                continue;
-            };
-            let modified = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(0);
-            legacy.push((modified, turn.to_owned(), reason));
-        }
-        legacy.sort_by_key(|(modified, _, _)| *modified);
-        for (_, turn, reason) in legacy {
-            self.append_session_event(session, &SessionEvent::TurnStarted { turn: turn.clone() })?;
-            self.append_session_event(session, &SessionEvent::TurnEnded { turn, reason })?;
-        }
-        Ok(())
-    }
-
     fn lease_path(&self, session: &str) -> PathBuf {
         self.root.join("leases").join(format!("{session}.lease"))
     }
 
-    fn write_event(&self, turn: &str, event: &Event) -> Result<(), String> {
-        ensure_id(turn)?;
+    fn write_event_locked(&self, turn: &str, event: &Event) -> Result<(), String> {
         let line = serde_json::to_string(event).map_err(|error| error.to_string())?;
-        let _guard = self.write.lock().unwrap();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -423,6 +366,26 @@ impl JsonlStore {
             .map_err(|error| error.to_string())?;
         writeln!(file, "{line}").map_err(|error| error.to_string())?;
         file.sync_data().map_err(|error| error.to_string())
+    }
+
+    fn ensure_lease(&self, lease: &Lease, session: &str) -> Result<(), String> {
+        if lease.session != session {
+            return Err(format!(
+                "lease session mismatch: expected {session}, got {}",
+                lease.session
+            ));
+        }
+        ensure_id(session)?;
+        let current = self
+            .read_lease(session)?
+            .ok_or_else(|| "lease is gone".to_owned())?;
+        if current.owner != lease.owner {
+            return Err(format!("lease held by {}", current.owner));
+        }
+        if current.expires_at <= now_ms() {
+            return Err("lease expired".to_owned());
+        }
+        Ok(())
     }
 
     fn events(&self, turn: &str) -> Result<Vec<Event>, String> {
@@ -465,6 +428,7 @@ impl JsonlStore {
 impl Store for JsonlStore {
     async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, String> {
         ensure_id(session)?;
+        let _guard = self.write.lock().unwrap();
         let path = self.lease_path(session);
         let now = now_ms();
 
@@ -503,6 +467,7 @@ impl Store for JsonlStore {
 
     async fn renew(&self, lease: &Lease) -> Result<(), String> {
         ensure_id(&lease.session)?;
+        let _guard = self.write.lock().unwrap();
         let path = self.lease_path(&lease.session);
         let current = self
             .read_lease(&lease.session)?
@@ -535,6 +500,7 @@ impl Store for JsonlStore {
 
     async fn release(&self, lease: &Lease) -> Result<(), String> {
         ensure_id(&lease.session)?;
+        let _guard = self.write.lock().unwrap();
         if let Some(current) = self.read_lease(&lease.session)? {
             if current.owner == lease.owner {
                 let _ = fs::remove_file(self.lease_path(&lease.session));
@@ -552,6 +518,7 @@ impl Store for JsonlStore {
             step_starts: data.step_starts,
             compaction: data.compaction,
             last_usage: data.last_usage,
+            overflow_retried_step: data.overflow_retried_step,
             session_maintained: data.session_maintained,
             frozen: data.frozen,
             attempts: data.attempts,
@@ -561,15 +528,23 @@ impl Store for JsonlStore {
         })
     }
 
-    async fn freeze(&self, turn: &str, step: u32, response: &ModelResponse) -> Result<(), String> {
+    async fn freeze(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        step: u32,
+        response: &ModelResponse,
+    ) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
         let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
         if data.frozen.is_some() {
             return Ok(());
         }
         if data.step != step {
             return Err(format!("step mismatch: expected {}, got {step}", data.step));
         }
-        self.write_event(
+        self.write_event_locked(
             turn,
             &Event::Frozen {
                 step,
@@ -578,8 +553,16 @@ impl Store for JsonlStore {
         )
     }
 
-    async fn attempt(&self, turn: &str, step: u32, calls: &[String]) -> Result<(), String> {
+    async fn attempt(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        step: u32,
+        calls: &[String],
+    ) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
         let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
         if data.step != step {
             return Err(format!("step mismatch: expected {}, got {step}", data.step));
         }
@@ -591,28 +574,28 @@ impl Store for JsonlStore {
         if fresh.is_empty() {
             return Ok(());
         }
-        self.write_event(turn, &Event::Attempt { step, calls: fresh })
+        self.write_event_locked(turn, &Event::Attempt { step, calls: fresh })
     }
 
     async fn append(
         &self,
+        lease: &Lease,
         turn: &str,
         step: u32,
         observations: &[Observation],
     ) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
         let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
         if data.step != step {
             return Err(format!("step mismatch: expected {}, got {step}", data.step));
         }
+        let mut done = data.done;
         for observation in observations {
-            if data
-                .done
-                .iter()
-                .any(|done| done.call_id == observation.call_id)
-            {
+            if done.iter().any(|done| done.call_id == observation.call_id) {
                 continue;
             }
-            self.write_event(
+            self.write_event_locked(
                 turn,
                 &Event::Observation {
                     step,
@@ -620,44 +603,50 @@ impl Store for JsonlStore {
                     outcome: observation.outcome.clone(),
                 },
             )?;
+            done.push(observation.clone());
         }
         Ok(())
     }
 
-    async fn advance(&self, turn: &str, step: u32, expected: usize) -> Result<bool, String> {
+    async fn advance(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        step: u32,
+        expected: usize,
+    ) -> Result<bool, String> {
+        let _guard = self.write.lock().unwrap();
         let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
         if data.step != step || data.done.len() != expected {
             return Ok(false);
         }
-        self.write_event(turn, &Event::Advance { step })?;
+        self.write_event_locked(turn, &Event::Advance { step })?;
         Ok(true)
     }
 
-    async fn end(&self, turn: &str, reason: EndReason, text: &str) -> Result<(), String> {
+    async fn end(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        reason: EndReason,
+        text: &str,
+    ) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
         let data = self.fold(turn)?;
-        if let Some(existing) = data.end {
-            // 旧版本先写 End 再写会话事件；重入时补齐缺失的 TurnEnded。
-            let session = self.fold_session(&data.session)?;
-            if !session.ended.iter().any(|ended| ended == turn) {
-                self.append_session_event(
-                    &data.session,
-                    &SessionEvent::TurnEnded {
-                        turn: turn.to_owned(),
-                        reason: existing,
-                    },
-                )?;
-            }
+        self.ensure_lease(lease, &data.session)?;
+        if data.end.is_some() {
             return Ok(());
         }
         // 先写会话事件再写 End：只要 turn 已终止，会话索引一定已经存在。
-        self.append_session_event(
+        self.append_session_event_locked(
             &data.session,
             &SessionEvent::TurnEnded {
                 turn: turn.to_owned(),
                 reason,
             },
         )?;
-        self.write_event(
+        self.write_event_locked(
             turn,
             &Event::End {
                 reason,
@@ -668,18 +657,22 @@ impl Store for JsonlStore {
 
     async fn compact(
         &self,
+        lease: &Lease,
         turn: &str,
         step: u32,
         kept_from_step: u32,
         summary: &str,
         tokens_before: u64,
         usage: Option<Usage>,
+        trigger: CompactionTrigger,
     ) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
         let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
         if data.step != step {
             return Err(format!("step mismatch: expected {}, got {step}", data.step));
         }
-        self.write_event(
+        self.write_event_locked(
             turn,
             &Event::Compaction {
                 step,
@@ -687,17 +680,19 @@ impl Store for JsonlStore {
                 summary: summary.to_owned(),
                 tokens_before,
                 usage,
+                trigger,
             },
         )
     }
 
-    async fn mark_session_maintained(&self, turn: &str) -> Result<(), String> {
-        self.fold(turn)?;
-        self.write_event(turn, &Event::SessionMaintained)
+    async fn mark_session_maintained(&self, lease: &Lease, turn: &str) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
+        let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
+        self.write_event_locked(turn, &Event::SessionMaintained)
     }
 
     async fn session_view(&self, session: &str) -> Result<SessionView, String> {
-        self.migrate_legacy_session(session)?;
         let data = self.fold_session(session)?;
         let covered: HashSet<&str> = data.covered.iter().map(String::as_str).collect();
         let mut turns = Vec::new();
@@ -740,13 +735,16 @@ impl Store for JsonlStore {
 
     async fn save_session_summary(
         &self,
+        lease: &Lease,
         session: &str,
         summary: &str,
         covered_turns: &[String],
         tokens_before: u64,
         usage: Option<Usage>,
     ) -> Result<(), String> {
-        self.append_session_event(
+        let _guard = self.write.lock().unwrap();
+        self.ensure_lease(lease, session)?;
+        self.append_session_event_locked(
             session,
             &SessionEvent::Summary {
                 text: summary.to_owned(),
@@ -757,8 +755,15 @@ impl Store for JsonlStore {
         )
     }
 
-    async fn activate_skill(&self, session: &str, skill: &ActiveSkill) -> Result<(), String> {
-        self.append_session_event(
+    async fn activate_skill(
+        &self,
+        lease: &Lease,
+        session: &str,
+        skill: &ActiveSkill,
+    ) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
+        self.ensure_lease(lease, session)?;
+        self.append_session_event_locked(
             session,
             &SessionEvent::SkillActivated {
                 skill: skill.clone(),
@@ -766,8 +771,15 @@ impl Store for JsonlStore {
         )
     }
 
-    async fn deactivate_skill(&self, session: &str, name: &str) -> Result<(), String> {
-        self.append_session_event(
+    async fn deactivate_skill(
+        &self,
+        lease: &Lease,
+        session: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let _guard = self.write.lock().unwrap();
+        self.ensure_lease(lease, session)?;
+        self.append_session_event_locked(
             session,
             &SessionEvent::SkillDeactivated {
                 name: name.to_owned(),
@@ -815,8 +827,10 @@ mod tests {
         {
             let store = JsonlStore::open(&dir).unwrap();
             store.seed("t1", "s1", "hi").unwrap();
+            let lease = store.acquire("s1", "w1").await.unwrap();
             store
                 .freeze(
+                    &lease,
                     "t1",
                     0,
                     &ModelResponse {
@@ -832,7 +846,7 @@ mod tests {
                             args: json!({}),
                             invalid: None,
                         }],
-                        stop_reason: None,
+                        finish: agent_core::FinishKind::Normal,
                         usage: None,
                     },
                 )
@@ -840,6 +854,7 @@ mod tests {
                 .unwrap();
             store
                 .append(
+                    &lease,
                     "t1",
                     0,
                     &[Observation {
@@ -849,8 +864,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(store.advance("t1", 0, 1).await.unwrap());
-            store.end("t1", EndReason::Complete, "done").await.unwrap();
+            assert!(store.advance(&lease, "t1", 0, 1).await.unwrap());
+            store
+                .end(&lease, "t1", EndReason::Complete, "done")
+                .await
+                .unwrap();
         }
 
         let store = JsonlStore::open(&dir).unwrap();
@@ -881,24 +899,23 @@ mod tests {
     #[tokio::test]
     async fn attempts_are_replayable_and_clear_on_advance() {
         let dir = root("attempt");
-        {
-            let store = JsonlStore::open(&dir).unwrap();
-            store.seed("t1", "s1", "hi").unwrap();
-            store
-                .attempt("t1", 0, &["c1".to_owned(), "c2".to_owned()])
-                .await
-                .unwrap();
-            store
-                .attempt("t1", 0, &["c1".to_owned(), "c3".to_owned()])
-                .await
-                .unwrap();
-            let state = store.load("t1").await.unwrap();
-            assert_eq!(state.attempts, vec!["c1", "c2", "c3"]);
-        }
+        let store = JsonlStore::open(&dir).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        store
+            .attempt(&lease, "t1", 0, &["c1".to_owned(), "c2".to_owned()])
+            .await
+            .unwrap();
+        store
+            .attempt(&lease, "t1", 0, &["c1".to_owned(), "c3".to_owned()])
+            .await
+            .unwrap();
+        let state = store.load("t1").await.unwrap();
+        assert_eq!(state.attempts, vec!["c1", "c2", "c3"]);
 
         let store = JsonlStore::open(&dir).unwrap();
         assert_eq!(store.load("t1").await.unwrap().attempts.len(), 3);
-        assert!(store.advance("t1", 0, 0).await.unwrap());
+        assert!(store.advance(&lease, "t1", 0, 0).await.unwrap());
         assert!(store.load("t1").await.unwrap().attempts.is_empty());
     }
 
@@ -969,6 +986,7 @@ mod tests {
         let dir = root("compact");
         let store = JsonlStore::open(&dir).unwrap();
         store.seed("t1", "s1", "original").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
         let call = ToolCall {
             id: "c1".to_owned(),
             name: "a".to_owned(),
@@ -977,6 +995,7 @@ mod tests {
         };
         store
             .freeze(
+                &lease,
                 "t1",
                 0,
                 &ModelResponse {
@@ -984,7 +1003,7 @@ mod tests {
                     reasoning: None,
                     thinking: Vec::new(),
                     tool_calls: vec![call],
-                    stop_reason: None,
+                    finish: agent_core::FinishKind::Normal,
                     usage: None,
                 },
             )
@@ -992,6 +1011,7 @@ mod tests {
             .unwrap();
         store
             .append(
+                &lease,
                 "t1",
                 0,
                 &[Observation {
@@ -1001,9 +1021,18 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(store.advance("t1", 0, 1).await.unwrap());
+        assert!(store.advance(&lease, "t1", 0, 1).await.unwrap());
         store
-            .compact("t1", 1, 1, "summary text", 42, None)
+            .compact(
+                &lease,
+                "t1",
+                1,
+                1,
+                "summary text",
+                42,
+                None,
+                CompactionTrigger::Budget,
+            )
             .await
             .unwrap();
         let state = store.load("t1").await.unwrap();
@@ -1023,11 +1052,19 @@ mod tests {
     async fn session_log_tracks_turns_summary_and_skills() {
         let store = JsonlStore::open(root("session")).unwrap();
         store.seed("t1", "s1", "hi").unwrap();
-        store.end("t1", EndReason::Complete, "one").await.unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        store
+            .end(&lease, "t1", EndReason::Complete, "one")
+            .await
+            .unwrap();
         store.seed("t2", "s1", "again").unwrap();
-        store.end("t2", EndReason::Complete, "two").await.unwrap();
+        store
+            .end(&lease, "t2", EndReason::Complete, "two")
+            .await
+            .unwrap();
         store
             .activate_skill(
+                &lease,
                 "s1",
                 &agent_core::ActiveSkill {
                     name: "review".to_owned(),
@@ -1045,7 +1082,7 @@ mod tests {
         assert_eq!(view.active_skills.len(), 1);
 
         store
-            .save_session_summary("s1", "old turns", &["t1".to_owned()], 10, None)
+            .save_session_summary(&lease, "s1", "old turns", &["t1".to_owned()], 10, None)
             .await
             .unwrap();
         let view = store.session_view("s1").await.unwrap();
@@ -1053,7 +1090,10 @@ mod tests {
         assert_eq!(view.covered_turns, vec!["t1".to_owned()]);
         assert_eq!(view.turns.len(), 1);
         assert_eq!(view.turns[0].turn, "t2");
-        store.deactivate_skill("s1", "review").await.unwrap();
+        store
+            .deactivate_skill(&lease, "s1", "review")
+            .await
+            .unwrap();
         let view = store.session_view("s1").await.unwrap();
         assert!(view.active_skills.is_empty());
     }
@@ -1088,37 +1128,203 @@ mod tests {
         {
             let store = JsonlStore::open(&dir).unwrap();
             store.seed("t1", "s1", "hi").unwrap();
+            let lease = store.acquire("s1", "w1").await.unwrap();
             assert!(!store.load("t1").await.unwrap().session_maintained);
-            store.mark_session_maintained("t1").await.unwrap();
+            store.mark_session_maintained(&lease, "t1").await.unwrap();
         }
         let store = JsonlStore::open(&dir).unwrap();
         assert!(store.load("t1").await.unwrap().session_maintained);
     }
 
     #[tokio::test]
-    async fn legacy_context_events_are_ignored() {
-        let store = JsonlStore::open(root("legacy-context")).unwrap();
+    async fn writes_require_current_lease() {
+        let dir = root("fence");
+        let store = JsonlStore::open(&dir).unwrap();
         store.seed("t1", "s1", "hi").unwrap();
-        let legacy = json!({
-            "type": "context",
-            "step": 0,
-            "snapshot": {
-                "context": "old",
-                "skills": [],
-                "catalog_skills": ["review"],
-                "session_turns": []
-            }
-        });
-        {
-            let mut file = OpenOptions::new()
-                .append(true)
-                .open(store.turn_path("t1"))
-                .unwrap();
-            writeln!(file, "{legacy}").unwrap();
-        }
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        let foreign = Lease {
+            session: "s1".to_owned(),
+            owner: "w2".to_owned(),
+        };
+        let wrong_session = Lease {
+            session: "s2".to_owned(),
+            owner: "w1".to_owned(),
+        };
+        let response = ModelResponse {
+            text: "done".to_owned(),
+            reasoning: None,
+            thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            finish: agent_core::FinishKind::Normal,
+            usage: None,
+        };
+        let observation = Observation {
+            call_id: "c1".to_owned(),
+            outcome: Outcome::Ok(json!(1)),
+        };
+
+        assert!(store.freeze(&foreign, "t1", 0, &response).await.is_err());
+        assert!(store
+            .freeze(&wrong_session, "t1", 0, &response)
+            .await
+            .is_err());
+        assert!(store
+            .attempt(&foreign, "t1", 0, &["c1".to_owned()])
+            .await
+            .is_err());
+        assert!(store
+            .append(&foreign, "t1", 0, std::slice::from_ref(&observation))
+            .await
+            .is_err());
+        assert!(store.advance(&foreign, "t1", 0, 0).await.is_err());
+        assert!(store
+            .compact(
+                &foreign,
+                "t1",
+                0,
+                0,
+                "summary",
+                0,
+                None,
+                CompactionTrigger::Budget,
+            )
+            .await
+            .is_err());
+        assert!(store.mark_session_maintained(&foreign, "t1").await.is_err());
+        assert!(store
+            .end(&foreign, "t1", EndReason::Complete, "done")
+            .await
+            .is_err());
+        assert!(store
+            .save_session_summary(&foreign, "s1", "summary", &[], 0, None)
+            .await
+            .is_err());
+        assert!(store
+            .activate_skill(
+                &foreign,
+                "s1",
+                &agent_core::ActiveSkill {
+                    name: "review".to_owned(),
+                    version: "1".to_owned(),
+                    hash: "h".to_owned(),
+                    body: "body".to_owned(),
+                    path: "review/SKILL.md".to_owned(),
+                },
+            )
+            .await
+            .is_err());
+        assert!(store
+            .deactivate_skill(&foreign, "s1", "review")
+            .await
+            .is_err());
+
         let state = store.load("t1").await.unwrap();
-        assert_eq!(state.messages.len(), 1);
+        assert!(state.frozen.is_none());
+        assert!(state.done.is_empty());
         assert_eq!(state.step, 0);
+        assert!(state.compaction.is_none());
+        assert!(!state.session_maintained);
+        assert!(state.end.is_none());
+        let view = store.session_view("s1").await.unwrap();
+        assert!(view.summary.is_none());
+        assert!(view.active_skills.is_empty());
+
+        let expired = LeaseFile {
+            owner: "w1".to_owned(),
+            expires_at: 1,
+        };
+        fs::write(
+            dir.join("leases").join("s1.lease"),
+            serde_json::to_string(&expired).unwrap(),
+        )
+        .unwrap();
+        assert!(store.freeze(&lease, "t1", 0, &response).await.is_err());
+        assert!(store
+            .end(&lease, "t1", EndReason::Complete, "done")
+            .await
+            .is_err());
+        assert!(store.load("t1").await.unwrap().end.is_none());
+    }
+
+    #[tokio::test]
+    async fn compaction_trigger_tracks_overflow_retry_and_clears_on_advance() {
+        let store = JsonlStore::open(root("overflow-marker")).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+
+        store
+            .compact(
+                &lease,
+                "t1",
+                0,
+                0,
+                "budget summary",
+                0,
+                None,
+                CompactionTrigger::Budget,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.load("t1").await.unwrap().overflow_retried_step, None);
+
+        store
+            .compact(
+                &lease,
+                "t1",
+                0,
+                0,
+                "overflow summary",
+                0,
+                None,
+                CompactionTrigger::OverflowRetry,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load("t1").await.unwrap().overflow_retried_step,
+            Some(0)
+        );
+
+        assert!(store.advance(&lease, "t1", 0, 0).await.unwrap());
+        assert_eq!(store.load("t1").await.unwrap().overflow_retried_step, None);
+    }
+
+    #[tokio::test]
+    async fn last_usage_clears_when_latest_frozen_response_has_none() {
+        let store = JsonlStore::open(root("last-usage")).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        let response = |usage| ModelResponse {
+            text: "done".to_owned(),
+            reasoning: None,
+            thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            finish: agent_core::FinishKind::Normal,
+            usage,
+        };
+
+        store
+            .freeze(
+                &lease,
+                "t1",
+                0,
+                &response(Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                })),
+            )
+            .await
+            .unwrap();
+        assert!(store.load("t1").await.unwrap().last_usage.is_some());
+        assert!(store.advance(&lease, "t1", 0, 0).await.unwrap());
+
+        store
+            .freeze(&lease, "t1", 1, &response(None))
+            .await
+            .unwrap();
+        let state = store.load("t1").await.unwrap();
+        assert_eq!(state.last_usage, None);
+        assert_eq!(state.step, 1);
     }
 
     #[tokio::test]

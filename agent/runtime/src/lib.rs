@@ -13,11 +13,11 @@ use std::time::Duration;
 pub use config::Config;
 
 pub use agent_core::{
-    ActiveSkill, Compaction, ContentPart, ContextLimits, ContextMeter, ContextPressure, EndReason,
-    ExecClass, Lease, Limits, Memory, MemoryRecord, MemoryWrite, Message, Model, ModelError,
-    ModelErrorKind, ModelResponse, Observation, Outcome, SessionView, SkillCatalog, Store, Tool,
-    ToolAccess, ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox, TurnCtx, TurnError,
-    TurnState, Usage,
+    ActiveSkill, Compaction, CompactionTrigger, ContentPart, ContextLimits, ContextMeter,
+    ContextPressure, EndReason, ExecClass, FinishKind, Lease, Limits, Memory, MemoryRecord,
+    MemoryWrite, Message, Model, ModelError, ModelErrorKind, ModelResponse, Observation, Outcome,
+    SessionView, SkillCatalog, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError,
+    ToolErrorCode, Toolbox, TurnCtx, TurnError, TurnState, Usage,
 };
 
 /// 用配置中选中的模型条目构造客户端。系统提示词由调用方在请求中传入。
@@ -250,7 +250,7 @@ model = "m"
 
         fn response(
             text: &str,
-            stop_reason: Option<&str>,
+            finish: agent_core::FinishKind,
             tool_calls: Vec<ToolCall>,
             usage: Option<Usage>,
         ) -> ModelResponse {
@@ -259,7 +259,7 @@ model = "m"
                 reasoning: None,
                 thinking: Vec::new(),
                 tool_calls,
-                stop_reason: stop_reason.map(str::to_owned),
+                finish,
                 usage,
             }
         }
@@ -293,8 +293,13 @@ model = "m"
         let store = Arc::new(JsonlStore::open(&rewrite_root).unwrap());
         store.seed("t1", "s1", "hi").unwrap();
         let model = Arc::new(Scripted(Mutex::new(VecDeque::from([
-            response("cut", Some("length"), Vec::new(), None),
-            response("complete", None, Vec::new(), usage),
+            response("cut", agent_core::FinishKind::Truncated, Vec::new(), None),
+            response(
+                "complete",
+                agent_core::FinishKind::Normal,
+                Vec::new(),
+                usage,
+            ),
         ]))));
         let runtime = Runtime::new(
             store,
@@ -321,7 +326,7 @@ model = "m"
         let model = Arc::new(Scripted(Mutex::new(VecDeque::from([
             response(
                 "",
-                None,
+                agent_core::FinishKind::Normal,
                 vec![ToolCall {
                     id: "c1".to_owned(),
                     name: "echo".to_owned(),
@@ -330,7 +335,7 @@ model = "m"
                 }],
                 None,
             ),
-            response("closing", None, Vec::new(), usage),
+            response("closing", agent_core::FinishKind::Normal, Vec::new(), usage),
         ]))));
         let runtime = Runtime::new(
             store,

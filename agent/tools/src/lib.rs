@@ -363,6 +363,7 @@ mod tests {
 
     fn ctx<'a>(
         workspace: &'a std::path::Path,
+        lease: &'a agent_core::Lease,
         cancel: &'a CancellationToken,
         deadline: Instant,
     ) -> ToolCtx<'a> {
@@ -372,6 +373,7 @@ mod tests {
             step: 0,
             call_id: "c1",
             workspace,
+            lease,
             cancel,
             deadline,
             call_timeout: Duration::from_secs(2),
@@ -385,7 +387,11 @@ mod tests {
 
         let root = std::env::temp_dir();
         let (cancel, deadline, workspace) = context(&root);
-        let ctx = ctx(&workspace, &cancel, deadline);
+        let lease = agent_core::Lease {
+            session: "s1".to_owned(),
+            owner: "w1".to_owned(),
+        };
+        let ctx = ctx(&workspace, &lease, &cancel, deadline);
 
         let specs = registry.specs();
         assert_eq!(specs.len(), 1);
@@ -410,7 +416,11 @@ mod tests {
         let registry = Registry::new();
         let root = std::env::temp_dir();
         let (cancel, deadline, workspace) = context(&root);
-        let ctx = ctx(&workspace, &cancel, deadline);
+        let lease = agent_core::Lease {
+            session: "s1".to_owned(),
+            owner: "w1".to_owned(),
+        };
+        let ctx = ctx(&workspace, &lease, &cancel, deadline);
         let error = registry
             .run(&ctx, call("missing", json!({})))
             .await

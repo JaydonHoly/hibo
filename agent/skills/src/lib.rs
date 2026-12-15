@@ -275,7 +275,7 @@ impl Tool for LoadSkillTool {
             )));
         }
         self.store
-            .activate_skill(ctx.session, &skill)
+            .activate_skill(ctx.lease, ctx.session, &skill)
             .await
             .map_err(ToolError::io)?;
         Ok(json!({
@@ -333,7 +333,7 @@ impl Tool for UnloadSkillTool {
             return Err(ToolError::not_found(format!("inactive skill: {name}")));
         }
         self.store
-            .deactivate_skill(ctx.session, name)
+            .deactivate_skill(ctx.lease, ctx.session, name)
             .await
             .map_err(ToolError::io)?;
         Ok(json!({ "name": name, "status": "deactivated" }))
@@ -415,6 +415,7 @@ mod tests {
             Arc::new(Skills::load_roots(std::slice::from_ref(&dir)).unwrap());
         let store = Arc::new(JsonlStore::open(root("store")).unwrap());
         store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
         let tool = LoadSkillTool::new(skills, store.clone(), 8, 100_000);
         let cancel = tokio_util::sync::CancellationToken::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -424,6 +425,7 @@ mod tests {
             step: 0,
             call_id: "c1",
             workspace: &dir,
+            lease: &lease,
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
@@ -473,6 +475,7 @@ mod tests {
             Arc::new(Skills::load_roots(std::slice::from_ref(&dir)).unwrap());
         let store = Arc::new(JsonlStore::open(root("store-limits")).unwrap());
         store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let ctx = ToolCtx {
@@ -481,6 +484,7 @@ mod tests {
             step: 0,
             call_id: "c1",
             workspace: &dir,
+            lease: &lease,
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
@@ -514,8 +518,10 @@ mod tests {
         write_skill(&dir, "two", "second body");
         let store = Arc::new(JsonlStore::open(root("store-disabled-quota")).unwrap());
         store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
         store
             .activate_skill(
+                &lease,
                 "s1",
                 &ActiveSkill {
                     name: "one".to_owned(),
@@ -539,6 +545,7 @@ mod tests {
             step: 0,
             call_id: "c1",
             workspace: &dir,
+            lease: &lease,
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
@@ -549,8 +556,10 @@ mod tests {
 
         let store2 = Arc::new(JsonlStore::open(root("store-disabled-token-quota")).unwrap());
         store2.seed("t2", "s2", "hi").unwrap();
+        let lease2 = store2.acquire("s2", "w1").await.unwrap();
         store2
             .activate_skill(
+                &lease2,
                 "s2",
                 &ActiveSkill {
                     name: "one".to_owned(),
@@ -572,6 +581,7 @@ mod tests {
             step: 0,
             call_id: "c2",
             workspace: &dir,
+            lease: &lease2,
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
@@ -592,6 +602,7 @@ mod tests {
             Arc::new(Skills::load_roots(std::slice::from_ref(&dir)).unwrap());
         let store = Arc::new(JsonlStore::open(root("store2")).unwrap());
         store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
         let tool = LoadSkillTool::new(skills, store, 8, 100_000);
         let cancel = tokio_util::sync::CancellationToken::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -601,6 +612,7 @@ mod tests {
             step: 0,
             call_id: "c1",
             workspace: &dir,
+            lease: &lease,
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),

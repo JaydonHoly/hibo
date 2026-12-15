@@ -142,57 +142,83 @@ pub trait Tool: Send + Sync {
 ## 4. Turn 循环
 
 ```rust
-pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
-    let lease = deps.store.acquire_lease(ctx.session, &ctx.worker, LEASE_TTL).await?;
-    let hb = LeaseHeartbeat::start(deps.store.clone(), lease.clone());
+// 示意：省略上下文装配、ModelRequest 构造、错误映射与 Executor 调度细节，完整实现见 turn.rs。
+pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
+    let lease = deps
+        .store
+        .acquire(&ctx.session, &ctx.owner)
+        .await
+        .map_err(TurnError::Busy)?;
+    let heartbeat = LeaseHeartbeat::start(deps.store.clone(), lease.clone(), ctx.cancel.clone());
 
-    let result = loop {
-        if ctx.cancel.is_cancelled() {
-            break Err(TurnError::Cancelled);
+    let result = async {
+        loop {
+            if ctx.cancel.is_cancelled() {
+                return Err(TurnError::Cancelled);
+            }
+            let state = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
+            if state.end.is_some() {
+                return Ok(());
+            }
+
+            // 1. 每次按当前状态装配上下文。
+            let messages =
+                prepare_messages(ctx, deps, &state, &deps.tools.specs(), &lease).await?;
+
+            // 2. 调模型；ModelError 经 model_failure 归一为 TurnError。
+            let response = invoke_model(deps, request, estimate)
+                .await
+                .map_err(model_failure)?;
+
+            // 3. 冻结本批，写入携带租约。恢复时不再调模型。
+            deps.store
+                .freeze(&lease, &ctx.turn, state.step, &response)
+                .await
+                .map_err(TurnError::Store)?;
+
+            if response.tool_calls.is_empty() {
+                deps.store
+                    .end(&lease, &ctx.turn, end_reason(&response), &response.text)
+                    .await
+                    .map_err(TurnError::Store)?;
+                return Ok(());
+            }
+
+            // 4. 执行前登记本批，经 Executor 批量执行；顺序与模型一致。
+            let calls: Vec<String> = response.tool_calls.iter().map(|c| c.id.clone()).collect();
+            deps.store
+                .attempt(&lease, &ctx.turn, state.step, &calls)
+                .await
+                .map_err(TurnError::Store)?;
+            // let outcomes = deps.executor.execute(runnable, class_of, cancel, budget, run).await;
+
+            // 5. 写 observation 并推进 step；写入都校验租约。
+            deps.store
+                .append(&lease, &ctx.turn, state.step, &outcomes)
+                .await
+                .map_err(TurnError::Store)?;
+            if !deps
+                .store
+                .advance(&lease, &ctx.turn, state.step, response.tool_calls.len())
+                .await
+                .map_err(TurnError::Store)?
+            {
+                return Err(TurnError::Incomplete);
+            }
         }
+    }
+    .await;
 
-        let turn = deps.store.load_turn(ctx.turn).await?;
-        if turn.final_answer.is_some() {
-            break Ok(());
-        }
-
-        // 1. 装配上下文。顺带领走已完成的后台事件。
-        let events = deps.store.claim_job_events(ctx.turn).await?;
-        let messages = assemble(&turn, &events, deps);
-
-        // 2. 调模型，流式累积。取消归一为 TurnError::Cancelled，其余为 TurnError::Model。
-        let response = deps
-            .model
-            .complete(
-                &ctx.turn,
-                ctx.thinking.as_deref(),
-                &messages,
-                &deps.tools.specs(),
-                &ctx.cancel,
-            )
-            .await
-            .map_err(model_failure)?;
-
-        // 3. 冻结本批。恢复时不再调模型。
-        deps.store.freeze_step(ctx.turn, turn.next_step, &response).await?;
-
-        if response.tool_calls.is_empty() {
-            deps.store.finish_turn(ctx.turn, &response.text).await?;
-            break Ok(());
-        }
-
-        // 4. 前台与后台一起派发。顺序与模型一致。
-        let outcomes = deps.tools.dispatch(&ctx, &response.tool_calls).await;
-
-        // 5. 写 observation。与 tool_result 在同一事务。
-        deps.store
-            .append_observation(ctx.turn, turn.next_step, &outcomes)
-            .await?;
-    };
-
-    hb.stop().await;
-    deps.store.release_lease(&lease).await;
-    result
+    let lease_lost = heartbeat.stop().await;
+    let released = deps.store.release(&lease).await;
+    if lease_lost && !matches!(result, Ok(())) {
+        return Err(TurnError::Busy("session lease was lost".to_owned()));
+    }
+    match (result, released) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(message)) => Err(TurnError::Store(message)),
+        (Err(error), _) => Err(error),
+    }
 }
 ```
 
@@ -201,10 +227,11 @@ pub async fn run_turn(ctx: TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 1. 先冻结模型响应，再执行工具。否则恢复时会重新调模型，`call_id` 变化，幂等键失效。
 2. 先写 `tool_result`，再写 `observation`，同一事务。
 3. 每个 await 点都受 turn token 约束。
-4. 调模型后、冻结前检查 `TurnCtx.max_steps`。到上限且响应要执行工具时，让模型在不带工具的情况下收尾，再写 `step_limit` 终止。收尾调用失败时写系统提示，用户总能拿到一句结束语。最终回答不占批数。
-5. 终止只写一次。写入后重入直接返回，不再调模型，也不重复同一个失败。文字回答被截断时，把截断原因回灌给模型重写一次；候选非空且不带工具调用时交付候选，候选仍截断时按 `truncated` 终止；候选为空、带工具调用或调用失败时交付原回答并按 `truncated` 终止。步数收尾调用失败时写系统提示作为结束语。所有模型调用经统一包装记录 usage 与 `ContextMeter` 校准。
+4. 调模型后、冻结前检查 `TurnCtx.max_steps`。到上限且响应要执行工具时，让模型在不带工具的情况下收尾，再写 `step_limit` 终止。收尾调用失败、拿不到文字或结束语被截断时写系统提示，用户总能拿到完整结束语。最终回答不占批数。
+5. 终止只写一次。写入后重入直接返回，不再调模型，也不重复同一个失败。文字回答被截断时，把截断原因回灌给模型重写一次；候选非空且不带工具调用时交付候选，候选仍截断时按 `truncated` 终止；候选为空、带工具调用或调用失败时交付原回答并按 `truncated` 终止。主调用超窗时同一 step 的压缩重试标记随 `Compaction` 事件持久化，恢复后不重复压缩。所有模型调用经统一包装记录 usage 与 `ContextMeter` 校准。
+6. 除 turn 创建入口 `seed` / `seed_parts` 外，所有状态写入都携带租约并在 Store 写锁内校验；租约丢失或过期时写失败，Turn 不推进状态。工具通过 `ToolCtx.lease` 写入会话状态。响应结构校验只在 `agent-model` 协议入口执行。
 
-`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、冻结重放、调用期间续租、租约丢失取消。模型端口通过 `ModelRequest` 携带 `turn_id`、`step`、`purpose`、最终系统提示词与 thinking 覆盖值；`turn_id` 用于诊断事件关联和可复现退避抖动，不进入供应商请求体。`TurnCtx.system_prompt` 是 runtime 解析后的最终系统提示词；`TurnCtx.thinking` 覆盖模型默认 thinking 级别，`None` 用配置默认值。
+`agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、工具批失租拒绝写入、冻结重放、调用期间续租、租约丢失取消、跨恢复超窗重试守卫、收尾截断回退。模型端口通过 `ModelRequest` 携带 `turn_id`、`step`、`purpose`、最终系统提示词与 thinking 覆盖值；`turn_id` 用于诊断事件关联和可复现退避抖动，不进入供应商请求体。`TurnCtx.system_prompt` 是 runtime 解析后的最终系统提示词；`TurnCtx.thinking` 覆盖模型默认 thinking 级别，`None` 用配置默认值。响应结束原因由 `agent-model` 归一为 `ModelResponse.finish`；Turn 不再解析供应商原始字符串，也不重复校验响应结构。
 
 ## 5. 前台扇出
 

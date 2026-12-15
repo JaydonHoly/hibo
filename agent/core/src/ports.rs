@@ -1,6 +1,7 @@
 use crate::{
-    ActiveSkill, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite, Message, ModelResponse,
-    Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError, TurnState, Usage,
+    ActiveSkill, CompactionTrigger, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite,
+    Message, ModelResponse, Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError,
+    TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -127,12 +128,21 @@ pub struct ModelRequest<'a> {
 }
 
 /// 模型端口。实现方负责供应商协议、流式累积、重试、取消与 usage 提取。
+///
+/// 实现方必须返回符合 `ModelResponse` 合同的值：
+/// - `tool_calls` 的 `id` 与 `name` 非空且 `id` 在响应内唯一；
+/// - 被供应商过滤的响应返回 `ModelErrorKind::Protocol`，不得作为正常交付；
+/// - `finish` 已按语义归一化。
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError>;
 }
 
 /// Turn 状态的唯一所有者。实现方负责持久化、租约与恢复。
+///
+/// 所有会修改 turn 或会话记录的方法都接收调用方持有的 `lease`。
+/// 实现方必须在写入前校验该租约仍属于调用方（session 匹配、owner 匹配、未过期）；
+/// 租约不匹配时不得写入任何状态。`seed` / `seed_parts` 是 turn 创建入口，不受租约约束。
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, String>;
@@ -142,44 +152,82 @@ pub trait Store: Send + Sync {
     fn lease_ttl(&self) -> Duration;
     async fn release(&self, lease: &Lease) -> Result<(), String>;
     async fn load(&self, turn: &str) -> Result<TurnState, String>;
-    async fn freeze(&self, turn: &str, step: u32, response: &ModelResponse) -> Result<(), String>;
-    /// 在执行前登记本批将要执行的调用。恢复时据此区分“没跑”和“可能跑了”。
-    async fn attempt(&self, turn: &str, step: u32, calls: &[String]) -> Result<(), String>;
+    async fn freeze(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        step: u32,
+        response: &ModelResponse,
+    ) -> Result<(), String>;
+    /// 在执行前登记本批将要执行的调用。恢复时这些调用视为“可能已执行”。
+    async fn attempt(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        step: u32,
+        calls: &[String],
+    ) -> Result<(), String>;
     async fn append(
         &self,
+        lease: &Lease,
         turn: &str,
         step: u32,
         observations: &[Observation],
     ) -> Result<(), String>;
-    async fn advance(&self, turn: &str, step: u32, expected: usize) -> Result<bool, String>;
+    async fn advance(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        step: u32,
+        expected: usize,
+    ) -> Result<bool, String>;
     /// 写入终止标记。`text` 是给用户看的结束语。终止后 turn 不再推进。
     /// 后置：`end` 已写入。重复调用保留第一次的原因与文字。
-    async fn end(&self, turn: &str, reason: EndReason, text: &str) -> Result<(), String>;
+    async fn end(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        reason: EndReason,
+        text: &str,
+    ) -> Result<(), String>;
     /// 追加一次压缩。原始消息保留；后续模型视图使用摘要加保留 step。
     async fn compact(
         &self,
+        lease: &Lease,
         turn: &str,
         step: u32,
         kept_from_step: u32,
         summary: &str,
         tokens_before: u64,
         usage: Option<Usage>,
+        trigger: CompactionTrigger,
     ) -> Result<(), String>;
     /// 认领当前 turn 的入口会话维护。先写标记再执行；同一 turn 恢复时不再执行。
-    async fn mark_session_maintained(&self, turn: &str) -> Result<(), String>;
+    async fn mark_session_maintained(&self, lease: &Lease, turn: &str) -> Result<(), String>;
     /// 会话视图：最新摘要、未摘要的已结束轮次、激活的 Skill。
     async fn session_view(&self, session: &str) -> Result<SessionView, String>;
     /// 保存会话摘要。`covered_turns` 是累计被覆盖的 turn。
     async fn save_session_summary(
         &self,
+        lease: &Lease,
         session: &str,
         summary: &str,
         covered_turns: &[String],
         tokens_before: u64,
         usage: Option<Usage>,
     ) -> Result<(), String>;
-    async fn activate_skill(&self, session: &str, skill: &ActiveSkill) -> Result<(), String>;
-    async fn deactivate_skill(&self, session: &str, name: &str) -> Result<(), String>;
+    async fn activate_skill(
+        &self,
+        lease: &Lease,
+        session: &str,
+        skill: &ActiveSkill,
+    ) -> Result<(), String>;
+    async fn deactivate_skill(
+        &self,
+        lease: &Lease,
+        session: &str,
+        name: &str,
+    ) -> Result<(), String>;
 }
 
 /// 长期记忆端口。实现方负责持久化、冲突与过期判断。

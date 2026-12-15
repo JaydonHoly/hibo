@@ -31,6 +31,8 @@
 
 `可用输入 = context_window − reserve`。`ContextMeter` 用 `usage.input_tokens` 校准估算比例。每次模型调用前，原始输入预算按 `floor(可用输入 / 校准比例)` 收紧，再扣除系统提示与工具声明估算。主调用、截断重写、步数收尾与摘要调用都经同一个模型调用包装记录 usage；缺失字段不伪造为 0。
 
+压缩触发分为 `Budget`（本地预算/请求体预检）与 `OverflowRetry`（主调用 `context_too_large`）。只有 `OverflowRetry` 记录该 step 已使用超窗重试，并由回放恢复。
+
 每次调用前按固定顺序装配与降级：
 
 1. 各组件先应用单个上限：`summary_max_tokens`、`memory_max_tokens`、`skill_catalog_max_tokens`、`active_skills_max_tokens`、`session_history_max_tokens`。
@@ -51,9 +53,9 @@
 3. 用户消息始终钉住。摘要只覆盖被丢弃的旧 step。
 4. 摘要输入受 `char_budget` 限制，优先保留较新的消息并写明 `[earlier messages omitted]`。摘要调用使用独立的 `SUMMARY_SYSTEM_PROMPT` 并关闭 thinking。
 5. 摘要输出截断到 `summary_max_tokens`。摘要调用失败（取消以外）退化为墓碑摘要，不让 turn 失败；其 usage 与其他模型调用一样参与 `ContextMeter` 校准。
-6. 压缩写成 `Compaction` 事件，修订 `kept_from_step` 与摘要。回放得到同一视图：用户消息 + 摘要 + 保留 step 的原始消息。
+6. 压缩写成 `Compaction` 事件，带 `trigger`（`Budget` 或 `OverflowRetry`），修订 `kept_from_step` 与摘要。回放得到同一视图：用户消息 + 摘要 + 保留 step 的原始消息。`OverflowRetry` 触发同时记录当前 step 已使用超窗重试；`Advance` 清除该标记。
 
-主调用遇到供应商返回的 `context_too_large` 时，先压缩一次并重发一次；第二次仍超限写 `EndReason::ContextExhausted` 终止，不再重试。原始消息保留在事件日志中。截断重写调用遇到 `context_too_large` 或其他非取消错误时，按重写失败交付原截断回答并记 `Truncated`，不进入压缩恢复；步数收尾调用失败时使用系统结束语提示。模型层把 413、结构化上下文错误代码与 400/422 中带上下文限定的说明归一为 `ContextTooLarge`；分类可读原始错误体，但错误文本不回显原始体，且先脱敏再截断。
+主调用遇到供应商返回的 `context_too_large` 时，同一 step 只压缩一次并重发一次；第二次仍超限写 `EndReason::ContextExhausted` 终止，不再重试。重试守卫随 `Compaction` 事件持久化，跨恢复不会重复压缩。原始消息保留在事件日志中。截断重写调用遇到 `context_too_large` 或其他非取消错误时，按重写失败交付原截断回答并记 `Truncated`，不进入压缩恢复；步数收尾调用失败或结束语被截断时使用系统结束语提示。模型层把 413、结构化上下文错误代码与 400/422 中带上下文限定的说明归一为 `ContextTooLarge`；分类可读原始错误体，但错误文本不回显原始体，且先脱敏再截断。
 
 ## 4. 会话
 
@@ -155,14 +157,17 @@ flowchart LR
   U["当前用户消息 + 附件"] --> B["前缀预算与降级"]
   P --> B
   B --> Q["当前 turn token/请求体预算检查"]
-  Q -->|"超软阈值 / 请求体超限"| K["压缩旧 step"]
-  K -->|"Compaction 事件"| S
+  Q -->|"超软阈值 / 请求体超限"| K["压缩旧 step（trigger=Budget）"]
+  K -->|"Compaction 事件（含 trigger）"| S
   K --> Q
   Q -->|"预算内"| M["模型调用"]
   Q -->|"无法再降"| E["EndReason::ContextExhausted（本地）"]
-  M -->|"成功"| F["冻结响应"]
-  M -->|"context_too_large"| K
-  M -->|"仍超限"| E
+  M -->|"成功"| F["冻结响应（finish 已归一）"]
+  M -->|"context_too_large（每 step 一次）"| OK["压缩旧 step（trigger=OverflowRetry）"]
+  OK -->|"Compaction 事件（含 trigger）"| S
+  OK --> Q
+  M -->|"无可压缩 step"| E
+  M -->|"仍超限或该 step 已重试"| E
   M -->|"工具调用"| T["工具执行"]
   T -->|"观察"| S
   F -->|"最终回答"| S

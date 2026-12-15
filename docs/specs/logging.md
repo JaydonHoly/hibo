@@ -49,7 +49,7 @@
 | `model.request` | Rust | debug | turn_id, step, purpose, protocol, model, attempt |
 | `model.retry` | Rust | warn | turn_id, step, purpose, protocol, model, attempt, code, status, delay_ms |
 | `model.error` | Rust | error | turn_id, step, purpose, protocol, model, attempts, code, status, retryable, elapsed_ms |
-| `model.done` | Rust | debug | turn_id, step, purpose, protocol, model, attempts, elapsed_ms, text_len, tool_calls, stop_reason |
+| `model.done` | Rust | debug | turn_id, step, purpose, protocol, model, attempts, elapsed_ms, text_len, tool_calls, finish |
 | `context.usage` | Rust | debug | turn_id, step, purpose, estimated, input_tokens, output_tokens, ratio |
 | `context.warning` | Rust | warn | turn_id, step, projected, available, ratio, reason（可选） |
 | `context.compact` | Rust | warn | turn_id, step, kept_from_step, projected, available, payload, body_limit |
