@@ -1,9 +1,9 @@
-# hi-agent 配置。
+# hibo 配置。
 #
-# 位置：--home 指定的目录，或 HIP_HOME，默认 ~/.hip/config.toml。
+# 位置：--home 指定的目录，或 HIBO_HOME，默认 ~/.hibo/config.toml。
 # 本文件含明文 api key。不要提交，不要分享。
 # 密钥不会写进日志、错误输出或 `agent-config show`。
-# 日志在 <home>/logs/agent.log，按天轮转，保留 7 份。级别由 HIP_LOG 控制。
+# 日志在 <home>/logs/agent.log，按天轮转，保留 7 份。级别由 HIBO_LOG 控制。
 # 删除本文件后重新启动会生成新模板，api_key 需要重填。
 
 version = 1
@@ -133,7 +133,7 @@ session_history_max_tokens = 24000
 [skills]
 # Skill 根目录；相对路径按 home 解析。留空使用 <home>/skills。
 # roots = ["skills"]
-# 为 true 时额外加载 <workspace>/.hip/skills。
+# 为 true 时额外加载 <workspace>/.hibo/skills。
 trust_project = false
 # 禁用的 Skill 名。名字不得为空或含首尾空白；禁用后目录不列出，加载被拒绝。
 # disabled = []

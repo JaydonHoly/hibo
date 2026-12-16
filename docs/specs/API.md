@@ -2,7 +2,7 @@
 
 ## 1. 适用范围
 
-本规范约束本地 Agent Host（`agent-host`，`agent-api` crate）对 TS/JS、Python、Java 等语言客户端暴露的 HTTP/JSON + SSE 合同。
+本规范约束本地 Agent Host（`hibo`，`agent-api` crate）对 TS/JS、Python、Java 等语言客户端暴露的 HTTP/JSON + SSE 合同。
 
 Host 只负责协议转换、认证、调度和进程生命周期。会话元数据（标题、创建/更新时间、列表、权限）归宿主应用，不在本协议内。SDK 接收宿主给出的 `SessionId`，负责该会话内的多轮 Turn 执行、输入收件箱、插话、终态与事件。
 

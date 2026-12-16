@@ -1,0 +1,13 @@
+{
+  "name": "hibo-linux-x64",
+  "version": "0.1.0",
+  "description": "Linux x64 runtime binary for hibo",
+  "license": "MIT",
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "files": ["bin/hibo", "README.md", "LICENSE"],
+  "publishConfig": {
+    "registry": "https://nexus.bjgongruan.com/repository/npm-hosted/",
+    "access": "public"
+  }
+}

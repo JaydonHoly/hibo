@@ -59,7 +59,7 @@ context_window = 128000
 input = ["text"]
 """
         Path(self.home, "config.toml").write_text(config, encoding="utf-8")
-        binary = ROOT / "target" / "debug" / ("agent-host.exe" if os.name == "nt" else "agent-host")
+        binary = ROOT / "target" / "debug" / ("hibo.exe" if os.name == "nt" else "hibo")
         self.host = subprocess.Popen(
             [str(binary), "--home", self.home, "--workspace", self.workspace],
             stdout=subprocess.DEVNULL,

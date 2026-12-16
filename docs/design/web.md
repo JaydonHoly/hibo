@@ -4,7 +4,7 @@
 
 前端采用浏览器应用，由 Node BFF 提供页面与代理。Rust 提供 agent 服务。不使用 GPUI，不嵌入 WebView。
 
-当前实现已提供语言中立的本地 Agent Host（`agent-host`，`agent-api`）与 TS/JS、Python、Java 薄客户端。本文档中的 BFF 后续可以直接消费 TS SDK，不需要另写一套代理和 SSE 转发逻辑。协议合同以 [API.md](../specs/API.md) 为准。
+当前实现已提供语言中立的本地 Agent Host（`hibo`，`agent-api`）与 TS/JS、Python、Java 薄客户端。本文档中的 BFF 后续可以直接消费 TS SDK，不需要另写一套代理和 SSE 转发逻辑。协议合同以 [API.md](../specs/API.md) 为准。
 
 | 决策 | 取值 |
 | --- | --- |
@@ -12,7 +12,7 @@
 | 前端 | Node BFF（Fastify）+ 浏览器（Vite + React + TS） |
 | 通信 | HTTP + SSE，仅 loopback |
 | 认证 | 启动时生成的 Bearer token，只在 Rust 与 Node 之间 |
-| 配置 | 唯一用户文件 `~/.hip/config.toml`，Rust 解析 |
+| 配置 | 唯一用户文件 `~/.hibo/config.toml`，Rust 解析 |
 | 进程 | Rust 启动器为父进程，Node 为子进程 |
 
 ### 1.1 已否决的方案
@@ -41,9 +41,9 @@ graph TD
   R --> T["agent-tools"]
   T --> X["工具扩展 sidecar"]
   N --> U["UI 扩展模块"]
-  L["启动器 hi-agent"] -->|子进程| N
+  L["启动器 hibo"] -->|子进程| N
   L -->|同进程| A
-  L -->|写| F["~/.hip/run/api.json"]
+  L -->|写| F["~/.hibo/run/api.json"]
   N -->|读| F
 ```
 
@@ -66,7 +66,7 @@ graph TD
 
 ## 4. 配置
 
-唯一用户配置文件是 `~/.hip/config.toml`，新增 `[web]` 段：
+唯一用户配置文件是 `~/.hibo/config.toml`，新增 `[web]` 段：
 
 ```toml
 [web]
@@ -98,12 +98,12 @@ open_browser = true
 
 | 变量 | 内容 |
 | --- | --- |
-| `HIP_HOME` | 配置根 |
+| `HIBO_HOME` | 配置根 |
 | `HIP_API_URL` | `http://127.0.0.1:<port>` |
 | `HIP_API_TOKEN` | Bearer token |
 | `HIP_WEB_PORT` | 期望监听端口 |
 | `HIP_WEB_OPEN_BROWSER` | `1` / `0` |
-| `HIP_LOG_DIR` | 日志目录，Node 写 `web.log` |
+| `HIBO_LOG_DIR` | 日志目录，Node 写 `web.log` |
 
 Node 缺少必需变量时拒绝启动，并打印缺失项。开发模式例外：`pnpm dev` 提供缺省值。
 
@@ -112,7 +112,7 @@ Node 缺少必需变量时拒绝启动，并打印缺失项。开发模式例外
 ### 5.1 启动顺序
 
 1. 启动器解析 `--home`，初始化日志。
-2. 获取 `~/.hip/run/agent.lock` 排他锁。已有实例时打印提示并退出。
+2. 获取 `~/.hibo/run/agent.lock` 排他锁。已有实例时打印提示并退出。
 3. Windows：创建 Job Object，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，把启动器自身加入。
 4. 加载并校验配置。
 5. `agent-api` 绑定 `127.0.0.1:0`，取得实际端口。
@@ -204,7 +204,7 @@ BFF 是“为这一个前端服务的边缘层”，只做组合与转发。参�
 
 禁止：
 
-- 读写 `~/.hip/data/`。
+- 读写 `~/.hibo/data/`。
 - 缓存 turn、消息、工具结果。
 - 调用模型供应商。
 - 重新实现 turn 状态机、重试或配额。

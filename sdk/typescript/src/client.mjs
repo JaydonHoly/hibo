@@ -2,7 +2,34 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+function moduleFilename() {
+  if (typeof __filename !== "undefined") return __filename;
+  try {
+    return fileURLToPath(import.meta.url);
+  } catch {
+    return path.join(process.cwd(), "index.js");
+  }
+}
+
+export function resolveHostBinary(explicit) {
+  if (explicit) return explicit;
+  if (process.env.HIBO_BINARY) return process.env.HIBO_BINARY;
+  const exeName = process.platform === "win32" ? "hibo.exe" : "hibo";
+  const packageName = `hibo-${process.platform}-${process.arch}`;
+  try {
+    const requireFromHere = createRequire(moduleFilename());
+    const packageJson = requireFromHere.resolve(`${packageName}/package.json`);
+    const candidate = path.join(path.dirname(packageJson), "bin", exeName);
+    if (existsSync(candidate)) return candidate;
+  } catch {
+    // Fall back to a PATH lookup when the optional platform package is absent.
+  }
+  return exeName;
+}
 
 export class AgentError extends Error {
   constructor({ code = "internal", message = "agent host error", retryable = false, status = 0, requestId = "" }) {
@@ -43,7 +70,7 @@ async function waitForDiscovery(home, timeoutMs) {
   }
   throw new AgentError({
     code: "host_unavailable",
-    message: `agent-host discovery file not ready at ${home}: ${lastError}`,
+    message: `hibo discovery file not ready at ${home}: ${lastError}`,
     retryable: true,
   });
 }
@@ -71,11 +98,11 @@ export class AgentClient {
       if (!launch) {
         throw new AgentError({
           code: "host_unavailable",
-          message: `agent-host is not running for ${home} (pass launch: true to start it)`,
+          message: `hibo is not running for ${home} (pass launch: true to start it)`,
           retryable: true,
         });
       }
-      const executable = binary || process.env.AGENT_HOST_BINARY || "agent-host";
+      const executable = resolveHostBinary(binary);
       spawnedProcess = spawn(
         executable,
         ["--home", home, "--workspace", workspace || process.cwd()],

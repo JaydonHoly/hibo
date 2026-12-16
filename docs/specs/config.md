@@ -9,7 +9,7 @@
 ## 2. 文件与定位
 
 - 唯一用户文件是 `<home>/config.toml`。
-- home 解析顺序：`--home` > `HIP_HOME` > `~/.hip`。
+- home 解析顺序：`--home` > `HIBO_HOME` > `~/.hibo`。
 - `~/path` 展开到用户目录。`~user` 拒绝。
 - home 由 Rust 创建。新目录在 Unix 上设为 `0700`。
 - 文件只由 Rust 解析。Node 接收解析后的环境变量，不读 TOML。
@@ -75,7 +75,7 @@
 | `context.active_skills_max_tokens` | 整数 | `12000` | `1..=10000000`；激活 Skill 正文的总 token 上限 |
 | `context.session_history_max_tokens` | 整数 | `24000` | `1..=10000000`；会话近期 turn 原文的 token 上限 |
 | `skills.roots` | 字符串数组 | 空 | 空时使用 `<home>/skills`；相对路径按 home 解析 |
-| `skills.trust_project` | 布尔 | `false` | 为 true 时额外加载 `<workspace>/.hip/skills` |
+| `skills.trust_project` | 布尔 | `false` | 为 true 时额外加载 `<workspace>/.hibo/skills` |
 | `skills.disabled` | 字符串数组 | 空 | 禁用的 Skill 名；名字不得为空或含首尾空白；未知名字在加载 Skill 目录时失败；禁用后目录不列出，加载被拒绝 |
 | `skills.max_active` | 整数 | `8` | `1..=64`；一个会话最多同时激活的 Skill 数量 |
 | `tools.<name>` | 字符串 | 工具声明值 | `model`/`hidden`/`off`；按工具名覆盖访问级别；名字必须是已注册工具 |
@@ -185,7 +185,7 @@
 | 权限过宽 | Unix 告警（配置文件与 home）；Windows 只在 profile 外告警 |
 | 数据根在 home 外 | 告警。目录权限不由本程序管理 |
 | 日志目录不可用 | 降级为仅 stderr。进程不退出 |
-| `HIP_LOG` 非法 | 回退 `info` 并告警 |
+| `HIBO_LOG` 非法 | 回退 `info` 并告警 |
 | 配置错误 | 在 `agent-config` 中总是写 stderr。日志可用时同时写 `config.error` |
 
 配置只在启动时读取。运行中修改文件不生效。

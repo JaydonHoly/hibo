@@ -14,7 +14,7 @@
 - 工具执行（文件、搜索、前台与后台 shell）、附件、长期记忆、Skill
 - 模型客户端、上下文预算与压缩、流式增量、重试、错误分类
 - 高层 `Agent` SDK、纯数据 `AgentConfig`、独立 `agent-config` 配置/CLI crate
-- 本地 HTTP/SSE Agent Host（`agent-host`）、Bearer token、单实例锁与发现文件
+- 本地 HTTP/SSE Agent Host（`hibo`）、Bearer token、单实例锁与发现文件
 - TS/JS、Python、Java 薄客户端与跨语言一致性测试
 
 ## 2. 分层
@@ -84,7 +84,7 @@ agent/
     main.rs             # agent-config CLI
   api/src/
     lib.rs              # Host：HTTP/SSE、认证、调度、协议转换
-    main.rs             # agent-host 启动器
+    main.rs             # hibo 启动器
   tools/ media/ memory/ skills/ log/
   ext/ api 之外的扩展、scheduler、jobs：预留
 sdk/
@@ -111,10 +111,10 @@ docs/
 
 ### 运行时目录
 
-默认根是 `~/.hip`。解析顺序：`--home` > `HIP_HOME` > `~/.hip`。
+默认根是 `~/.hibo`。解析顺序：`--home` > `HIBO_HOME` > `~/.hibo`。
 
 ```text
-~/.hip/
+~/.hibo/
   config.toml          # 0600，含明文 api key
   data/
     turns/             # 每个 turn 一个 JSONL 事件日志
@@ -138,7 +138,7 @@ docs/
 
 ```mermaid
 graph TD
-  TS["TS/JS SDK"] --> H["agent-api（agent-host，HTTP/SSE，loopback + Bearer）"]
+  TS["TS/JS SDK"] --> H["agent-api（hibo，HTTP/SSE，loopback + Bearer）"]
   PY["Python SDK"] --> H
   JV["Java SDK"] --> H
   H --> R["agent-runtime（Agent 门面）"]
@@ -178,7 +178,7 @@ graph TD
 
 ```mermaid
 flowchart LR
-  U["宿主 / 语言客户端"] -->|POST messages：client_id + delivery| H["agent-host"]
+  U["宿主 / 语言客户端"] -->|POST messages：client_id + delivery| H["hibo"]
   H -->|submit_message| I["会话输入收件箱（持久）"]
   I -->|run_session 消费| R["Agent / run_session"]
   R -->|创建或恢复 Turn| T["Turn 循环"]

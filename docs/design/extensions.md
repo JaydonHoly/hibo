@@ -18,7 +18,7 @@
 ### 2.1 目录与清单
 
 ```text
-~/.hip/extensions/<id>/
+~/.hibo/extensions/<id>/
   extension.toml
   dist/index.js        # 或任意可执行文件
 ```
@@ -60,7 +60,7 @@ stdio 上的 JSON-RPC 2.0，行分隔。方法集与 MCP 的工具子集兼容�
 | `tools/call` | 宿主 → 扩展 | 执行工具，返回 JSON 结果 |
 | `shutdown` | 宿主 → 扩展 | 请求退出，超时后强杀 |
 
-扩展的 stdout 只用于协议；日志写 stderr，由宿主追加到 `~/.hip/logs/ext-<id>.log`。
+扩展的 stdout 只用于协议；日志写 stderr，由宿主追加到 `~/.hibo/logs/ext-<id>.log`。
 
 ### 2.3 生命周期
 
@@ -123,7 +123,7 @@ BFF 启动时扫描目录，动态 `import()` 扩展入口，注册路由与命�
 | `ctx.bus` | 进程内事件总线，仅 UI 事件 |
 | `ctx.storage` | 扩展自己的 KV，命名空间隔离 |
 
-扩展不能直接读 `~/.hip/data/`，不能拿到模型密钥，不能修改宿主路由。
+扩展不能直接读 `~/.hibo/data/`，不能拿到模型密钥，不能修改宿主路由。
 
 ### 3.2 热加载
 

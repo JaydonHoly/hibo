@@ -1,20 +1,41 @@
 {
-  "name": "@hi-agent/sdk",
+  "name": "hibo",
   "version": "0.1.0",
-  "description": "Thin TypeScript/JavaScript client for the local Agent Host protocol",
+  "description": "Reliable local agent runtime and Node.js client for hibo",
+  "license": "MIT",
   "type": "module",
-  "main": "./src/index.mjs",
-  "types": "./src/index.d.ts",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.d.ts",
-      "import": "./src/index.mjs"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "optionalDependencies": {
+    "hibo-win32-x64": "0.1.0",
+    "hibo-linux-x64": "0.1.0"
+  },
   "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.0"
+  },
+  "publishConfig": {
+    "registry": "https://nexus.bjgongruan.com/repository/npm-hosted/",
+    "access": "public"
   }
 }

@@ -102,7 +102,7 @@ Skill 有三种状态：
 - `active` → `available`：`unload_skill` 写停用事件。未激活返回 `not_found`。
 - 静态禁用：目录不列出，`load_skill` 返回 `not_found`。旧会话中已有的激活快照在装配时被过滤并在上下文块提示禁用。
 - 激活上限：同时激活数量不超过 `skills.max_active`，激活正文总 token 不超过 `context.active_skills_max_tokens`。超限返回 `limit`。被配置禁用的既有激活快照不计入这两项配额，也不注入上下文。
-- 项目目录 `.hip/skills` 仅在 `skills.trust_project = true` 时加载。
+- 项目目录 `.hibo/skills` 仅在 `skills.trust_project = true` 时加载。
 - 多个根目录按配置顺序扫描；同名 Skill 保留先出现的一个。
 - 目录文本受 `skill_catalog_max_tokens` 限制。激活正文超过 `active_skills_max_tokens` 时按上限省略并提示。
 

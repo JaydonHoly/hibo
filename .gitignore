@@ -1,7 +1,12 @@
 /target
-.hip/
+.hibo/
 .archify/
 __pycache__/
 *.pyc
+node_modules/
 sdk/java/build/
 sdk/python/*.egg-info/
+sdk/typescript/dist/
+sdk/typescript/*.tgz
+sdk/npm/*/bin/
+sdk/npm/*/*.tgz

@@ -64,7 +64,7 @@ context_window = 128000
 input = ["text"]
 """
             )
-        binary = ROOT / "target" / "debug" / ("agent-host.exe" if os.name == "nt" else "agent-host")
+        binary = ROOT / "target" / "debug" / ("hibo.exe" if os.name == "nt" else "hibo")
         host = subprocess.Popen(
             [str(binary), "--home", home, "--workspace", workspace],
             stdout=subprocess.DEVNULL,

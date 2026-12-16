@@ -1368,7 +1368,7 @@ max_active = 3
     assert_eq!(config.model().input, vec!["text", "image"]);
     let roots = config.skill_roots(std::path::Path::new("/workspace"));
     assert_eq!(roots.len(), 2);
-    assert!(roots[1].ends_with("workspace/.hip/skills"));
+    assert!(roots[1].ends_with("workspace/.hibo/skills"));
 }
 
 #[test]

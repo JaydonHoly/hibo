@@ -57,8 +57,8 @@ input = ["text"]
 """.formatted(mockPort);
             Files.writeString(home.resolve("config.toml"), config, StandardCharsets.UTF_8);
             String binaryName = System.getProperty("os.name").toLowerCase().contains("win")
-                    ? "agent-host.exe"
-                    : "agent-host";
+                    ? "hibo.exe"
+                    : "hibo";
             Path binary = root.resolve("target/debug").resolve(binaryName);
             host = new ProcessBuilder(
                     binary.toString(),

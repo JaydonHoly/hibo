@@ -19,8 +19,8 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .arg("--home")
         .arg(home)
         .args(args)
-        .env_remove("HIP_HOME")
-        .env_remove("HIP_LOG");
+        .env_remove("HIBO_HOME")
+        .env_remove("HIBO_LOG");
     command.output().expect("run agent-config")
 }
 
@@ -100,8 +100,8 @@ fn fatal_error_is_visible_when_the_log_filter_is_off() {
         .arg("--home")
         .arg(&dir)
         .arg("validate")
-        .env_remove("HIP_HOME")
-        .env("HIP_LOG", "off");
+        .env_remove("HIBO_HOME")
+        .env("HIBO_LOG", "off");
     let output = command.output().expect("run agent-config");
 
     assert!(!output.status.success());
@@ -141,8 +141,8 @@ fn hip_home_is_used_without_the_flag() {
     let dir = home("env");
     let output = Command::new(BIN)
         .arg("validate")
-        .env("HIP_HOME", &dir)
-        .env_remove("HIP_LOG")
+        .env("HIBO_HOME", &dir)
+        .env_remove("HIBO_LOG")
         .output()
         .expect("run agent-config");
 
@@ -158,8 +158,8 @@ fn the_flag_beats_hip_home() {
         .arg("--home")
         .arg(&flag_home)
         .arg("validate")
-        .env("HIP_HOME", &env_home)
-        .env_remove("HIP_LOG")
+        .env("HIBO_HOME", &env_home)
+        .env_remove("HIBO_LOG")
         .output()
         .expect("run agent-config");
 

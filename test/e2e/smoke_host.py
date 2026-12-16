@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual smoke test for agent-host using the mock model."""
+"""Manual smoke test for hibo using the mock model."""
 
 import json
 import os
@@ -43,7 +43,7 @@ def http(url, token=None, method="GET", body=None, headers=None, raw=None):
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="agent-host-smoke-")
+    tmp = tempfile.mkdtemp(prefix="hibo-smoke-")
     home = os.path.join(tmp, "home")
     workspace = os.path.join(tmp, "work")
     os.makedirs(home)
@@ -74,9 +74,9 @@ input = ["text"]
 """
         with open(os.path.join(home, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write(config)
-        binary = os.path.join(ROOT, "target", "debug", "agent-host.exe")
+        binary = os.path.join(ROOT, "target", "debug", "hibo.exe")
         if not os.path.exists(binary):
-            binary = os.path.join(ROOT, "target", "debug", "agent-host")
+            binary = os.path.join(ROOT, "target", "debug", "hibo")
         host = subprocess.Popen(
             [binary, "--home", home, "--workspace", workspace],
             stdout=subprocess.DEVNULL,

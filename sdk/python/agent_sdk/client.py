@@ -53,7 +53,7 @@ def _wait_discovery(home, timeout):
         except Exception as error:
             last_error = error
         time.sleep(0.05)
-    raise AgentError("host_unavailable", f"agent-host discovery file not ready at {home}: {last_error}", True)
+    raise AgentError("host_unavailable", f"hibo discovery file not ready at {home}: {last_error}", True)
 
 
 class AgentClient:
@@ -88,10 +88,10 @@ class AgentClient:
             if not launch:
                 raise AgentError(
                     "host_unavailable",
-                    f"agent-host is not running for {home} (pass launch=True to start it)",
+                    f"hibo is not running for {home} (pass launch=True to start it)",
                     True,
                 )
-            executable = binary or os.environ.get("AGENT_HOST_BINARY", "agent-host")
+            executable = binary or os.environ.get("HIBO_BINARY", "hibo")
             process = subprocess.Popen(
                 [executable, "--home", str(home), "--workspace", str(workspace or os.getcwd())],
                 stdout=subprocess.DEVNULL,

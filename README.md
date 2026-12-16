@@ -1,10 +1,10 @@
-# hi-agent-plus
+# hibo
 
 Rust agent 引擎、语言中立本地 Agent Host（HTTP/SSE），以及 TS/JS、Python、Java 薄客户端。
 
 - Rust SDK：`agent-runtime`（`Agent`、`AgentConfig`、多轮会话与插话）
 - 配置与 CLI：`agent-config`（`Config::agent_config()`、`agent-config` 命令）
-- 本地 Host：`agent-api`（`agent-host`）
+- 本地 Host：`agent-api`（`hibo`）
 - 语言客户端：`sdk/typescript`、`sdk/python`、`sdk/java`
 - 协议与架构：[docs/specs/API.md](docs/specs/API.md)、[docs/architecture.md](docs/architecture.md)
 
@@ -12,17 +12,24 @@ Rust agent 引擎、语言中立本地 Agent Host（HTTP/SSE），以及 TS/JS�
 
 ```sh
 cargo build -p agent-api
-# 需要 ~/.hip/config.toml（或 --home 指定目录）与可用模型
-./target/debug/agent-host --home ~/.hip --workspace .
+# 需要 ~/.hibo/config.toml（或 --home 指定目录）与可用模型
+./target/debug/hibo --home ~/.hibo --workspace .
 ```
 
 Host 启动后将连接信息写入 `<home>/run/api.json`。各语言 SDK 可读取该文件连接，或使用 `launch` 启动 Host。
 
-```ts
-// sdk/typescript
-import { AgentClient, newClientId } from "@hi-agent/sdk";
+## npm 安装
 
-const client = await AgentClient.connect({ home: process.env.HOME + "/.hip" });
+```sh
+npm install hibo
+```
+
+主包按平台自动安装 `hibo-win32-x64` 或 `hibo-linux-x64` 平台包，`launch: true` 时直接使用平台包内的 `hibo` 二进制。
+
+```ts
+import { AgentClient, newClientId } from "hibo";
+
+const client = await AgentClient.connect({ home: process.env.HOME + "/.hibo" });
 const session = client.session("my-session");
 await session.submitMessage({ clientId: newClientId(), text: "你好" });
 for await (const event of session.events()) {
@@ -36,7 +43,7 @@ for await (const event of session.events()) {
 ```python
 from agent_sdk import AgentClient, new_client_id
 
-client = AgentClient.connect(home="/home/user/.hip")
+client = AgentClient.connect(home="/home/user/.hibo")
 session = client.session("my-session")
 session.submit_message(new_client_id(), "你好")
 for event in session.events():

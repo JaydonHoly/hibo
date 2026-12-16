@@ -1,4 +1,4 @@
-//! `agent-host`：启动语言中立的本地 Agent Host。
+//! `hibo`：启动语言中立的本地 Agent Host。
 
 use agent_api::{Host, HostOptions};
 use agent_config::resolve_home;
@@ -29,7 +29,7 @@ async fn run() -> Result<(), String> {
     })
     .await?;
     eprintln!(
-        "agent-host listening on 127.0.0.1:{} (home {}, discovery {})",
+        "hibo listening on 127.0.0.1:{} (home {}, discovery {})",
         host.port,
         host.home.display(),
         host.api_file.display()
@@ -59,7 +59,7 @@ fn parse_args() -> Result<Options, String> {
                 ))
             }
             "-h" | "--help" => {
-                println!("agent-host [--home <dir>] [--workspace <dir>]");
+                println!("hibo [--home <dir>] [--workspace <dir>]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),

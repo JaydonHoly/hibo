@@ -20,9 +20,9 @@
 
 ## 3. 配置
 
-- Rust 级别由 `HIP_LOG` 给出，语法同 `EnvFilter`，缺省 `info`。
-- Node 级别由 `HIP_LOG` 给出，取值 `trace|debug|info|warn|error|off`，缺省 `info`。
-- `HIP_LOG=off` 关闭全部输出。
+- Rust 级别由 `HIBO_LOG` 给出，语法同 `EnvFilter`，缺省 `info`。
+- Node 级别由 `HIBO_LOG` 给出，取值 `trace|debug|info|warn|error|off`，缺省 `info`。
+- `HIBO_LOG=off` 关闭全部输出。
 - 级别不从 `config.toml` 读取。配置文件损坏时日志仍须可用。
 - 不提供 `--log-level`。临时调整时改环境变量。
 
@@ -81,7 +81,7 @@
 
 - 不记录 api key、token、供应商响应体。
 - 配置解析错误只写位置与原因，不写配置原文。api_key 的值脱敏。见 [config.md](config.md)。
-- 不默认记录用户消息、prompt、工具参数原文。需要时用 `HIP_LOG=debug` 临时打开，且只在本机。
+- 不默认记录用户消息、prompt、工具参数原文。需要时用 `HIBO_LOG=debug` 临时打开，且只在本机。
 - `model.*` 事件只记录元数据：协议、模型 id、调用用途与步数、尝试次数、错误码、状态码、耗时、文本长度、工具调用数、结束原因。不记录 prompt、messages、工具参数、供应商响应体。
 - `model.error` 不记录 `message`，因为 message 可能含供应商原文。用 `code`、`status`、`retryable` 定位。
 - 日志目录 `0700`，文件 `0600`（Unix）。

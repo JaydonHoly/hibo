@@ -1,6 +1,6 @@
 //! 运行时配置：定位、加载、归一化、校验。
 //!
-//! 配置目录按 `--home` > `HIP_HOME` > `~/.hip` 解析。
+//! 配置目录按 `--home` > `HIBO_HOME` > `~/.hibo` 解析。
 //! 文件是 `<home>/config.toml`，含明文 api key，只允许当前用户读取。
 //! 日志不读取本文件，配置损坏时仍可记录。
 //! 错误文本不包含配置原文；api_key 值在错误文本中脱敏。
@@ -105,7 +105,7 @@ impl HomeSource {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Flag => "flag",
-            Self::Env => "HIP_HOME",
+            Self::Env => "HIBO_HOME",
             Self::Default => "default",
         }
     }
@@ -117,11 +117,11 @@ pub struct Home {
     pub source: HomeSource,
 }
 
-/// 定位配置目录。显式参数优先，其次是 `HIP_HOME`，最后是 `~/.hip`。
+/// 定位配置目录。显式参数优先，其次是 `HIBO_HOME`，最后是 `~/.hibo`。
 pub fn resolve_home(explicit: Option<PathBuf>) -> Result<Home, ConfigError> {
     let (candidate, source) = match explicit {
         Some(path) => (path, HomeSource::Flag),
-        None => match std::env::var_os("HIP_HOME").filter(|value| !value.is_empty()) {
+        None => match std::env::var_os("HIBO_HOME").filter(|value| !value.is_empty()) {
             Some(value) => (PathBuf::from(value), HomeSource::Env),
             None => {
                 let home = dirs::home_dir().ok_or_else(|| {
@@ -130,10 +130,10 @@ pub fn resolve_home(explicit: Option<PathBuf>) -> Result<Home, ConfigError> {
                         None,
                         None,
                         "cannot locate the home directory",
-                        Some("set HIP_HOME or pass --home".to_owned()),
+                        Some("set HIBO_HOME or pass --home".to_owned()),
                     )
                 })?;
-                (home.join(".hip"), HomeSource::Default)
+                (home.join(".hibo"), HomeSource::Default)
             }
         },
     };
@@ -450,7 +450,7 @@ impl Default for ContextConfig {
 pub struct SkillsConfig {
     /// 相对 home 或绝对路径的 Skill 根目录。空时使用 `<home>/skills`。
     pub roots: Vec<String>,
-    /// 为 true 时额外加载 `<workspace>/.hip/skills`。
+    /// 为 true 时额外加载 `<workspace>/.hibo/skills`。
     pub trust_project: bool,
     /// 禁用的 Skill 名。禁用后目录不列出，加载被拒绝。
     pub disabled: Vec<String>,
@@ -712,7 +712,7 @@ impl Config {
                 .collect()
         };
         if self.skills.trust_project {
-            roots.push(workspace.join(".hip").join("skills"));
+            roots.push(workspace.join(".hibo").join("skills"));
         }
         roots
     }
@@ -1367,7 +1367,7 @@ fn load_warnings(home: &Path, config: &Config) -> Vec<Warning> {
                 "{} looks like a synced folder; config.toml contains a plaintext api_key",
                 home.display()
             ),
-            fix: Some("move HIP_HOME outside the synced folder".to_owned()),
+            fix: Some("move HIBO_HOME outside the synced folder".to_owned()),
         });
     }
     if lower.contains("systemprofile") {

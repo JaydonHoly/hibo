@@ -1,7 +1,7 @@
 //! 诊断日志：控制台可读，文件 JSON，按天轮转。
 //!
 //! 日志不是状态。它不参与恢复，也不进入 turns 事件流。
-//! 级别由 `HIP_LOG` 决定，默认 `info`。日志路径固定为 `<home>/logs`，
+//! 级别由 `HIBO_LOG` 决定，默认 `info`。日志路径固定为 `<home>/logs`，
 //! 不读 config.toml，配置损坏时仍可记录。
 
 use chrono::{DateTime, Days, Local, NaiveDate};
@@ -23,7 +23,7 @@ pub struct Logging {
 /// 初始化全局日志。文件不可写时降级为仅控制台，不中断启动。
 pub fn init(home: &Path) -> Logging {
     let mut warnings = Vec::new();
-    let (filter, filter_warning) = env_filter(std::env::var("HIP_LOG").ok().as_deref());
+    let (filter, filter_warning) = env_filter(std::env::var("HIBO_LOG").ok().as_deref());
     if let Some(warning) = filter_warning {
         warnings.push(warning);
     }
@@ -53,7 +53,7 @@ pub fn init(home: &Path) -> Logging {
     Logging { file, warnings }
 }
 
-/// 解析 `HIP_LOG`。非法表达式回退到 `info`，并返回一条警告。
+/// 解析 `HIBO_LOG`。非法表达式回退到 `info`，并返回一条警告。
 fn env_filter(value: Option<&str>) -> (EnvFilter, Option<String>) {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => match EnvFilter::try_new(value) {
@@ -61,7 +61,7 @@ fn env_filter(value: Option<&str>) -> (EnvFilter, Option<String>) {
             Err(error) => (
                 EnvFilter::new("info"),
                 Some(format!(
-                    "HIP_LOG {value:?} is not a valid filter ({error}); using info"
+                    "HIBO_LOG {value:?} is not a valid filter ({error}); using info"
                 )),
             ),
         },

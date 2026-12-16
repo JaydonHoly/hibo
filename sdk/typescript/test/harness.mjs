@@ -60,7 +60,7 @@ context_window = 128000
 input = ["text"]
 `;
     await writeFile(path.join(home, "config.toml"), config, "utf8");
-    const binaryName = process.platform === "win32" ? "agent-host.exe" : "agent-host";
+    const binaryName = process.platform === "win32" ? "hibo.exe" : "hibo";
     const binary = path.join(root, "target", "debug", binaryName);
     const host = spawn(binary, ["--home", home, "--workspace", workspace], { stdio: "ignore" });
     const api = JSON.parse(await waitFile(path.join(home, "run", "api.json")));

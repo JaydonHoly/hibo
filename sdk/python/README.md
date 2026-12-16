@@ -1,12 +1,12 @@
-# hi-agent-sdk（Python）
+# hibo（Python）
 
 无第三方依赖的同步薄客户端，使用标准库 `http.client`。
 
 ```python
 from agent_sdk import AgentClient, new_client_id
 
-client = AgentClient.connect(home="/home/user/.hip")
-# 或：AgentClient.connect(home, launch=True, binary="./agent-host", workspace=".")
+client = AgentClient.connect(home="/home/user/.hibo")
+# 或：AgentClient.connect(home, launch=True, binary="./hibo", workspace=".")
 # 或：AgentClient.connect(base_url="http://127.0.0.1:54321", token="...")
 session = client.session("my-session")
 session.submit_message(new_client_id(), "你好")

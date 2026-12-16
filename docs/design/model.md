@@ -272,7 +272,7 @@ ModelRequest.thinking
 - 完成事件带 `attempts`、`elapsed_ms`、`text_len`、`tool_calls`、`finish`（语义终态）。
 - 不记录 prompt、messages、工具参数、api_key、供应商响应体。
 - `model.error` 不记录 `message`，因为 message 可能含供应商原文。用 `code`、`status`、`retryable` 定位。
-- 默认 `info` 只输出 `model.retry` 与 `model.error`；`model.request` 与 `model.done` 需要 `HIP_LOG=info,agent_model=debug`。取消时 `model.error` 降为 debug。
+- 默认 `info` 只输出 `model.retry` 与 `model.error`；`model.request` 与 `model.done` 需要 `HIBO_LOG=info,agent_model=debug`。取消时 `model.error` 降为 debug。
 
 ## 10. 未处理
 
@@ -301,4 +301,4 @@ cargo test --workspace
 cargo run -p agent-runtime --example live_turn -- --home <dir> --thinking high "你好"
 ```
 
-`--thinking` 覆盖模型默认级别；省略时用配置默认值，`off` 关闭。需要该 home 的 `config.toml` 里有可用 api_key。日志写入该 home 的 `logs/agent.log`；用 `HIP_LOG=info,agent_model=debug` 查看每次尝试。turn 与事件写入该 home 的 `data/` 目录。
+`--thinking` 覆盖模型默认级别；省略时用配置默认值，`off` 关闭。需要该 home 的 `config.toml` 里有可用 api_key。日志写入该 home 的 `logs/agent.log`；用 `HIBO_LOG=info,agent_model=debug` 查看每次尝试。turn 与事件写入该 home 的 `data/` 目录。

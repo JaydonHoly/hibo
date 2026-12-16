@@ -65,7 +65,7 @@ impl Host {
             .open(&lock_path)
             .map_err(|error| format!("open host lock: {error}"))?;
         if lock.try_lock().is_err() {
-            return Err("another agent-host instance owns this home".to_owned());
+            return Err("another hibo instance owns this home".to_owned());
         }
         let listener = TcpListener::bind("127.0.0.1:0")
             .await

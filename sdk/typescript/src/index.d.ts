@@ -58,6 +58,8 @@ export class AgentError extends Error {
 
 export function newClientId(): string;
 
+export function resolveHostBinary(explicit?: string): string;
+
 export class AgentClient {
   baseUrl: string;
   token: string;

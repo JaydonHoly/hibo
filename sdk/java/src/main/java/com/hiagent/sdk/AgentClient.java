@@ -47,14 +47,14 @@ public class AgentClient implements AutoCloseable {
         Process process = null;
         if (!Files.exists(apiFile)) {
             if (!launch) {
-                throw new AgentException("host_unavailable", "agent-host is not running for " + home, true, 0, "");
+                throw new AgentException("host_unavailable", "hibo is not running for " + home, true, 0, "");
             }
             String executable = binary;
             if (executable == null || executable.isBlank()) {
-                executable = System.getenv("AGENT_HOST_BINARY");
+                executable = System.getenv("HIBO_BINARY");
             }
             if (executable == null || executable.isBlank()) {
-                executable = "agent-host";
+                executable = "hibo";
             }
             try {
                 ProcessBuilder builder = new ProcessBuilder(
@@ -67,7 +67,7 @@ public class AgentClient implements AutoCloseable {
                 builder.redirectError(ProcessBuilder.Redirect.DISCARD);
                 process = builder.start();
             } catch (IOException error) {
-                throw new AgentException("host_unavailable", "cannot launch agent-host: " + error, true, 0, "");
+                throw new AgentException("host_unavailable", "cannot launch hibo: " + error, true, 0, "");
             }
         }
         long deadline = System.currentTimeMillis() + timeoutMs;
@@ -94,7 +94,7 @@ public class AgentClient implements AutoCloseable {
             }
         }
         if (process != null) process.destroyForcibly();
-        throw new AgentException("host_unavailable", "agent-host discovery not ready: " + lastError, true, 0, "");
+        throw new AgentException("host_unavailable", "hibo discovery not ready: " + lastError, true, 0, "");
     }
 
     public void stopHost() {
