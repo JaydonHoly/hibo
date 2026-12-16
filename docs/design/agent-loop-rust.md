@@ -148,7 +148,10 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         .store
         .acquire(&ctx.session, &ctx.owner)
         .await
-        .map_err(TurnError::Busy)?;
+        .map_err(|error| match error {
+            AcquireError::Held(owner) => TurnError::Busy(format!("held by {owner}")),
+            AcquireError::Store(message) => TurnError::Store(message),
+        })?;
     let heartbeat = LeaseHeartbeat::start(deps.store.clone(), lease.clone(), ctx.cancel.clone());
 
     let result = async {
@@ -213,10 +216,24 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
     }
     .await;
 
-    let lease_lost = heartbeat.stop().await;
+    let mut lease_failure = heartbeat.stop().await;
+    if lease_failure.is_none() && result.is_err() {
+        if let Ok(LeaseState::Lost) = deps.store.lease_state(&lease).await {
+            lease_failure = Some(LeaseFailure::Lost(
+                "lease is gone or taken over".to_owned(),
+            ));
+        }
+    }
     let released = deps.store.release(&lease).await;
-    if lease_lost && !matches!(result, Ok(())) {
-        return Err(TurnError::Busy("session lease was lost".to_owned()));
+    if let Some(failure) = lease_failure {
+        if !matches!(result, Ok(())) {
+            return match failure {
+                LeaseFailure::Lost(reason) => Err(TurnError::Busy(format!(
+                    "session lease was lost: {reason}"
+                ))),
+                LeaseFailure::Store(message) => Err(TurnError::Store(message)),
+            };
+        }
     }
     match (result, released) {
         (Ok(()), Ok(())) => Ok(()),
@@ -233,7 +250,7 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
 3. 每个 await 点都受 turn token 约束。
 4. 调模型后、冻结前检查 `TurnCtx.max_steps`。到上限且响应要执行工具时，让模型在不带工具的情况下收尾，再写 `step_limit` 终止。收尾调用失败、拿不到文字或结束语被截断时写系统提示，用户总能拿到完整结束语。最终回答不占批数。
 5. 终止只写一次。写入后重入直接返回，不再调模型，也不重复同一个失败；入口 `load` 看到终止标记即返回，不受取消令牌影响。文字回答被截断时，把截断原因回灌给模型重写一次；候选非空且不带工具调用时交付候选，候选仍截断时按 `truncated` 终止；候选为空、带工具调用或调用失败时交付原回答并按 `truncated` 终止。主调用超窗时同一 step 的压缩重试标记随 `Compaction` 事件持久化，恢复后不重复压缩。所有模型调用经统一包装记录 usage 与 `ContextMeter` 校准。
-6. 除 turn 创建入口 `JsonlStore::seed` / `seed_parts` 外，所有状态写入都携带租约并在 Store 写锁内校验；租约丢失或过期时写失败，Turn 不推进状态。工具通过 `ToolCtx.lease` 写入会话状态。响应结构校验只在 `agent-model` 协议入口执行。
+6. 除 turn 创建入口 `JsonlStore::seed` / `seed_parts` 外，所有状态写入都携带租约并在 Store 写锁与租约锁内校验 session、owner、token 与有效期；租约丢失或过期时写失败，Turn 不推进状态。工具通过 `ToolCtx.lease` 写入会话状态。响应结构校验只在 `agent-model` 协议入口执行。
 
 `agent/core/src/turn.rs` 实现了这个循环。端口是 `Store`、`Model`、`Tool`。Turn 级集成测试覆盖：多步、观察顺序、错误即结果、取消、模型调用中取消、租约互斥、工具批失租拒绝写入、冻结重放、调用期间续租、租约丢失取消、跨恢复超窗重试守卫、收尾截断回退。模型端口通过 `ModelRequest` 携带 `turn_id`、`step`、`purpose`、最终系统提示词与 thinking 覆盖值；`turn_id` 用于诊断事件关联和可复现退避抖动，不进入供应商请求体。`TurnCtx.system_prompt` 是 runtime 解析后的最终系统提示词；`TurnCtx.thinking` 覆盖模型默认 thinking 级别，`None` 用配置默认值。响应结束原因由 `agent-model` 归一为 `ModelResponse.finish`；Turn 不再解析供应商原始字符串，也不重复校验响应结构。
 
@@ -598,15 +615,18 @@ turns/<turn>.jsonl
 - `frozen` 行先于任何工具副作用。
 - 文件名只允许字母、数字、`-`、`_`、`.`。禁止 `..`。
 
-租约是 `leases/<session>.lease`：
+租约是 `leases/<session>.lease`，同目录的 `<session>.lock` 用于跨实例串行化：
 
 ```json
-{"owner":"w1","expires_at":1765000000000}
+{"owner":"w1","token":"<opaque>","expires_at":1765000000000}
 ```
 
-- 抢占用 `create_new`。文件已存在表示被持有。
-- 未过期就拒绝。过期则删除后重抢。两个 worker 同时抢，`create_new` 决定赢家。
-- 释放时比对 owner。owner 不同不删。
+- 获取、续租、释放、状态查询和写路径校验在同一会话的锁内执行。
+- 租约文件先完整写入临时文件并同步，再 rename 覆盖；损坏或空的租约文件按不存在处理。
+- 缺少 token 的旧格式文件按空 token 解析；未过期时仍阻止再次获取，过期后可替换。
+- 未过期的租约拒绝再次获取；过期后原子重写为新租约。每次获取生成新的 token。
+- 续租要求 owner 与 token 匹配且未过期；已过期租约不能续租。
+- 释放时比对 owner 与 token；不匹配不删，旧 token 不影响新持有者。
 
 崩溃恢复：租约过期后另一个 worker 接管。回放日志，跳过已有 observation 的 `call_id`。
 

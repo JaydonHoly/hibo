@@ -2,15 +2,16 @@
 //! 写路径在写锁内校验调用方租约；租约不符时不写状态。每次追加后 sync_data。
 //! 事件是唯一事实来源；内存里不保存跨请求状态。
 use agent_core::{
-    ActiveSkill, Compaction, CompactionTrigger, ContentPart, EndReason, Lease, Message,
-    ModelResponse, Observation, Outcome, SessionView, Store, TurnState, Usage,
+    AcquireError, ActiveSkill, Compaction, CompactionTrigger, ContentPart, EndReason, Lease,
+    LeaseState, Message, ModelResponse, Observation, Outcome, SessionView, Store, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -90,6 +91,8 @@ enum SessionEvent {
 #[derive(Serialize, Deserialize)]
 struct LeaseFile {
     owner: String,
+    #[serde(default)]
+    token: String,
     expires_at: u64,
 }
 
@@ -389,6 +392,20 @@ impl JsonlStore {
         self.root.join("leases").join(format!("{session}.lease"))
     }
 
+    /// 跨实例/跨进程串行化同一会话的租约操作与写路径校验。
+    fn lock_lease(&self, session: &str) -> Result<File, String> {
+        ensure_id(session)?;
+        let path = self.root.join("leases").join(format!("{session}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        file.lock().map_err(|error| error.to_string())?;
+        Ok(file)
+    }
+
     fn write_event_locked(&self, turn: &str, event: &Event) -> Result<(), String> {
         let line = serde_json::to_string(event).map_err(|error| error.to_string())?;
         let mut file = OpenOptions::new()
@@ -400,6 +417,7 @@ impl JsonlStore {
         file.sync_data().map_err(|error| error.to_string())
     }
 
+    /// 调用方必须已持有该会话的租约锁。
     fn ensure_lease(&self, lease: &Lease, session: &str) -> Result<(), String> {
         if lease.session != session {
             return Err(format!(
@@ -411,7 +429,7 @@ impl JsonlStore {
         let current = self
             .read_lease(session)?
             .ok_or_else(|| "lease is gone".to_owned())?;
-        if current.owner != lease.owner {
+        if current.owner != lease.owner || current.token != lease.token {
             return Err(format!("lease held by {}", current.owner));
         }
         if current.expires_at <= now_ms() {
@@ -446,84 +464,122 @@ impl JsonlStore {
     }
 
     fn read_lease(&self, session: &str) -> Result<Option<LeaseFile>, String> {
-        match fs::read_to_string(self.lease_path(session)) {
-            Ok(text) => serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|error| error.to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
+        let bytes = match fs::read(self.lease_path(session)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        // 空文件、非法 UTF-8 或损坏 JSON 按不存在处理；租约由 acquire 原子重写。
+        Ok(serde_json::from_slice(&bytes).ok())
     }
+
+    /// 调用方必须已持有该会话的租约锁。临时文件完整写入后再 rename。
+    fn write_lease(&self, session: &str, lease: &LeaseFile) -> Result<(), String> {
+        let text = serde_json::to_string(lease).map_err(|error| error.to_string())?;
+        let path = self.lease_path(session);
+        let temp = self
+            .root
+            .join("leases")
+            .join(format!(".{session}.{}.tmp", std::process::id()));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&temp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_data()
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temp);
+            return Err(error.to_string());
+        }
+        fs::rename(&temp, &path).map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            error.to_string()
+        })
+    }
+}
+
+fn new_lease_token() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        nanos,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 #[async_trait]
 impl Store for JsonlStore {
-    async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, String> {
-        ensure_id(session)?;
+    async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, AcquireError> {
+        ensure_id(session).map_err(AcquireError::Store)?;
         let _guard = self.write.lock().unwrap();
-        let path = self.lease_path(session);
+        let _lease_lock = self.lock_lease(session).map_err(AcquireError::Store)?;
         let now = now_ms();
 
-        for _ in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let lease = LeaseFile {
-                        owner: owner.to_owned(),
-                        expires_at: now.saturating_add(self.lease_ttl_ms()),
-                    };
-                    let text = serde_json::to_string(&lease).map_err(|error| error.to_string())?;
-                    file.write_all(text.as_bytes())
-                        .map_err(|error| error.to_string())?;
-                    file.sync_data().map_err(|error| error.to_string())?;
-                    return Ok(Lease {
-                        session: session.to_owned(),
-                        owner: owner.to_owned(),
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match self.read_lease(session)? {
-                        Some(current) if current.expires_at > now => {
-                            return Err(format!("held by {}", current.owner));
-                        }
-                        _ => {
-                            let _ = fs::remove_file(&path);
-                        }
-                    }
-                }
-                Err(error) => return Err(error.to_string()),
+        if let Some(current) = self.read_lease(session).map_err(AcquireError::Store)? {
+            if current.expires_at > now {
+                return Err(AcquireError::Held(current.owner));
             }
         }
-
-        Err("lease race".to_owned())
+        let token = new_lease_token();
+        let file = LeaseFile {
+            owner: owner.to_owned(),
+            token: token.clone(),
+            expires_at: now.saturating_add(self.lease_ttl_ms()),
+        };
+        self.write_lease(session, &file)
+            .map_err(AcquireError::Store)?;
+        Ok(Lease {
+            session: session.to_owned(),
+            owner: owner.to_owned(),
+            token,
+        })
     }
 
     async fn renew(&self, lease: &Lease) -> Result<(), String> {
         ensure_id(&lease.session)?;
         let _guard = self.write.lock().unwrap();
-        let path = self.lease_path(&lease.session);
+        let _lease_lock = self.lock_lease(&lease.session)?;
+        let now = now_ms();
         let current = self
             .read_lease(&lease.session)?
             .ok_or_else(|| "lease is gone".to_owned())?;
-        if current.owner != lease.owner {
+        if current.owner != lease.owner || current.token != lease.token {
             return Err(format!("lease held by {}", current.owner));
         }
-
+        if current.expires_at <= now {
+            return Err("lease expired".to_owned());
+        }
         let next = LeaseFile {
             owner: lease.owner.clone(),
-            expires_at: now_ms().saturating_add(self.lease_ttl_ms()),
+            token: lease.token.clone(),
+            expires_at: now.saturating_add(self.lease_ttl_ms()),
         };
-        let text = serde_json::to_string(&next).map_err(|error| error.to_string())?;
-        // 临时文件 + rename，避免 acquire 读到半截 JSON。
-        let temp =
-            self.root
-                .join("leases")
-                .join(format!(".{}.{}.tmp", lease.session, std::process::id()));
-        fs::write(&temp, text).map_err(|error| error.to_string())?;
-        fs::rename(&temp, &path).map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            error.to_string()
-        })?;
-        Ok(())
+        self.write_lease(&lease.session, &next)
+    }
+
+    async fn lease_state(&self, lease: &Lease) -> Result<LeaseState, String> {
+        ensure_id(&lease.session)?;
+        let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
+        let Some(current) = self.read_lease(&lease.session)? else {
+            return Ok(LeaseState::Lost);
+        };
+        if current.owner != lease.owner || current.token != lease.token {
+            return Ok(LeaseState::Lost);
+        }
+        if current.expires_at > now_ms() {
+            Ok(LeaseState::Held)
+        } else {
+            Ok(LeaseState::Expired)
+        }
     }
 
     fn lease_ttl(&self) -> Duration {
@@ -533,8 +589,9 @@ impl Store for JsonlStore {
     async fn release(&self, lease: &Lease) -> Result<(), String> {
         ensure_id(&lease.session)?;
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         if let Some(current) = self.read_lease(&lease.session)? {
-            if current.owner == lease.owner {
+            if current.owner == lease.owner && current.token == lease.token {
                 let _ = fs::remove_file(self.lease_path(&lease.session));
             }
         }
@@ -568,6 +625,7 @@ impl Store for JsonlStore {
         response: &ModelResponse,
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
         if data.frozen.is_some() {
@@ -593,6 +651,7 @@ impl Store for JsonlStore {
         calls: &[String],
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
         if data.step != step {
@@ -617,6 +676,7 @@ impl Store for JsonlStore {
         observations: &[Observation],
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
         if data.step != step {
@@ -648,6 +708,7 @@ impl Store for JsonlStore {
         expected: usize,
     ) -> Result<bool, String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
         if data.step != step {
@@ -668,6 +729,7 @@ impl Store for JsonlStore {
         text: &str,
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
         if data.end.is_some() {
@@ -702,6 +764,7 @@ impl Store for JsonlStore {
         trigger: CompactionTrigger,
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
         if data.step != step {
@@ -722,6 +785,7 @@ impl Store for JsonlStore {
 
     async fn mark_session_maintained(&self, lease: &Lease, turn: &str) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         let data = self.fold(turn)?;
         self.ensure_lease(lease, &data.session)?;
         self.write_event_locked(turn, &Event::SessionMaintained)
@@ -763,6 +827,7 @@ impl Store for JsonlStore {
         usage: Option<Usage>,
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         self.ensure_lease(lease, session)?;
         self.append_session_event_locked(
             session,
@@ -782,6 +847,7 @@ impl Store for JsonlStore {
         skill: &ActiveSkill,
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         self.ensure_lease(lease, session)?;
         self.append_session_event_locked(
             session,
@@ -798,6 +864,7 @@ impl Store for JsonlStore {
         name: &str,
     ) -> Result<(), String> {
         let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
         self.ensure_lease(lease, session)?;
         self.append_session_event_locked(
             session,
@@ -956,8 +1023,12 @@ mod tests {
     async fn lease_blocks_second_owner() {
         let store = JsonlStore::open(root("lease")).unwrap();
         store.acquire("s1", "w1").await.unwrap();
-        let second = store.acquire("s1", "w2").await;
-        assert!(second.is_err());
+        let second = store.acquire("s1", "w2").await.unwrap_err();
+        assert_eq!(second, AcquireError::Held("w1".to_owned()));
+        assert!(matches!(
+            store.acquire("../s1", "w1").await.unwrap_err(),
+            AcquireError::Store(_)
+        ));
     }
 
     #[tokio::test]
@@ -985,6 +1056,7 @@ mod tests {
 
         let other = LeaseFile {
             owner: "w2".to_owned(),
+            token: lease.token.clone(),
             expires_at: now_ms() + 60_000,
         };
         fs::write(
@@ -1002,6 +1074,7 @@ mod tests {
         let store = JsonlStore::open(&dir).unwrap();
         let lease = LeaseFile {
             owner: "dead".to_owned(),
+            token: "old".to_owned(),
             expires_at: 1,
         };
         fs::write(
@@ -1012,6 +1085,128 @@ mod tests {
 
         let acquired = store.acquire("s1", "w1").await.unwrap();
         assert_eq!(acquired.owner, "w1");
+    }
+
+    #[tokio::test]
+    async fn legacy_lease_without_token_is_respected_until_expiry() {
+        let dir = root("legacy-lease");
+        let store = JsonlStore::open(&dir).unwrap();
+        let path = dir.join("leases").join("s1.lease");
+        fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "owner": "w1",
+                "expires_at": now_ms() + 60_000
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.acquire("s1", "w2").await.unwrap_err(),
+            AcquireError::Held("w1".to_owned())
+        );
+
+        fs::write(
+            &path,
+            serde_json::to_string(&json!({ "owner": "w1", "expires_at": 1 })).unwrap(),
+        )
+        .unwrap();
+        let lease = store.acquire("s1", "w2").await.unwrap();
+        assert_eq!(lease.owner, "w2");
+        assert!(!lease.token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_empty_lease_file_is_replaced_on_acquire() {
+        let dir = root("corrupt-lease");
+        let store = JsonlStore::open(&dir).unwrap();
+        let path = dir.join("leases").join("s1.lease");
+        fs::write(&path, "").unwrap();
+        assert_eq!(
+            store
+                .lease_state(&Lease {
+                    session: "s1".to_owned(),
+                    owner: "w1".to_owned(),
+                    token: "stale".to_owned(),
+                })
+                .await
+                .unwrap(),
+            LeaseState::Lost
+        );
+
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        assert_eq!(store.lease_state(&lease).await.unwrap(), LeaseState::Held);
+
+        fs::write(&path, "{bad").unwrap();
+        let next = store.acquire("s1", "w2").await.unwrap();
+        assert_eq!(next.owner, "w2");
+        assert_eq!(store.lease_state(&next).await.unwrap(), LeaseState::Held);
+
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        let third = store.acquire("s1", "w3").await.unwrap();
+        assert_eq!(third.owner, "w3");
+        assert_eq!(store.lease_state(&third).await.unwrap(), LeaseState::Held);
+    }
+
+    #[tokio::test]
+    async fn renew_rejects_expired_lease_without_extending_it() {
+        let dir = root("renew-expired");
+        let store = JsonlStore::open(&dir).unwrap();
+        let lease = Lease {
+            session: "s1".to_owned(),
+            owner: "w1".to_owned(),
+            token: "tok".to_owned(),
+        };
+        fs::write(
+            dir.join("leases").join("s1.lease"),
+            serde_json::to_string(&LeaseFile {
+                owner: lease.owner.clone(),
+                token: lease.token.clone(),
+                expires_at: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.lease_state(&lease).await.unwrap(),
+            LeaseState::Expired
+        );
+        assert!(store.renew(&lease).await.is_err());
+        assert_eq!(
+            store.lease_state(&lease).await.unwrap(),
+            LeaseState::Expired
+        );
+        let taken = store.acquire("s1", "w2").await.unwrap();
+        assert_eq!(taken.owner, "w2");
+        assert_eq!(store.lease_state(&lease).await.unwrap(), LeaseState::Lost);
+    }
+
+    #[tokio::test]
+    async fn same_owner_reacquire_uses_a_new_token_and_fences_the_old_lease() {
+        let dir = root("lease-token");
+        let store = JsonlStore::open(&dir).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let old = store.acquire("s1", "w1").await.unwrap();
+        fs::write(
+            dir.join("leases").join("s1.lease"),
+            serde_json::to_string(&LeaseFile {
+                owner: "w1".to_owned(),
+                token: old.token.clone(),
+                expires_at: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let new = store.acquire("s1", "w1").await.unwrap();
+        assert_ne!(old.token, new.token);
+        assert_eq!(store.lease_state(&old).await.unwrap(), LeaseState::Lost);
+        assert_eq!(store.lease_state(&new).await.unwrap(), LeaseState::Held);
+        assert!(store.renew(&old).await.is_err());
+        assert!(store.mark_session_maintained(&old, "t1").await.is_err());
+        store.release(&old).await.unwrap();
+        assert_eq!(store.lease_state(&new).await.unwrap(), LeaseState::Held);
     }
 
     #[tokio::test]
@@ -1273,10 +1468,12 @@ mod tests {
         let foreign = Lease {
             session: "s1".to_owned(),
             owner: "w2".to_owned(),
+            token: "other".to_owned(),
         };
         let wrong_session = Lease {
             session: "s2".to_owned(),
             owner: "w1".to_owned(),
+            token: lease.token.clone(),
         };
         let response = ModelResponse {
             text: "done".to_owned(),
@@ -1359,6 +1556,7 @@ mod tests {
 
         let expired = LeaseFile {
             owner: "w1".to_owned(),
+            token: lease.token.clone(),
             expires_at: 1,
         };
         fs::write(

@@ -390,6 +390,7 @@ mod tests {
         let lease = agent_core::Lease {
             session: "s1".to_owned(),
             owner: "w1".to_owned(),
+            token: "t1".to_owned(),
         };
         let ctx = ctx(&workspace, &lease, &cancel, deadline);
 
@@ -419,6 +420,7 @@ mod tests {
         let lease = agent_core::Lease {
             session: "s1".to_owned(),
             owner: "w1".to_owned(),
+            token: "t2".to_owned(),
         };
         let ctx = ctx(&workspace, &lease, &cancel, deadline);
         let error = registry

@@ -368,6 +368,7 @@ mod tests {
         let lease = agent_core::Lease {
             session: "s".to_owned(),
             owner: "o".to_owned(),
+            token: "t".to_owned(),
         };
         let ctx = ToolCtx {
             turn: "t",

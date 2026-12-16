@@ -26,6 +26,7 @@ struct Scripted {
     messages: Mutex<Vec<Vec<Message>>>,
     systems: Mutex<Vec<String>>,
     purposes: Mutex<Vec<ModelCallPurpose>>,
+    steps: Mutex<Vec<u32>>,
 }
 
 impl Scripted {
@@ -37,6 +38,7 @@ impl Scripted {
             messages: Mutex::new(Vec::new()),
             systems: Mutex::new(Vec::new()),
             purposes: Mutex::new(Vec::new()),
+            steps: Mutex::new(Vec::new()),
         }
     }
 
@@ -46,6 +48,10 @@ impl Scripted {
 
     fn purposes(&self) -> Vec<ModelCallPurpose> {
         self.purposes.lock().unwrap().clone()
+    }
+
+    fn steps(&self) -> Vec<u32> {
+        self.steps.lock().unwrap().clone()
     }
 
     fn calls(&self) -> usize {
@@ -76,6 +82,7 @@ impl Model for Scripted {
             .push(request.messages.to_vec());
         self.systems.lock().unwrap().push(request.system.to_owned());
         self.purposes.lock().unwrap().push(request.purpose);
+        self.steps.lock().unwrap().push(request.step);
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut queue = self.queue.lock().unwrap();
         queue
@@ -726,6 +733,20 @@ async fn second_turn_on_same_session_is_rejected() {
 }
 
 #[tokio::test]
+async fn invalid_session_is_a_store_error_not_busy() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Scripted::new(Vec::new()));
+    let outcome = run(
+        &ctx("t1", "../bad"),
+        &runtime(store.clone(), model, Vec::new()),
+    )
+    .await;
+
+    assert!(matches!(outcome, Err(TurnError::Store(_))), "{outcome:?}");
+}
+
+#[tokio::test]
 async fn resume_reuses_frozen_step_and_skips_done_calls() {
     let store = fresh_store();
     store.seed("t1", "s1", "hi").unwrap();
@@ -829,12 +850,41 @@ async fn lease_loss_cancels_the_turn() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     fs::write(
         root.join("leases").join("s1.lease"),
-        serde_json::to_string(&json!({ "owner": "other", "expires_at": u64::MAX })).unwrap(),
+        serde_json::to_string(&json!({
+            "owner": "other",
+            "token": "other-token",
+            "expires_at": u64::MAX
+        }))
+        .unwrap(),
     )
     .unwrap();
 
     let outcome = handle.await.unwrap();
     assert!(matches!(outcome, Err(TurnError::Busy(_))), "{outcome:?}");
+    assert!(store.load("t1").await.unwrap().final_text.is_none());
+}
+
+#[tokio::test]
+async fn expired_lease_renewal_reports_a_store_error_not_busy() {
+    let (store, root) = slow_store("expired-renew", Duration::from_millis(200));
+    store.seed("t1", "s1", "hi").unwrap();
+
+    let model = Arc::new(Slow {
+        delay: Duration::from_millis(900),
+        response: answer("done"),
+    });
+    let runtime = runtime(store.clone(), model, Vec::new());
+    let ctx = ctx("t1", "s1");
+    let handle = tokio::spawn(async move { run(&ctx, &runtime).await });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let path = root.join("leases").join("s1.lease");
+    let mut lease: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    lease["expires_at"] = json!(1);
+    fs::write(&path, serde_json::to_string(&lease).unwrap()).unwrap();
+
+    let outcome = handle.await.unwrap();
+    assert!(matches!(outcome, Err(TurnError::Store(_))), "{outcome:?}");
     assert!(store.load("t1").await.unwrap().final_text.is_none());
 }
 
@@ -1136,6 +1186,11 @@ async fn over_budget_turn_compacts_old_steps_and_keeps_user_request() {
     run(&ctx, &runtime).await.unwrap();
 
     assert_eq!(model.calls(), 3, "summary call plus two model turns");
+    assert_eq!(
+        model.steps(),
+        vec![0, 1, 1],
+        "compaction summary uses the current step"
+    );
     let state = store.load("t1").await.unwrap();
     let compaction = state.compaction.clone().expect("compaction recorded");
     assert_eq!(compaction.kept_from_step, 1);
@@ -1833,7 +1888,12 @@ async fn lease_loss_during_tool_batch_does_not_write_observations() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     fs::write(
         root.join("leases").join("s1.lease"),
-        serde_json::to_string(&json!({ "owner": "other", "expires_at": u64::MAX })).unwrap(),
+        serde_json::to_string(&json!({
+            "owner": "other",
+            "token": "other-token",
+            "expires_at": u64::MAX
+        }))
+        .unwrap(),
     )
     .unwrap();
 

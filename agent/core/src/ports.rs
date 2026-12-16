@@ -1,7 +1,7 @@
 use crate::{
-    ActiveSkill, CompactionTrigger, EndReason, ExecClass, Lease, MemoryRecord, MemoryWrite,
-    Message, ModelResponse, Observation, SessionView, ToolAccess, ToolCall, ToolCtx, ToolError,
-    TurnState, Usage,
+    ActiveSkill, CompactionTrigger, EndReason, ExecClass, Lease, LeaseState, MemoryRecord,
+    MemoryWrite, Message, ModelResponse, Observation, SessionView, ToolAccess, ToolCall, ToolCtx,
+    ToolError, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -138,16 +138,42 @@ pub trait Model: Send + Sync {
     async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError>;
 }
 
+/// 获取会话租约失败的原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcquireError {
+    /// 会话已有未过期的持有者，值为持有者 owner。
+    Held(String),
+    /// 输入校验、存储或文件错误。
+    Store(String),
+}
+
+impl fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held(owner) => write!(f, "held by {owner}"),
+            Self::Store(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AcquireError {}
+
 /// Turn 状态的唯一所有者。实现方负责持久化、租约与恢复。
 ///
 /// 所有会修改 turn 或会话记录的方法都接收调用方持有的 `lease`。
-/// 实现方必须在写入前校验该租约仍属于调用方（session 匹配、owner 匹配、未过期）；
+/// 实现方必须在写入前校验该租约仍属于调用方（session、owner、token 匹配且未过期）；
 /// 租约不匹配时不得写入任何状态。turn 创建入口不在本 trait 上，不受租约约束。
 #[async_trait]
 pub trait Store: Send + Sync {
-    async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, String>;
-    /// 续租。租约已丢失或已被其他 owner 持有时返回 `Err`。
+    /// 获取会话租约。会话被未过期的持有者占用时返回 `AcquireError::Held`；
+    /// 其他输入、存储或文件错误返回 `AcquireError::Store`。
+    async fn acquire(&self, session: &str, owner: &str) -> Result<Lease, AcquireError>;
+    /// 续租。租约不存在、已过期、owner/token 不匹配或文件读写失败时返回 `Err`。
+    /// 过期租约不会因续租恢复有效。
     async fn renew(&self, lease: &Lease) -> Result<(), String>;
+    /// 只读检查租约状态。租约文件不存在、内容损坏或 owner/token 不匹配返回 `Lost`；
+    /// 其他读取失败返回 `Err`。
+    async fn lease_state(&self, lease: &Lease) -> Result<LeaseState, String>;
     /// 租约有效期。调用方按它的三分之一续租。
     fn lease_ttl(&self) -> Duration;
     async fn release(&self, lease: &Lease) -> Result<(), String>;

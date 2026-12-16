@@ -124,7 +124,7 @@ flowchart TD
 
 ### 长调用与会话租约
 
-一次模型调用可以超过 60 秒。Turn 在调用期间每 `TTL / 3` 续租；续租失败立即取消模型调用。未完成的 turn 按 `TurnError::Busy` 上报；已完成的结果保留。这样租约不会在长调用中被第二个 worker 接管。续租属于 `agent-core::turn` 与 `agent-store`，不属于本 crate。
+一次模型调用可以超过 60 秒。Turn 在调用期间每 `TTL / 3` 续租；续租失败立即取消模型调用。未完成的 turn 按租约状态上报：丢失或被接管为 `TurnError::Busy`，仅过期未接管或存储错误为 `TurnError::Store`；已完成的结果保留。这样租约不会在长调用中被第二个 worker 接管。续租属于 `agent-core::turn` 与 `agent-store`，不属于本 crate。
 
 ## 6. 错误分类
 

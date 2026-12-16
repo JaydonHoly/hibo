@@ -165,6 +165,19 @@ pub struct ModelResponse {
 pub struct Lease {
     pub session: String,
     pub owner: String,
+    /// 每次获取生成的唯一标识，防止同一 owner 的旧进程沿用新租约。
+    pub token: String,
+}
+
+/// 只读查询得到的租约状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseState {
+    /// owner 与 token 匹配且未过期。
+    Held,
+    /// owner 与 token 匹配但已过期。
+    Expired,
+    /// 租约不存在、内容损坏或 owner/token 不匹配。
+    Lost,
 }
 
 /// turn 的终止原因。写入后 turn 终止：续跑直接返回，不再调模型或执行工具。
@@ -537,6 +550,7 @@ mod tests {
         let lease = Lease {
             session: "s".to_owned(),
             owner: "o".to_owned(),
+            token: "t".to_owned(),
         };
         let cancel = CancellationToken::new();
         let ctx = ToolCtx {

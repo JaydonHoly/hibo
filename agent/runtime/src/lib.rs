@@ -13,11 +13,11 @@ use std::time::Duration;
 pub use config::Config;
 
 pub use agent_core::{
-    ActiveSkill, Compaction, CompactionTrigger, ContentPart, ContextLimits, ContextMeter,
-    ContextPressure, EndReason, ExecClass, FinishKind, Lease, Limits, Memory, MemoryRecord,
-    MemoryWrite, Message, Model, ModelError, ModelErrorKind, ModelResponse, Observation, Outcome,
-    SessionView, SkillCatalog, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError,
-    ToolErrorCode, Toolbox, TurnCtx, TurnError, TurnState, Usage,
+    AcquireError, ActiveSkill, Compaction, CompactionTrigger, ContentPart, ContextLimits,
+    ContextMeter, ContextPressure, EndReason, ExecClass, FinishKind, Lease, LeaseState, Limits,
+    Memory, MemoryRecord, MemoryWrite, Message, Model, ModelError, ModelErrorKind, ModelResponse,
+    Observation, Outcome, SessionView, SkillCatalog, Store, Tool, ToolAccess, ToolCall, ToolCtx,
+    ToolError, ToolErrorCode, Toolbox, TurnCtx, TurnError, TurnState, Usage,
 };
 
 /// 用配置中选中的模型条目构造客户端。系统提示词由调用方在请求中传入。

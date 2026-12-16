@@ -37,7 +37,7 @@
 - `agent-log` 是叶子。它只写诊断记录，不读状态，不参与恢复。
 - 端口在 `agent-core` 定义，实现在外层。新增实现放对应的外层 crate。
 - 调用方不绕过 `agent-runtime` 直接写存储。写入路径只有一条。
-- `Store` 写方法接收调用方租约；`JsonlStore` 的 `seed` / `seed_parts` 创建入口除外。实现在写入前校验 session、owner 与有效期，租约不符时不写状态。
+- `Store` 写方法接收调用方租约；`JsonlStore` 的 `seed` / `seed_parts` 创建入口除外。实现在写入前校验 session、owner、token 与有效期，租约不符时不写状态。
 - 前端只调 `agent-api`，且必须经过 BFF。浏览器不直连 Rust，不持有 token。
 - BFF 不持有领域状态，不读 `data/`，不调模型。它只做协议转换与 UI 组合。
 - 配置只由 Rust 解析。Node 接收解析后的环境变量，不直接读 `config.toml`。合同见 [config.md](specs/config.md)。
@@ -51,7 +51,7 @@ agent/
   core/src/
     types.rs               # ContentPart、Message、TurnState、ContextLimits、SessionView
     context.rs             # token 估算、前缀装配与降级、压缩切点、摘要与默认提示词
-    session.rs             # turn 边界的会话维护与摘要生成
+    session.rs             # 入口会话维护与摘要生成（摘要调用也用于 turn 内压缩）
     model_call.rs          # 统一模型调用包装：usage 计量与 context.usage 日志
     ports.rs               # ModelRequest、Model、Store、Memory、SkillCatalog、Tool、Toolbox
     executor.rs            # 三档配额 + 资源键互斥 + 有序扇入
@@ -214,8 +214,10 @@ flowchart LR
 flowchart LR
   R["Runtime.run_turn"] --> ACQ["Store.acquire 租约"]
   ACQ -->|租约被占| BUSY["TurnError::Busy"]
+  ACQ -.->|输入/存储错误| SERR["TurnError::Store"]
   ACQ --> HB["Store.renew 心跳"]
-  HB -->|续租失败| BUSY
+  HB -->|失租/被接管| BUSY
+  HB -.->|仅过期或存储失败| SERR
   ACQ --> CHECK["Store.load 判定是否已终止"]
   CHECK -->|已终止| REL["Store.release 释放租约"]
   CHECK -->|未终止| GATE{"本 turn 已认领维护？"}
@@ -247,6 +249,7 @@ flowchart LR
   EXEC -->|崩溃后重放| UNC["可能已开始：uncertain 观察，不自动重跑"]
   TOOL --> APPEND["Store.append 写观察（校验租约）"]
   APPEND -. 租约丢失/被接管 .-> BUSY
+  APPEND -. 仅过期未接管/存储失败 .-> SERR
   APPEND --> ADV["Store.advance 推进步（校验租约）"]
   ADV -->|批未齐| INC["TurnError::Incomplete（可恢复）"]
   ADV --> LOAD
@@ -266,7 +269,7 @@ flowchart LR
 | --- | --- | --- |
 | 对话记录、冻结步、完成标记、压缩视图、入口维护标记 | `agent-store` | `Store` 端口；只追加；除 `JsonlStore` 的 `seed` / `seed_parts` 创建 `User` 事件外，写前校验租约，回放得到状态 |
 | 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill`；除 `JsonlStore` 的 `seed` / `seed_parts` 创建 `TurnStarted` 外，写方法校验租约 |
-| 会话租约与写路径 fencing | `agent-store` | `Store::acquire` / `renew` / `release`；除 `JsonlStore` 的 `seed` / `seed_parts` 外的写方法校验 session、owner 与有效期 |
+| 会话租约与写路径 fencing | `agent-store` | `Store::acquire` / `lease_state` / `renew` / `release`；每次获取生成唯一 token；除 `JsonlStore` 的 `seed` / `seed_parts` 外的写方法校验 session、owner、token 与有效期 |
 | 长期记忆记录 | `agent-memory` | `Memory` 端口；`data/memory`；显式写入、TTL、取代标记 |
 | 附件原件与规范化表示 | `agent-media` | `data/attachments`；按内容哈希存储 |
 | Skill 目录 | `agent-skills` | 配置根目录下的 `SKILL.md`；激活状态在会话日志 |
@@ -285,12 +288,12 @@ flowchart LR
 
 新增一层时先改本文件，再写代码。
 
-- **上下文管理**：`agent-core::context` 负责 token 估算、前缀装配与降级、压缩切点与摘要提示；`agent-core` 内部的私有 `session` 模块在 turn 入口维护会话摘要；`turn.rs` 编排循环、压缩与本地预检；事件归 `agent-store`。超窗重试守卫由 `Compaction` 的 trigger 持久化，跨恢复不重复。设计见 [context.md](design/context.md)。
+- **上下文管理**：`agent-core::context` 负责 token 估算、前缀装配与降级、压缩切点与摘要提示；`agent-core` 内部的私有 `session` 模块负责 turn 入口会话维护与共用摘要调用（入口生成会话摘要，turn 内压缩生成压缩摘要，请求 step 取当前 step）；`turn.rs` 编排循环、压缩与本地预检；事件归 `agent-store`。超窗重试守卫由 `Compaction` 的 trigger 持久化，跨恢复不重复。设计见 [context.md](design/context.md)。
 - **模型客户端**：`agent-model` 实现 `Model`。负责端点配置 `ClientSettings`、供应商协议、流式累积、总时限、输入上限、重试、取消、错误脱敏与分类、结束原因归一化为 `FinishKind`、响应结构校验以及结构化诊断事件。`[model.*]` TOML 字段、默认值、`context_window`、`input` 与交叉约束由 `agent-runtime` 持有；Agent 默认系统提示词归 `agent-core`，通过 `ModelRequest.system` 显式传入。模型能力与端点兼容项由 `ClientSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
 - **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
 - **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
 - **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。
-- **调度**：`agent-scheduler` 读取队列，按会话拿租约，调 `Runtime::run_turn`。它不实现第二套循环。
+- **调度**：`agent-scheduler` 读取队列，把 turn 交给空闲 worker 调用 `Runtime::run_turn`。租约由 `run_turn` 按会话获取与释放；调度器不重复持租约。它不实现第二套循环。
 - **后台任务**：`agent-tools` 的 JobManager 在进程内管理后台子进程与状态，输出落 `data/jobs`。job 不跨 app 存活；多 worker 的 supervisor 与 runner 仍由 `agent-jobs` 预留。设计见 [tools.md](design/tools.md)。
 - **风险与故障处置**：进程、端口、状态、安全、配置的逐条方案与验收见 [risk-register.md](design/risk-register.md)。
 

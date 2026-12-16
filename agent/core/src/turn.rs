@@ -6,9 +6,10 @@ use crate::context::{
 use crate::model_call::invoke_model;
 use crate::session::{summarize, summary_char_budget};
 use crate::{
-    CompactionTrigger, ContextLimits, EndReason, Executor, FinishKind, Lease, Memory, Message,
-    Model, ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest, ModelResponse, Observation,
-    Outcome, SessionView, SkillCatalog, Store, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox,
+    AcquireError, CompactionTrigger, ContextLimits, EndReason, Executor, FinishKind, Lease,
+    LeaseState, Memory, Message, Model, ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest,
+    ModelResponse, Observation, Outcome, SessionView, SkillCatalog, Store, ToolCall, ToolCtx,
+    ToolError, ToolSpec, Toolbox,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -107,11 +108,14 @@ impl std::error::Error for TurnError {}
 /// 后置：返回 `Ok` 表示 turn 已终止（`TurnState.end` 说明原因）。
 /// 返回错误时 turn 可能停在可恢复点；调用方可按原 turn 恢复。
 pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
-    let lease = deps
-        .store
-        .acquire(&ctx.session, &ctx.owner)
-        .await
-        .map_err(TurnError::Busy)?;
+    let lease =
+        deps.store
+            .acquire(&ctx.session, &ctx.owner)
+            .await
+            .map_err(|error| match error {
+                AcquireError::Held(owner) => TurnError::Busy(format!("held by {owner}")),
+                AcquireError::Store(message) => TurnError::Store(message),
+            })?;
 
     let heartbeat = LeaseHeartbeat::start(deps.store.clone(), lease.clone(), ctx.cancel.clone());
     let result = async {
@@ -129,15 +133,26 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
         run_loop(ctx, deps, &lease).await
     }
     .await;
-    let mut lease_lost = heartbeat.stop().await;
-    if !lease_lost && result.is_err() {
-        lease_lost = deps.store.renew(&lease).await.is_err();
+    let mut lease_failure = heartbeat.stop().await;
+    if lease_failure.is_none() && result.is_err() {
+        if let Ok(LeaseState::Lost) = deps.store.lease_state(&lease).await {
+            lease_failure = Some(LeaseFailure::Lost("lease is gone or taken over".to_owned()));
+        }
     }
     let released = deps.store.release(&lease).await;
 
-    // 续租或写入 fencing 失败说明会话可能已被接管。已完成的结果保留；未完成的结果按 busy 上报。
-    let result = if lease_lost && !matches!(result, Ok(())) {
-        Err(TurnError::Busy("session lease was lost".to_owned()))
+    // 租约丢失/被接管按 busy 上报；仅过期未接管或存储失败按 store 错误上报。已完成的结果保留。
+    let result = if let Some(failure) = lease_failure {
+        if matches!(result, Ok(())) {
+            result
+        } else {
+            match failure {
+                LeaseFailure::Lost(reason) => {
+                    Err(TurnError::Busy(format!("session lease was lost: {reason}")))
+                }
+                LeaseFailure::Store(message) => Err(TurnError::Store(message)),
+            }
+        }
     } else {
         result
     };
@@ -149,10 +164,16 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
     }
 }
 
-/// 后台续租。`stop` 返回是否在停止前丢失了租约。
+/// 后台续租失败分类。`Lost` 表示租约已被接管或丢失；`Store` 表示仅过期未接管或存储失败。
+enum LeaseFailure {
+    Lost(String),
+    Store(String),
+}
+
+/// 后台续租。`stop` 返回停止前最后一次续租失败的结果。
 struct LeaseHeartbeat {
     cancel: CancellationToken,
-    handle: tokio::task::JoinHandle<bool>,
+    handle: tokio::task::JoinHandle<Option<LeaseFailure>>,
 }
 
 impl LeaseHeartbeat {
@@ -163,21 +184,25 @@ impl LeaseHeartbeat {
         let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = token.cancelled() => return false,
+                    _ = token.cancelled() => return None,
                     _ = tokio::time::sleep(interval) => {}
                 }
-                if store.renew(&lease).await.is_err() {
+                if let Err(error) = store.renew(&lease).await {
                     turn_cancel.cancel();
-                    return true;
+                    let failure = match store.lease_state(&lease).await {
+                        Ok(LeaseState::Lost) => LeaseFailure::Lost(error),
+                        _ => LeaseFailure::Store(error),
+                    };
+                    return Some(failure);
                 }
             }
         });
         Self { cancel, handle }
     }
 
-    async fn stop(mut self) -> bool {
+    async fn stop(mut self) -> Option<LeaseFailure> {
         self.cancel.cancel();
-        (&mut self.handle).await.unwrap_or(false)
+        (&mut self.handle).await.unwrap_or(None)
     }
 }
 
@@ -738,7 +763,7 @@ async fn compact_turn(
         .saturating_sub(ctx.context.reserve_tokens)
         .saturating_sub(ctx.system_tokens);
     let char_budget = summary_char_budget(available);
-    let (summary, usage) = summarize(ctx, deps, previous, dropped, char_budget).await?;
+    let (summary, usage) = summarize(ctx, deps, state.step, previous, dropped, char_budget).await?;
     deps.store
         .compact(
             lease,

@@ -1,4 +1,4 @@
-//! 会话级维护与摘要生成。在 turn 边界执行，不属于上下文装配。
+//! 会话级维护与摘要生成。入口维护在 turn 边界执行；摘要生成同时服务 turn 内压缩。
 
 use crate::context::{
     estimate_messages, estimate_payload_bytes, estimate_tokens, summary_prompt, truncate_tokens,
@@ -60,7 +60,7 @@ pub(crate) async fn maintain_session(
         .saturating_sub(ctx.context.reserve_tokens)
         .saturating_sub(ctx.system_tokens);
     let char_budget = summary_char_budget(available);
-    let (summary, usage) = summarize(ctx, deps, previous, &dropped, char_budget).await?;
+    let (summary, usage) = summarize(ctx, deps, 0, previous, &dropped, char_budget).await?;
     let tokens_before = estimate_messages(&dropped);
     deps.store
         .save_session_summary(
@@ -80,6 +80,7 @@ pub(crate) async fn maintain_session(
 pub(crate) async fn summarize(
     ctx: &TurnCtx,
     deps: &Deps,
+    step: u32,
     previous: Option<&str>,
     dropped: &[Message],
     char_budget: usize,
@@ -93,7 +94,7 @@ pub(crate) async fn summarize(
     let messages = [request];
     let request = ModelRequest {
         turn_id: &ctx.turn,
-        step: 0,
+        step,
         purpose: ModelCallPurpose::Summary,
         system: SUMMARY_SYSTEM_PROMPT,
         thinking: Some("off"),
