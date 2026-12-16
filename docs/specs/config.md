@@ -4,6 +4,8 @@
 
 本规范约束 `config.toml` 的定位、加载、校验、错误、告警与隐私。它不覆盖模型协议、HTTP API 或工具扩展清单。它也不规定各 crate 在何时消费这些配置值。
 
+实现归属：`config.toml`、home、模板与 `agent-config` CLI 由 `agent-config` crate 持有，并通过 `Config::agent_config(workspace)` 产出纯数据 `agent_runtime::AgentConfig`。`agent-runtime` 不读取文件、环境变量或 home；SDK 调用方可以直接程序化构造 `AgentConfig`。
+
 ## 2. 文件与定位
 
 - 唯一用户文件是 `<home>/config.toml`。

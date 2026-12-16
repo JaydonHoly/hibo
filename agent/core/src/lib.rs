@@ -18,13 +18,14 @@ pub use context::{
 };
 pub use executor::{Executor, KeyedLock, Limits};
 pub use ports::{
-    resolve_path, AcquireError, Memory, Model, ModelCallPurpose, ModelError, ModelErrorKind,
-    ModelRequest, SkillCatalog, Store, Tool, ToolSpec, Toolbox,
+    resolve_path, AcquireError, Memory, Model, ModelCallPurpose, ModelDelta, ModelDeltaSink,
+    ModelError, ModelErrorKind, ModelRequest, SkillCatalog, Store, Tool, ToolSpec, Toolbox,
 };
-pub use turn::{run_turn, Deps, TurnCtx, TurnError};
+pub use turn::TurnError as TurnRunError;
+pub use turn::{run_turn, Deps, HookDecision, TurnCtx, TurnError, TurnHook};
 pub use types::{
-    ActiveSkill, Compaction, CompactionTrigger, ContentPart, ContextLimits, EndReason, ExecClass,
-    FinishKind, Lease, LeaseState, MemoryRecord, MemoryWrite, Message, ModelResponse, Observation,
-    Outcome, SessionTurn, SessionView, ThinkingBlock, ToolAccess, ToolCall, ToolCtx, ToolError,
-    ToolErrorCode, TurnState, Usage,
+    ActiveSkill, Compaction, CompactionTrigger, ContentPart, ContextLimits, Delivery, EndReason,
+    ExecClass, FinishKind, Lease, LeaseState, MemoryRecord, MemoryWrite, Message, ModelResponse,
+    Observation, Outcome, SessionTurn, SessionView, ThinkingBlock, ToolAccess, ToolCall, ToolCtx,
+    ToolError, ToolErrorCode, TurnEnd, TurnState, TurnStatus, Usage,
 };

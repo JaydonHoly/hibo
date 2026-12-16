@@ -1,3 +1,7 @@
 /target
 .hip/
 .archify/
+__pycache__/
+*.pyc
+sdk/java/build/
+sdk/python/*.egg-info/

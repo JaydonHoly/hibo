@@ -1,3 +1,5 @@
 mod jsonl;
 
-pub use jsonl::JsonlStore;
+pub use jsonl::{
+    ConsumedInput, InputMessage, JsonlStore, PublicEvent, SessionEventRecord,
+};

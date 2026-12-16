@@ -327,6 +327,14 @@ impl Accumulator {
         done(response, filtered)
     }
 
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn reasoning(&self) -> &str {
+        &self.reasoning
+    }
+
     fn build(&mut self) -> Result<(ModelResponse, bool), ModelError> {
         let mut collector = ToolCallCollector::new();
         for (_, call) in std::mem::take(&mut self.calls) {

@@ -2,8 +2,9 @@
 //! 写路径在写锁内校验调用方租约；租约不符时不写状态。每次追加后 sync_data。
 //! 事件是唯一事实来源；内存里不保存跨请求状态。
 use agent_core::{
-    AcquireError, ActiveSkill, Compaction, CompactionTrigger, ContentPart, EndReason, Lease,
-    LeaseState, Message, ModelResponse, Observation, Outcome, SessionView, Store, TurnState, Usage,
+    AcquireError, ActiveSkill, Compaction, CompactionTrigger, ContentPart, Delivery, EndReason,
+    FinishKind, Lease, LeaseState, Message, ModelResponse, Observation, Outcome, SessionView,
+    Store, ToolCall, TurnEnd, TurnState, Usage,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,15 @@ const MAX_LEASE_TTL: Duration = Duration::from_secs(3600);
 enum Event {
     User {
         session: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<ContentPart>,
+        #[serde(default)]
+        message_id: Option<String>,
+    },
+    /// 运行中通过 steer 并入当前 turn 的用户消息。
+    UserMessage {
+        message_id: String,
         text: String,
         #[serde(default)]
         attachments: Vec<ContentPart>,
@@ -49,6 +59,10 @@ enum Event {
         reason: EndReason,
         text: String,
     },
+    /// 完整终态标记，支持 Canceled / Failed。
+    Ended {
+        end: TurnEnd,
+    },
     /// 压缩事件。原始消息保留；模型视图改为摘要加保留 step。
     Compaction {
         step: u32,
@@ -73,6 +87,10 @@ enum SessionEvent {
         turn: String,
         reason: EndReason,
     },
+    TurnEndedV2 {
+        turn: String,
+        end: TurnEnd,
+    },
     Summary {
         text: String,
         covered_turns: Vec<String>,
@@ -86,6 +104,122 @@ enum SessionEvent {
     SkillDeactivated {
         name: String,
     },
+}
+
+/// 会话输入收件箱中的一条用户消息。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InputMessage {
+    pub message_id: String,
+    pub seq: u64,
+    pub session: String,
+    pub client_id: String,
+    pub delivery: Delivery,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<ContentPart>,
+    pub fingerprint: String,
+    pub created_at: u64,
+}
+
+/// 输入已被某个 Turn 消费的记录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumedInput {
+    pub message_id: String,
+    pub turn_id: String,
+    /// `initial` 或 `steer`。
+    pub kind: String,
+    #[serde(default)]
+    pub step: Option<u32>,
+}
+
+/// 会话级持久公共事件。用于语言中立协议回放与订阅。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PublicEvent {
+    MessageAccepted {
+        message_id: String,
+        client_id: String,
+        delivery: Delivery,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<ContentPart>,
+    },
+    InputConsumed {
+        message_id: String,
+        turn_id: String,
+        kind: String,
+        #[serde(default)]
+        step: Option<u32>,
+    },
+    TurnStarted {
+        turn_id: String,
+        #[serde(default)]
+        trigger_message_id: Option<String>,
+    },
+    ModelCommitted {
+        turn_id: String,
+        step: u32,
+        finish: FinishKind,
+        #[serde(default)]
+        usage: Option<Usage>,
+        text: String,
+        #[serde(default)]
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolCall {
+        turn_id: String,
+        step: u32,
+        call_id: String,
+        name: String,
+        args: serde_json::Value,
+    },
+    ToolResult {
+        turn_id: String,
+        step: u32,
+        call_id: String,
+        ok: bool,
+        #[serde(default)]
+        code: Option<String>,
+        preview: String,
+    },
+    TurnCompacted {
+        turn_id: String,
+        step: u32,
+        kept_from_step: u32,
+    },
+    TurnBlocked {
+        turn_id: String,
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    TurnEnded {
+        turn_id: String,
+        end: TurnEnd,
+    },
+}
+
+impl PublicEvent {
+    pub fn turn_id(&self) -> Option<&str> {
+        match self {
+            Self::MessageAccepted { .. } => None,
+            Self::InputConsumed { turn_id, .. }
+            | Self::TurnStarted { turn_id, .. }
+            | Self::ModelCommitted { turn_id, .. }
+            | Self::ToolCall { turn_id, .. }
+            | Self::ToolResult { turn_id, .. }
+            | Self::TurnCompacted { turn_id, .. }
+            | Self::TurnBlocked { turn_id, .. }
+            | Self::TurnEnded { turn_id, .. } => Some(turn_id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionEventRecord {
+    pub seq: u64,
+    pub ts: u64,
+    pub event: PublicEvent,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +251,8 @@ struct TurnData {
     done: Vec<Observation>,
     final_text: Option<String>,
     end: Option<EndReason>,
+    turn_end: Option<TurnEnd>,
+    user_message_ids: Vec<String>,
 }
 
 impl TurnData {
@@ -126,9 +262,30 @@ impl TurnData {
                 session,
                 text,
                 attachments,
+                message_id,
             } => {
                 self.session = session;
+                if let Some(message_id) = message_id {
+                    self.user_message_ids.push(message_id);
+                }
                 self.messages.push(Message::User { text, attachments });
+            }
+            Event::UserMessage {
+                message_id,
+                text,
+                attachments,
+            } => {
+                if !self.user_message_ids.iter().any(|id| id == &message_id) {
+                    self.user_message_ids.push(message_id);
+                }
+                self.messages.push(Message::User { text, attachments });
+            }
+            Event::Ended { end } => {
+                if self.turn_end.is_none() {
+                    self.final_text = Some(end.text().to_owned());
+                    self.end = end.reason();
+                    self.turn_end = Some(end);
+                }
             }
             Event::Frozen { step, response } => {
                 if self.frozen.is_none() && self.step == step {
@@ -183,8 +340,9 @@ impl TurnData {
             }
             Event::End { reason, text } => {
                 if self.end.is_none() {
+                    self.final_text = Some(text.clone());
                     self.end = Some(reason);
-                    self.final_text = Some(text);
+                    self.turn_end.get_or_insert(TurnEnd::Completed { reason, text });
                 }
             }
             Event::Compaction {
@@ -221,7 +379,7 @@ impl SessionData {
     fn apply(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::TurnStarted { .. } => {}
-            SessionEvent::TurnEnded { turn, .. } => {
+            SessionEvent::TurnEnded { turn, .. } | SessionEvent::TurnEndedV2 { turn, .. } => {
                 if !self.ended.iter().any(|ended| ended == &turn) {
                     self.ended.push(turn);
                 }
@@ -263,6 +421,9 @@ impl JsonlStore {
         let root = root.into();
         fs::create_dir_all(root.join("turns"))?;
         fs::create_dir_all(root.join("leases"))?;
+        fs::create_dir_all(root.join("inbox"))?;
+        fs::create_dir_all(root.join("events"))?;
+        fs::create_dir_all(root.join("sessions"))?;
         Ok(Self {
             root,
             write: Mutex::new(()),
@@ -305,6 +466,7 @@ impl JsonlStore {
                 session: session.to_owned(),
                 text: user.to_owned(),
                 attachments: attachments.to_vec(),
+                message_id: None,
             },
         )?;
         self.append_session_event_locked(
@@ -313,6 +475,47 @@ impl JsonlStore {
                 turn: turn.to_owned(),
             },
         )?;
+        Ok(())
+    }
+
+    /// 从收件箱消息创建 turn。重复调用同一 turn id 时保持首次写入。
+    pub fn create_turn_from_message(&self, turn: &str, message: &InputMessage) -> Result<(), String> {
+        ensure_id(turn)?;
+        ensure_id(&message.session)?;
+        let _guard = self.write.lock().unwrap();
+        let path = self.turn_path(turn);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() > 0 => return Ok(()),
+            Ok(_) => {
+                fs::remove_file(&path).map_err(|error| error.to_string())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        self.create_turn_locked(
+            turn,
+            &Event::User {
+                session: message.session.clone(),
+                text: message.text.clone(),
+                attachments: message.attachments.clone(),
+                message_id: Some(message.message_id.clone()),
+            },
+        )?;
+        let events = self.session_log_events(&message.session)?;
+        let has_started = events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::TurnStarted { turn: started } if started == turn
+            )
+        });
+        if !has_started {
+            self.append_session_event_locked(
+                &message.session,
+                &SessionEvent::TurnStarted {
+                    turn: turn.to_owned(),
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -365,7 +568,7 @@ impl JsonlStore {
         file.sync_data().map_err(|error| error.to_string())
     }
 
-    fn session_events(&self, session: &str) -> Result<Vec<SessionEvent>, String> {
+    fn session_log_events(&self, session: &str) -> Result<Vec<SessionEvent>, String> {
         ensure_id(session)?;
         let text = match fs::read_to_string(self.session_path(session)) {
             Ok(text) => text,
@@ -382,7 +585,7 @@ impl JsonlStore {
 
     fn fold_session(&self, session: &str) -> Result<SessionData, String> {
         let mut data = SessionData::default();
-        for event in self.session_events(session)? {
+        for event in self.session_log_events(session)? {
             data.apply(event);
         }
         Ok(data)
@@ -499,6 +702,376 @@ impl JsonlStore {
             error.to_string()
         })
     }
+    fn lock_named(&self, dir: &str, session: &str) -> Result<File, String> {
+        ensure_id(session)?;
+        let root = self.root.join(dir);
+        fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let path = root.join(format!("{session}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        file.lock().map_err(|error| error.to_string())?;
+        Ok(file)
+    }
+
+    fn inbox_path(&self, session: &str) -> PathBuf {
+        self.root.join("inbox").join(format!("{session}.jsonl"))
+    }
+
+    fn consumed_path(&self, session: &str) -> PathBuf {
+        self.root.join("inbox").join(format!("{session}.consumed.jsonl"))
+    }
+
+    fn events_path(&self, session: &str) -> PathBuf {
+        self.root.join("events").join(format!("{session}.jsonl"))
+    }
+
+    /// 追加一条用户消息到会话收件箱。同一 (session, client_id) 幂等。
+    pub fn submit_input(
+        &self,
+        session: &str,
+        client_id: &str,
+        delivery: Delivery,
+        text: &str,
+        attachments: &[ContentPart],
+    ) -> Result<(InputMessage, bool), String> {
+        ensure_id(session)?;
+        if client_id.trim().is_empty() || client_id.len() > 256 {
+            return Err("invalid client_id".to_owned());
+        }
+        let fingerprint = input_fingerprint(session, text, attachments);
+        let _lock = self.lock_named("inbox", session)?;
+        let existing = self.inbox_messages(session)?;
+        if let Some(found) = existing.iter().find(|message| message.client_id == client_id) {
+            if found.fingerprint != fingerprint {
+                return Err("idempotency_conflict: client_id reused with different input".to_owned());
+            }
+            return Ok((found.clone(), false));
+        }
+        let seq = existing.iter().map(|message| message.seq).max().unwrap_or(0) + 1;
+        let message = InputMessage {
+            message_id: format!("m_{}", stable_hash_hex(&format!("{session}\0{client_id}"))),
+            seq,
+            session: session.to_owned(),
+            client_id: client_id.to_owned(),
+            delivery,
+            text: text.to_owned(),
+            attachments: attachments.to_vec(),
+            fingerprint,
+            created_at: now_ms(),
+        };
+        let line = serde_json::to_string(&message).map_err(|error| error.to_string())?;
+        let path = self.inbox_path(session);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        writeln!(file, "{line}").map_err(|error| error.to_string())?;
+        file.sync_data().map_err(|error| error.to_string())?;
+        Ok((message, true))
+    }
+
+    fn inbox_messages(&self, session: &str) -> Result<Vec<InputMessage>, String> {
+        ensure_id(session)?;
+        let text = match fs::read_to_string(self.inbox_path(session)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.to_string()),
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).map_err(|error| format!("bad inbox event: {error}"))
+            })
+            .collect()
+    }
+
+    pub fn consumed_inputs(&self, session: &str) -> Result<Vec<ConsumedInput>, String> {
+        ensure_id(session)?;
+        let text = match fs::read_to_string(self.consumed_path(session)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.to_string()),
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).map_err(|error| format!("bad consumed event: {error}"))
+            })
+            .collect()
+    }
+
+    pub fn pending_inputs(&self, session: &str) -> Result<Vec<InputMessage>, String> {
+        let consumed: HashSet<String> = self
+            .consumed_inputs(session)?
+            .into_iter()
+            .map(|entry| entry.message_id)
+            .collect();
+        Ok(self
+            .inbox_messages(session)?
+            .into_iter()
+            .filter(|message| !consumed.contains(&message.message_id))
+            .collect())
+    }
+
+    /// 记录输入被 turn 消费。需要调用方持有合法租约。幂等。
+    pub fn consume_input(
+        &self,
+        lease: &Lease,
+        session: &str,
+        entry: &ConsumedInput,
+    ) -> Result<bool, String> {
+        let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
+        self.ensure_lease(lease, session)?;
+        let _lock = self.lock_named("inbox", session)?;
+        let existing = self.consumed_inputs(session)?;
+        if existing
+            .iter()
+            .any(|item| item.message_id == entry.message_id)
+        {
+            return Ok(false);
+        }
+        let line = serde_json::to_string(entry).map_err(|error| error.to_string())?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.consumed_path(session))
+            .map_err(|error| error.to_string())?;
+        writeln!(file, "{line}").map_err(|error| error.to_string())?;
+        file.sync_data().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// 追加一条会话公共持久事件，分配单调递增 seq。
+    pub fn append_public_event(
+        &self,
+        session: &str,
+        event: PublicEvent,
+    ) -> Result<SessionEventRecord, String> {
+        let _guard = self.write.lock().unwrap();
+        let _lock = self.lock_named("events", session)?;
+        let events = self.read_public_events(session)?;
+        let seq = events.last().map(|record| record.seq).unwrap_or(0) + 1;
+        let record = SessionEventRecord {
+            seq,
+            ts: now_ms(),
+            event,
+        };
+        let line = serde_json::to_string(&record).map_err(|error| error.to_string())?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.events_path(session))
+            .map_err(|error| error.to_string())?;
+        writeln!(file, "{line}").map_err(|error| error.to_string())?;
+        file.sync_data().map_err(|error| error.to_string())?;
+        Ok(record)
+    }
+
+    fn read_public_events(&self, session: &str) -> Result<Vec<SessionEventRecord>, String> {
+        let text = match fs::read_to_string(self.events_path(session)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.to_string()),
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).map_err(|error| format!("bad public event: {error}"))
+            })
+            .collect()
+    }
+
+    pub fn session_events(
+        &self,
+        session: &str,
+        after_seq: u64,
+    ) -> Result<Vec<SessionEventRecord>, String> {
+        ensure_id(session)?;
+        let _lock = self.lock_named("events", session)?;
+        Ok(self
+            .read_public_events(session)?
+            .into_iter()
+            .filter(|record| record.seq > after_seq)
+            .collect())
+    }
+
+    /// 会话日志记录过的 turn id，按创建顺序。
+    pub fn session_turns(&self, session: &str) -> Result<Vec<String>, String> {
+        let mut turns = Vec::new();
+        for event in self.session_log_events(session)? {
+            if let SessionEvent::TurnStarted { turn } = event {
+                if !turns.iter().any(|existing| existing == &turn) {
+                    turns.push(turn);
+                }
+            }
+        }
+        Ok(turns)
+    }
+
+    pub fn turn_exists(&self, turn: &str) -> bool {
+        self.fold(turn).is_ok()
+    }
+
+    /// 写完整终态。已终止时幂等返回 Ok(false)。
+    pub fn finish_turn(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        end: &TurnEnd,
+    ) -> Result<bool, String> {
+        let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
+        let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
+        if data.turn_end.is_some() || data.end.is_some() {
+            return Ok(false);
+        }
+        self.append_session_event_locked(
+            &data.session,
+            &SessionEvent::TurnEndedV2 {
+                turn: turn.to_owned(),
+                end: end.clone(),
+            },
+        )?;
+        self.write_event_locked(turn, &Event::Ended { end: end.clone() })?;
+        Ok(true)
+    }
+
+    /// 运行中把一条用户消息并入当前 turn。幂等；返回是否写入。
+    pub fn inject_user(
+        &self,
+        lease: &Lease,
+        turn: &str,
+        step: u32,
+        message_id: &str,
+        text: &str,
+        attachments: &[ContentPart],
+    ) -> Result<bool, String> {
+        let _guard = self.write.lock().unwrap();
+        let _lease_lock = self.lock_lease(&lease.session)?;
+        let data = self.fold(turn)?;
+        self.ensure_lease(lease, &data.session)?;
+        if data.turn_end.is_some() || data.end.is_some() {
+            return Err("turn already ended".to_owned());
+        }
+        if data.step != step {
+            return Err(format!("step mismatch: expected {}, got {step}", data.step));
+        }
+        if data.frozen.is_some() {
+            return Err("cannot inject while a model response is frozen".to_owned());
+        }
+        if data.user_message_ids.iter().any(|id| id == message_id) {
+            return Ok(false);
+        }
+        self.write_event_locked(
+            turn,
+            &Event::UserMessage {
+                message_id: message_id.to_owned(),
+                text: text.to_owned(),
+                attachments: attachments.to_vec(),
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// 列出有未终止 turn 或待消费输入的会话。
+    pub fn recoverable_sessions(&self) -> Result<Vec<String>, String> {
+        let mut sessions = HashSet::new();
+        let inbox_dir = self.root.join("inbox");
+        if let Ok(entries) = fs::read_dir(&inbox_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".jsonl") || name.ends_with(".consumed.jsonl") {
+                    continue;
+                }
+                let session = name.trim_end_matches(".jsonl").to_owned();
+                if !self.pending_inputs(&session).unwrap_or_default().is_empty() {
+                    sessions.insert(session);
+                }
+            }
+        }
+        let turns_dir = self.root.join("turns");
+        if let Ok(entries) = fs::read_dir(&turns_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(turn) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                if let Ok(state) = self.fold(turn) {
+                    if !state.turn_end.is_some() && state.end.is_none() {
+                        sessions.insert(state.session);
+                    }
+                }
+            }
+        }
+        let mut sessions: Vec<String> = sessions.into_iter().collect();
+        sessions.sort();
+        Ok(sessions)
+    }
+
+    /// 清理一个会话的全部 SDK 执行数据。
+    pub fn purge_session_data(&self, session: &str) -> Result<(), String> {
+        ensure_id(session)?;
+        let _lock = self.lock_named("inbox", session)?;
+        let _elock = self.lock_named("events", session)?;
+        let turns_dir = self.root.join("turns");
+        if let Ok(entries) = fs::read_dir(&turns_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(turn) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                if let Ok(data) = self.fold(turn) {
+                    if data.session == session {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        for path in [
+            self.session_path(session),
+            self.inbox_path(session),
+            self.consumed_path(session),
+            self.events_path(session),
+            self.lease_path(session),
+        ] {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(self.root.join("leases").join(format!("{session}.lock")));
+        Ok(())
+    }
+}
+
+fn input_fingerprint(session: &str, text: &str, attachments: &[ContentPart]) -> String {
+    let attachments = serde_json::to_string(attachments).unwrap_or_default();
+    stable_hash_hex(&format!("{session}\0{text}\0{attachments}"))
+}
+
+fn stable_hash_hex(text: &str) -> String {
+    let mut first: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut second: u64 = 0x8422_2325_cbf2_9ce4;
+    for (index, byte) in text.bytes().enumerate() {
+        first ^= u64::from(byte);
+        first = first.wrapping_mul(0x100_0000_01b3);
+        second ^= u64::from(byte).wrapping_add(index as u64);
+        second = second.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{first:016x}{second:016x}")
 }
 
 fn new_lease_token() -> String {
@@ -614,6 +1187,8 @@ impl Store for JsonlStore {
             done: data.done,
             final_text: data.final_text,
             end: data.end,
+            turn_end: data.turn_end,
+            user_message_ids: data.user_message_ids,
         })
     }
 
@@ -801,8 +1376,13 @@ impl Store for JsonlStore {
             .filter(|turn| !covered.contains(turn.as_str()))
         {
             let state = self.load(turn).await?;
-            if state.end.is_none() {
+            if !state.is_terminal() {
                 continue;
+            }
+            if let Some(end) = &state.turn_end {
+                if !matches!(end, TurnEnd::Completed { .. }) {
+                    continue;
+                }
             }
             turns.push(agent_core::SessionTurn {
                 turn: turn.clone(),

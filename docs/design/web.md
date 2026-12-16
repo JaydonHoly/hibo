@@ -4,6 +4,8 @@
 
 前端采用浏览器应用，由 Node BFF 提供页面与代理。Rust 提供 agent 服务。不使用 GPUI，不嵌入 WebView。
 
+当前实现已提供语言中立的本地 Agent Host（`agent-host`，`agent-api`）与 TS/JS、Python、Java 薄客户端。本文档中的 BFF 后续可以直接消费 TS SDK，不需要另写一套代理和 SSE 转发逻辑。协议合同以 [API.md](../specs/API.md) 为准。
+
 | 决策 | 取值 |
 | --- | --- |
 | 后端 | Rust，`agent-api`（axum） |

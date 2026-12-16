@@ -88,7 +88,8 @@ pub enum ContentPart {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
     User {
         text: String,
@@ -194,6 +195,62 @@ pub enum EndReason {
     ContextExhausted,
 }
 
+/// 会话输入投递语义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Steer,
+    Interrupt,
+    NextTurn,
+}
+
+/// Turn 的持久终态。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnEnd {
+    Completed { reason: EndReason, text: String },
+    Canceled { text: String },
+    Failed {
+        code: String,
+        message: String,
+        text: String,
+    },
+}
+
+impl TurnEnd {
+    pub fn status(&self) -> TurnStatus {
+        match self {
+            Self::Completed { .. } => TurnStatus::Completed,
+            Self::Canceled { .. } => TurnStatus::Canceled,
+            Self::Failed { .. } => TurnStatus::Failed,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Completed { text, .. }
+            | Self::Canceled { text }
+            | Self::Failed { text, .. } => text,
+        }
+    }
+
+    pub fn reason(&self) -> Option<EndReason> {
+        match self {
+            Self::Completed { reason, .. } => Some(*reason),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Running,
+    Completed,
+    Canceled,
+    Failed,
+}
+
 /// 最近一次上下文压缩。原始消息仍保留在事件日志里。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Compaction {
@@ -228,15 +285,16 @@ pub struct TurnState {
     pub final_text: Option<String>,
     /// 终止原因。`None` 表示 turn 未终止。终止时 `final_text` 一定已写入。
     pub end: Option<EndReason>,
+    /// 完整终态，包含 Canceled 与 Failed。
+    pub turn_end: Option<TurnEnd>,
+    /// 已并入本 turn 的用户消息 id，用于输入幂等与消费去重。
+    pub user_message_ids: Vec<String>,
 }
 
 impl TurnState {
-    /// 模型可见的消息视图：当前用户消息、压缩摘要、保留 step 的原始消息。
+    /// 模型可见的消息视图：最近一条用户输入、压缩摘要、保留 step 的原始消息。
     pub fn view_messages(&self) -> Vec<Message> {
         let Some(compaction) = &self.compaction else {
-            return self.messages.clone();
-        };
-        let Some(user) = self.messages.first() else {
             return self.messages.clone();
         };
         let boundary = self
@@ -245,11 +303,42 @@ impl TurnState {
             .copied()
             .unwrap_or(self.messages.len())
             .min(self.messages.len());
+        let pinned = self.messages[..boundary]
+            .iter()
+            .rev()
+            .find(|message| matches!(message, Message::User { .. }))
+            .or_else(|| self.messages.first());
+        let Some(user) = pinned else {
+            return self.messages.clone();
+        };
         let mut view = Vec::with_capacity(self.messages.len() - boundary + 2);
         view.push(user.clone());
         view.push(Message::Context(compaction.summary.clone()));
         view.extend_from_slice(&self.messages[boundary..]);
         view
+    }
+
+    pub fn status(&self) -> TurnStatus {
+        self.turn_end
+            .as_ref()
+            .map(TurnEnd::status)
+            .unwrap_or(TurnStatus::Running)
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.turn_end.is_some() || self.end.is_some()
+    }
+
+    /// 最近一条用户消息文本，用于记忆检索。
+    pub fn latest_user_text(&self) -> String {
+        self.messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 }
 

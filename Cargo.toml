@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "agent/api",
+    "agent/config",
     "agent/core",
     "agent/log",
     "agent/media",
@@ -18,6 +20,8 @@ edition = "2021"
 rust-version = "1.95"
 
 [workspace.dependencies]
+agent-api = { path = "agent/api" }
+agent-config = { path = "agent/config" }
 agent-core = { path = "agent/core" }
 agent-log = { path = "agent/log" }
 agent-media = { path = "agent/media" }

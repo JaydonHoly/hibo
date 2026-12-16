@@ -7,7 +7,10 @@ pub(crate) async fn invoke_model(
     request: ModelRequest<'_>,
     estimated_input_tokens: u64,
 ) -> Result<ModelResponse, ModelError> {
-    let response = deps.model.complete(request).await?;
+    let response = match &deps.delta {
+        Some(sink) => deps.model.complete_stream(request, sink.as_ref()).await?,
+        None => deps.model.complete(request).await?,
+    };
     if let Some(usage) = response.usage {
         deps.meter
             .record(estimated_input_tokens.max(1), usage.input_tokens);

@@ -17,7 +17,8 @@ pub use settings::{
 };
 
 use agent_core::{
-    Model, ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest, ModelResponse,
+    Model, ModelCallPurpose, ModelDeltaSink, ModelError, ModelErrorKind, ModelRequest,
+    ModelResponse,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
@@ -122,12 +123,25 @@ struct PendingRetry {
 #[async_trait]
 impl Model for Client {
     async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
-        self.complete_inner(request).await
+        self.complete_inner(request, None).await
+    }
+
+    async fn complete_stream(
+        &self,
+        request: ModelRequest<'_>,
+        sink: &dyn ModelDeltaSink,
+    ) -> Result<ModelResponse, ModelError> {
+        let sink = (request.purpose == ModelCallPurpose::Step).then_some(sink);
+        self.complete_inner(request, sink).await
     }
 }
 
 impl Client {
-    async fn complete_inner(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
+    async fn complete_inner(
+        &self,
+        request: ModelRequest<'_>,
+        sink: Option<&dyn ModelDeltaSink>,
+    ) -> Result<ModelResponse, ModelError> {
         let meta = CallMeta {
             turn_id: request.turn_id,
             step: request.step,
@@ -190,6 +204,9 @@ impl Client {
                 );
             }
             attempt += 1;
+            if let Some(sink) = sink {
+                sink.attempt_started(request.turn_id, request.step, attempt);
+            }
             tracing::debug!(
                 event = "model.request",
                 turn_id = %meta.turn_id,
@@ -199,7 +216,18 @@ impl Client {
                 model = %self.settings.model,
                 attempt
             );
-            match self.attempt(&prepared, request.cancel, deadline).await {
+            match self
+                .attempt(
+                    &prepared,
+                    request.cancel,
+                    deadline,
+                    sink,
+                    request.turn_id,
+                    request.step,
+                    attempt,
+                )
+                .await
+            {
                 Ok(response) => {
                     tracing::debug!(
                         event = "model.done",
@@ -261,6 +289,10 @@ impl Client {
         prepared: &PreparedRequest,
         cancel: &CancellationToken,
         deadline: Instant,
+        sink: Option<&dyn ModelDeltaSink>,
+        turn_id: &str,
+        step: u32,
+        attempt: u32,
     ) -> Result<ModelResponse, Failure> {
         let request = prepared.request(&self.http).map_err(Failure::plain)?;
 
@@ -316,6 +348,8 @@ impl Client {
         let mut stream = response.bytes_stream();
         let mut parser = SseParser::new();
         let mut wire = prepared.wire();
+        let mut emitted_text = 0usize;
+        let mut emitted_reasoning = 0usize;
         loop {
             let remaining = self.remaining(deadline)?;
             let wait = self.timeout.min(remaining);
@@ -334,7 +368,14 @@ impl Client {
                 },
             };
             for event in parser.push(&chunk).map_err(Failure::plain)? {
-                if let Progress::Done(response) = wire.push(&event).map_err(Failure::plain)? {
+                let progress = wire.push(&event).map_err(Failure::plain)?;
+                if let Some(sink) = sink {
+                    let delta = wire.take_delta(&mut emitted_text, &mut emitted_reasoning);
+                    if delta.text.is_some() || delta.reasoning.is_some() {
+                        sink.delta(turn_id, step, attempt, delta);
+                    }
+                }
+                if let Progress::Done(response) = progress {
                     return Ok(response);
                 }
             }

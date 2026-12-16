@@ -127,6 +127,20 @@ pub struct ModelRequest<'a> {
     pub cancel: &'a CancellationToken,
 }
 
+/// 模型流式增量。只用于实时进度，不进入持久状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelDelta {
+    pub text: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+/// 模型增量接收方。实现必须非阻塞；失败或缓慢不得影响模型调用。
+pub trait ModelDeltaSink: Send + Sync {
+    /// 新的尝试开始，之前的未完成片段失效。
+    fn attempt_started(&self, turn_id: &str, step: u32, attempt: u32);
+    fn delta(&self, turn_id: &str, step: u32, attempt: u32, delta: ModelDelta);
+}
+
 /// 模型端口。实现方负责供应商协议、流式累积、重试、取消与 usage 提取。
 ///
 /// 实现方必须返回符合 `ModelResponse` 合同的值：
@@ -136,6 +150,16 @@ pub struct ModelRequest<'a> {
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError>;
+
+    /// 流式调用。默认退化为一次性 `complete`，不产生增量。
+    async fn complete_stream(
+        &self,
+        request: ModelRequest<'_>,
+        sink: &dyn ModelDeltaSink,
+    ) -> Result<ModelResponse, ModelError> {
+        let _ = sink;
+        self.complete(request).await
+    }
 }
 
 /// 获取会话租约失败的原因。
@@ -326,6 +350,11 @@ pub trait Toolbox: Send + Sync {
     /// 只接受模型可见的调用。模型不可见的工具按未知工具拒绝。
     /// `ToolCall.invalid` 为 `Some` 时调用方应先写错误观察。
     async fn run(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError>;
+
+    /// 非模型调用入口。默认退化为模型调用入口；支持 Hidden 的实现应覆盖。
+    async fn invoke(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError> {
+        self.run(ctx, call).await
+    }
 }
 
 /// 默认目录解析：相对路径按 `workspace` 拼接，绝对路径原样返回。

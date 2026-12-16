@@ -3,6 +3,40 @@
 version = 4
 
 [[package]]
+name = "agent-api"
+version = "0.1.0"
+dependencies = [
+ "agent-config",
+ "agent-core",
+ "agent-log",
+ "agent-runtime",
+ "agent-store",
+ "chrono",
+ "getrandom",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "agent-config"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "agent-log",
+ "agent-model",
+ "agent-runtime",
+ "agent-tools",
+ "dirs",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "agent-core"
 version = "0.1.0"
 dependencies = [
@@ -63,7 +97,6 @@ name = "agent-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-core",
- "agent-log",
  "agent-media",
  "agent-memory",
  "agent-model",
@@ -71,13 +104,10 @@ dependencies = [
  "agent-store",
  "agent-tools",
  "async-trait",
- "dirs",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
- "toml",
- "tracing",
 ]
 
 [[package]]

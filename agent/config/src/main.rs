@@ -2,7 +2,7 @@
 //!
 //! 配置错误总是写到 stderr。日志不可用或过滤关闭时，错误仍然可见。
 
-use agent_runtime::config::{
+use agent_config::{
     prepare_home, resolve_home, Config, ConfigError, Home, Loaded, CONFIG_FILE,
 };
 use std::path::PathBuf;

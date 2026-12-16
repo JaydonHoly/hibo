@@ -1,0 +1,26 @@
+[package]
+name = "agent-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "配置解析、校验、home 解析与 agent-config 命令行"
+
+[[bin]]
+name = "agent-config"
+path = "src/main.rs"
+
+[dependencies]
+agent-core.workspace = true
+agent-log.workspace = true
+agent-model.workspace = true
+agent-runtime.workspace = true
+agent-tools.workspace = true
+dirs = "6"
+serde.workspace = true
+toml = "0.8"
+tracing.workspace = true
+
+[dev-dependencies]
+agent-core.workspace = true
+agent-model.workspace = true
+tokio.workspace = true

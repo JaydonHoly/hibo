@@ -717,6 +717,43 @@ impl Config {
         roots
     }
 
+    /// 按配置组装标准工具箱（不含记忆/Skill 工具）。用于配置校验与 CLI 辅助。
+    pub fn build_tools(config: &Config) -> std::io::Result<agent_tools::StandardTools> {
+        agent_tools::standard_with_tools(
+            &config.data_root(),
+            agent_tools::JobLimits::default(),
+            Vec::new(),
+            &config.tools,
+        )
+    }
+
+    /// 转成 SDK 使用的纯数据配置。文件、home 和 CLI 相关状态不进入 SDK。
+    pub fn agent_config(&self, workspace: &Path) -> agent_runtime::AgentConfig {
+        let entry = self.model();
+        agent_runtime::AgentConfig {
+            data_root: self.data_root(),
+            workspace: workspace.to_path_buf(),
+            model: agent_runtime::ModelConfig {
+                settings: entry.client_settings(),
+                context_window: entry.context_window,
+                input: entry.input.clone(),
+            },
+            limits: self.limits(),
+            call_timeout: self.call_timeout(),
+            batch_budget: self.batch_budget(),
+            max_steps: self.max_steps(),
+            context: self.context_limits(),
+            system_prompt: self.system_prompt_or_default().to_owned(),
+            tools: self.tools.clone(),
+            skills: Some(agent_runtime::SkillsAgentConfig {
+                roots: self.skill_roots(workspace),
+                disabled: self.skills.disabled.clone(),
+                max_active: self.skills.max_active,
+            }),
+            enable_memory: true,
+        }
+    }
+
     /// 与配置内容相关、与运行环境无关的告警。
     pub fn warnings(&self) -> Vec<Warning> {
         let mut warnings = Vec::new();

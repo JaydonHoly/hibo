@@ -140,6 +140,36 @@ impl Wire {
             State::Anthropic(accumulator) => accumulator.finish(),
         }
     }
+
+    /// 取自上次调用以来新增的文本/推理片段。
+    pub(crate) fn take_delta(
+        &self,
+        emitted_text: &mut usize,
+        emitted_reasoning: &mut usize,
+    ) -> agent_core::ModelDelta {
+        let (text_now, reasoning_now) = match &self.state {
+            State::OpenAi(accumulator) => (
+                accumulator.text().to_owned(),
+                accumulator.reasoning().to_owned(),
+            ),
+            State::Anthropic(accumulator) => (accumulator.text(), accumulator.thinking()),
+        };
+        let text = slice_from(&text_now, emitted_text);
+        let reasoning = slice_from(&reasoning_now, emitted_reasoning);
+        agent_core::ModelDelta {
+            text: (!text.is_empty()).then_some(text),
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+        }
+    }
+}
+
+fn slice_from(text: &str, emitted: &mut usize) -> String {
+    let start = (*emitted).min(text.len());
+    let start = (start..=text.len())
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(text.len());
+    *emitted = text.len();
+    text[start..].to_owned()
 }
 
 pub(crate) fn protocol_error(message: impl Into<String>) -> ModelError {

@@ -4,121 +4,110 @@
 
 ## 1. 范围
 
-本仓库实现 agent 运行时与本地 Web 前端。Rust 提供 agent 服务，Node BFF 提供页面与代理，浏览器负责渲染。
+本仓库实现 Rust agent 引擎、语言中立的本地 Agent Host，以及 TS/JS、Python、Java 薄客户端。
 
-已实现：领域内核、JSONL 存储（turn 与会话日志）、工具执行（文件、搜索、前台与后台 shell）、组合根、配置、诊断日志、模型客户端、上下文预算与压缩、长期记忆、Skill 目录、附件接入。
+已实现：
 
-预留：扩展 supervisor、HTTP/SSE 服务、Web 前端、多 worker 调度与跨 worker job supervisor。
+- 领域内核、JSONL 存储（Turn、会话执行上下文、输入收件箱、租约、公共事件）
+- 多轮会话、输入收件箱、`Steer` / `Interrupt` / `NextTurn` 插话
+- Turn 三态终态、可恢复阻塞、取消与打断
+- 工具执行（文件、搜索、前台与后台 shell）、附件、长期记忆、Skill
+- 模型客户端、上下文预算与压缩、流式增量、重试、错误分类
+- 高层 `Agent` SDK、纯数据 `AgentConfig`、独立 `agent-config` 配置/CLI crate
+- 本地 HTTP/SSE Agent Host（`agent-host`）、Bearer token、单实例锁与发现文件
+- TS/JS、Python、Java 薄客户端与跨语言一致性测试
 
 ## 2. 分层
 
 | crate / 目录 | 职责 | 允许依赖 | 现状 |
 | --- | --- | --- | --- |
-| `agent-core` | 类型、端口、批量执行器、Turn 循环、上下文预算与压缩规划 | 无包内依赖 | 已实现 |
+| `agent-core` | 类型、端口、批量执行器、Turn 循环、上下文预算与压缩规划、事件与终态类型 | 无包内依赖 | 已实现 |
 | `agent-log` | 诊断日志：stderr + 按天轮转的 JSON 文件 | 无 | 已实现 |
-| `agent-store` | Turn 事件日志、会话日志、压缩与摘要事件、租约、回放 | `agent-core` | 已实现 |
-| `agent-tools` | 工具集、进程采集、artifact、后台 job manager | `agent-core` | 已实现 |
+| `agent-store` | Turn 事件日志、会话执行上下文日志、输入收件箱、公共事件日志、幂等、租约、回放 | `agent-core` | 已实现 |
+| `agent-tools` | 工具注册表与执行、进程采集、artifact、后台 job manager | `agent-core` | 已实现 |
 | `agent-media` | 附件接入、原件 artifact、按模型能力生成规范化表示 | `agent-core` | 已实现 |
-| `agent-memory` | 长期记忆、关键词检索、TTL 与冲突取代、记忆工具 | `agent-core` | 已实现 |
+| `agent-memory` | 长期记忆、关键词检索、TTL、冲突取代、记忆工具 | `agent-core` | 已实现 |
 | `agent-skills` | Skill 目录扫描、正文快照、加载与卸载工具 | `agent-core` | 已实现 |
-| `agent-runtime` | 组合根：解析配置、组装端口，驱动 Turn | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-media`、`agent-memory`、`agent-skills`、`agent-log` | 已实现 |
-| `agent-model` | 端点客户端配置、协议映射、SSE、重试、错误脱敏与分类、结束原因归一化、结构化诊断事件 | `agent-core` | 已实现 |
+| `agent-model` | 端点客户端配置、协议映射、SSE、重试、错误脱敏与分类、流式增量 | `agent-core` | 已实现 |
+| `agent-runtime` | Rust SDK 门面：`Agent`、`AgentConfig`、收件箱消费、插话钩子、终态、事件观察 | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-media`、`agent-memory`、`agent-skills` | 已实现 |
+| `agent-config` | TOML schema、home 解析、模板与权限、`Config::agent_config()`、`agent-config` 二进制 | `agent-core`、`agent-model`、`agent-runtime`、`agent-tools`、`agent-log` | 已实现 |
+| `agent-api` | 语言中立本地 Host：HTTP/SSE、认证、单实例锁、发现文件、会话执行调度、附件上传、协议适配 | `agent-config`、`agent-runtime`、`agent-store`、`agent-log` | 已实现 |
+| `sdk/typescript` | Node/浏览器外的 TS/JS 薄客户端 | 只依赖 HTTP/SSE 协议 | 已实现 |
+| `sdk/python` | Python 薄客户端 | 只依赖 HTTP/SSE 协议 | 已实现 |
+| `sdk/java` | Java 薄客户端 | 只依赖 HTTP/SSE 协议 | 已实现 |
 | `agent-ext` | 工具扩展 supervisor、清单、stdio 协议 | `agent-core`、`agent-tools` | 预留 |
-| `agent-api` | HTTP/SSE 服务、启动器、进程监管 | `agent-runtime`、`agent-model`、`agent-ext`、`agent-log` | 预留 |
-| `agent-scheduler` | 队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
-| `agent-jobs` | 多 worker job supervisor 与 runner。单进程 job 已由 `agent-tools` 实现 | `agent-core`、`agent-store`、`agent-tools` | 预留 |
-| `web/server` | BFF：静态资源、代理、SSE 转发、UI 扩展 | 只依赖 HTTP 合同，不依赖 Rust crate | 预留 |
+| `agent-scheduler` | 跨会话队列、准入、worker 循环 | `agent-core`、`agent-store` | 预留 |
+| `agent-jobs` | 多 worker job supervisor 与 runner | `agent-core`、`agent-store`、`agent-tools` | 预留 |
+| `web/server` | Node BFF；可直接消费 TS SDK | 只依赖 HTTP 协议与 TS SDK | 预留 |
 | `web/app` | 浏览器应用（Vite + React + TS） | 只依赖 BFF 的同源接口 | 预留 |
 
 依赖规则：
 
 - 依赖方向只指向 `agent-core`。`core` 不依赖任何包内 crate。
-- `agent-core` 不做 I/O。它不认识文件、进程、HTTP。
-- `agent-log` 是叶子。它只写诊断记录，不读状态，不参与恢复。
-- 端口在 `agent-core` 定义，实现在外层。新增实现放对应的外层 crate。
-- 调用方不绕过 `agent-runtime` 直接写存储。写入路径只有一条。
-- `Store` 写方法接收调用方租约；`JsonlStore` 的 `seed` / `seed_parts` 创建入口除外。实现在写入前校验 session、owner、token 与有效期，租约不符时不写状态。
-- 前端只调 `agent-api`，且必须经过 BFF。浏览器不直连 Rust，不持有 token。
-- BFF 不持有领域状态，不读 `data/`，不调模型。它只做协议转换与 UI 组合。
-- 配置只由 Rust 解析。Node 接收解析后的环境变量，不直接读 `config.toml`。合同见 [config.md](specs/config.md)。
+- `agent-core` 不做持久化、进程、HTTP I/O。
+- `agent-log` 是叶子。只写诊断记录，不读状态，不参与恢复。
+- 端口在 `agent-core` 定义，实现在外层。新增实现放对应外层 crate。
+- 会话元数据（标题、创建/更新时间、列表、权限）归宿主系统，不进入 SDK。SDK 只使用 `SessionId` 作为执行状态和收件箱命名空间。
+- Turn 创建、执行、恢复、取消、终态、事件与 `client_id` 幂等归 `agent-runtime` 与 `agent-store`。
+- 调用方不绕过 `agent-runtime` 直接写 Turn/会话状态。写入路径只有一条。
+- `agent-config` 是配置与 CLI 适配层，不被 `agent-runtime` 反向依赖。
+- 语言客户端不持有权威状态，不实现 Turn 状态机、工具或调度；它们只做传输、类型、重连、错误映射与附件上传。
 
 ## 3. 目录
 
 ```text
-Cargo.toml                 # [workspace]
-config.example.toml        # 配置模板，首次启动写入 <home>/config.toml
+Cargo.toml
+config.example.toml
 agent/
   core/src/
-    types.rs               # ContentPart、Message、TurnState、ContextLimits、SessionView
-    context.rs             # token 估算、前缀装配与降级、压缩切点、摘要与默认提示词
-    session.rs             # 入口会话维护与摘要生成（摘要调用也用于 turn 内压缩）
-    model_call.rs          # 统一模型调用包装：usage 计量与 context.usage 日志
-    ports.rs               # ModelRequest、Model、Store、Memory、SkillCatalog、Tool、Toolbox
-    executor.rs            # 三档配额 + 资源键互斥 + 有序扇入
-    turn.rs                # Deps、TurnCtx、run_turn
-  log/src/
-    lib.rs                 # 诊断日志：stderr + 按天轮转 JSON 文件
+    types.rs            # 类型、Message、TurnEnd/TurnStatus、Delivery
+    context.rs          # token 估算、前缀装配与降级、压缩切点、摘要
+    session.rs          # 会话维护与摘要调用
+    model_call.rs       # 统一模型调用：usage 计量、流式与非流式
+    ports.rs            # Model/ModelDeltaSink/Store/Memory/SkillCatalog/Tool/Toolbox
+    executor.rs         # 三档配额 + 资源键互斥 + 有序扇入
+    turn.rs             # Deps、TurnHook、TurnCtx、run_turn
   store/src/
-    jsonl.rs               # turn / session 事件行、压缩、摘要、Skill 激活、租约
-  media/src/
-    lib.rs                 # 附件存储、base64 图像/音频、文本抽取、不支持标记
-  memory/src/
-    lib.rs                 # JSONL 记忆事件、检索、TTL、冲突取代、remember/forget
-  skills/src/
-    lib.rs                 # SKILL.md 扫描与解析、目录文本、load/unload 工具
-  tools/src/
-    lib.rs                 # Registry 实现 Toolbox；标准工具箱组装
-    args.rs                # 参数读取与严格校验
-    artifacts.rs           # 工具输出落盘与 7 天清理
-    files.rs               # read_file / write_file / edit_file
-    grep.rs                # grep
-    process.rs             # 进程启动、输出采集、杀树
-    shell.rs               # shell 与 job 控制工具
-    jobs.rs                # 后台 job manager 与状态
-    winjob.rs              # Windows Job Object
-  tools/tests/
-    tools.rs               # 文件、搜索、前台 shell、artifact
-    jobs.rs                # 后台 job 状态、取消、对账
-  runtime/src/
-    config.rs              # 配置定位、加载、归一化、校验、隐私；ModelEntryConfig 拥有 TOML 与上下文/媒体字段
-    lib.rs                 # Runtime：组装并驱动；公开模型调用边界类型
-    main.rs                # agent-config：校验与打印配置
-  runtime/tests/
-    config.rs              # 配置加载与校验测试
-    cli.rs                 # agent-config 端到端测试
-    turn.rs                # turn 级集成测试
+    jsonl.rs            # Turn/会话日志、收件箱、公共事件、租约、幂等、恢复扫描
   model/src/
-    lib.rs                 # Client：Model 端口实现、请求准备、重试、取消、日志
-    settings.rs            # ClientSettings、端点校验、thinking plan 解析
-    error.rs               # 供应商错误文本脱敏、截断与分类
-    protocol.rs            # 请求准备、协议派发、共享工具调用/usage/标记映射
-    protocol/openai.rs     # OpenAI Chat Completions
-    protocol/anthropic.rs  # Anthropic Messages
-    sse.rs                 # SSE 帧解析
-    retry.rs               # 退避预算
-  model/tests/
-    model.rs               # 两协议、重试、超时、取消
-  ext/                     # 预留：扩展 supervisor
-  api/                     # 预留：axum 服务 + hi-agent 启动器
-web/
-  server/                  # 预留：Fastify BFF
-  app/                     # 预留：Vite + React
-  extensions/              # UI 扩展
+    lib.rs              # Client：请求准备、流式累积与增量、重试、取消、日志
+    settings.rs         # ClientSettings、端点校验、thinking
+    protocol.rs         # 请求准备、协议派发、共享映射、增量提取
+    protocol/openai.rs
+    protocol/anthropic.rs
+    sse.rs / retry.rs / error.rs
+  runtime/src/
+    lib.rs              # Runtime 低层组合
+    sdk.rs              # Agent / AgentConfig / 会话执行器 / 事件 / 收件箱消费
+  config/src/
+    lib.rs              # Config、agent_config()、校验、home
+    main.rs             # agent-config CLI
+  api/src/
+    lib.rs              # Host：HTTP/SSE、认证、调度、协议转换
+    main.rs             # agent-host 启动器
+  tools/ media/ memory/ skills/ log/
+  ext/ api 之外的扩展、scheduler、jobs：预留
+sdk/
+  typescript/           # TS/JS 薄客户端与测试
+  python/               # Python 薄客户端与测试
+  java/                 # Java 薄客户端与测试
+test/
+  e2e/
+    mock_openai.py      # 确定性 OpenAI 兼容流式 mock 模型
+    smoke_host.py       # Host 协议冒烟
+    cross_language.py   # Python → Node → Java 共用同一会话
 docs/
   architecture.md
   specs/
-    API.md                 # HTTP/SSE 合同
-    config.md              # 配置 schema、错误码、隐私合同
-    logging.md             # 日志合同
+    API.md              # 本地 Agent Host 协议
+    config.md
+    logging.md
   design/
-    web.md                 # 双服务拓扑、进程模型、端口、配置
-    extensions.md          # 工具扩展与 UI 扩展
-    tools.md               # 工具执行、后台 job、失败与兜底
-    risk-register.md       # 风险、方案与验收
+    web.md / extensions.md / tools.md / model.md / context.md / agent-loop-*.md / risk-register.md
   diagrams/
 ```
 
-目录不重复 crate 前缀。包名保留 `agent-` 前缀：`core` 是 Rust 内建 crate 名称，不能用作包名；带限定后调用方不会与标准库混淆。
+包名保留 `agent-` 前缀。语言 SDK 放在 `sdk/` 下，通过版本化 HTTP/SSE 协议访问 Host，不直接依赖 Rust crate。
 
 ### 运行时目录
 
@@ -126,189 +115,158 @@ docs/
 
 ```text
 ~/.hip/
-  config.toml      # 0600，含明文 api key
+  config.toml          # 0600，含明文 api key
   data/
-    turns/
-    sessions/
-    memory/
-    attachments/
-    leases/
+    turns/             # 每个 turn 一个 JSONL 事件日志
+    sessions/          # 会话执行上下文日志（turn 索引、摘要、Skill 激活）
+    inbox/             # 会话输入收件箱与消费记录
+    events/            # 会话级公共持久事件（带 seq）
+    leases/            # 会话租约与锁
+    memory/            # 长期记忆
+    attachments/       # 原件 artifact 与上传引用
+    artifacts/         # 工具输出 artifact
+    jobs/              # 后台 job 记录
   logs/
-    agent.log        # Rust，当日日志，JSON 行
-    agent.log.<日期> # 轮转，保留 7 天
-    web.log          # Node，JSON 行，按天轮转
+    agent.log          # Rust，当日日志，JSON 行
   run/
-    api.json         # 0600，{pid, port, token}，启动器写
-    agent.lock       # 单实例排他锁
-  extensions/
-    <id>/extension.toml
-  prompts/         # 预留：覆盖内置 prompt
+    agent.lock         # Agent Host 单实例排他锁
+    api.json           # 0600，{version, protocol, pid, port, token, home, workspace, started_at}
+  extensions/          # 预留
 ```
-
-新建 home 在 Unix 上设为 `0700`。`config.toml` 首次启动由模板生成。`storage.root` 相对 home 解析，缺省 `<home>/data`。仓库只保留 `config.example.toml`，不保留真实配置。配置合同见 [config.md](specs/config.md)。
 
 ## 4. 模块关系
 
 ```mermaid
 graph TD
-  B["浏览器 web/app"] --> N["Node BFF web/server"]
-  N -->|HTTP + SSE，Bearer| A["agent-api"]
-  L["启动器 hi-agent"] -->|子进程| N
-  L -->|同进程| A
-  A --> R["agent-runtime"]
-  A --> X["agent-ext"]
-  A --> LG["agent-log"]
-  R -->|"TurnCtx.system_prompt"| C["agent-core"]
+  TS["TS/JS SDK"] --> H["agent-api（agent-host，HTTP/SSE，loopback + Bearer）"]
+  PY["Python SDK"] --> H
+  JV["Java SDK"] --> H
+  H --> R["agent-runtime（Agent 门面）"]
+  CFG["agent-config（Config/CLI）"] --> R
+  H --> CFG
+  R --> C["agent-core"]
   R --> S["agent-store"]
+  R --> M["agent-model"]
   R --> T["agent-tools"]
-  R -->|"ClientSettings"| M["agent-model"]
   R --> MED["agent-media"]
   R --> MEM["agent-memory"]
   R --> SK["agent-skills"]
-  M --> C
-  X --> T
-  X --> E["工具扩展进程"]
-  N --> U["UI 扩展"]
-  Q["agent-scheduler（预留）"] --> S
-  J["agent-jobs（预留：多 worker supervisor）"] --> T
+  C --> P["端口：Model / Store / Memory / SkillCatalog / Tool / Toolbox"]
   S --> C
+  M --> C
   T --> C
   MED --> C
   MEM --> C
   SK --> C
-  T --> D["data/artifacts + data/jobs"]
-  S --> SD["data/turns + data/sessions"]
+  S --> SD["data/turns + sessions + inbox + events + leases"]
+  T --> TD["data/artifacts + data/jobs"]
   MEM --> MD["data/memory"]
   MED --> AD["data/attachments"]
-  T --> W["Windows Job Object"]
-  C --> P["端口：ModelRequest / Model / Store / Memory / SkillCatalog / Tool / Toolbox"]
 ```
 
 异常分支：
 
-- `agent-api` 在会话忙时返回 409，不进入 runtime。
-- `agent-scheduler` 在队列满时拒绝，不写存储。
-- 扩展进程崩溃只让该扩展的工具返回可重试错误。
-- Node 崩溃由启动器重启，Rust 与 turn 不受影响。
+- 同一会话同时只允许一个 Turn 执行者。租约被占用或丢失时返回 `busy`；失败方被 fencing 拒绝写入。
+- 模型临时错误（限流、超时、网络、5xx、不完整流）转为 `turn.blocked` 非终态，保留可恢复 Turn；`Auth` / `Protocol` 写 `Failed` 终态；取消/打断写 `Canceled` 终态。
+- Host 崩溃后由单实例锁回收；未完成 Turn 或被中断的输入由下次启动恢复扫描重新调度。
+- 客户端断开只关闭 SSE 连接，不取消 Turn；重连按游标和快照补齐。
+- 用户 `Interrupt` 先持久化在收件箱，再触发取消；崩溃后恢复时不会继续执行旧 Turn。
 
 ## 5. 数据流向
 
-### 5.1 请求与事件
+### 5.1 多轮会话与插话
 
 ```mermaid
 flowchart LR
-  U["用户输入"] --> B["浏览器"]
-  B -->|POST /api/...| N["Node BFF"]
-  N -->|POST /v1/...| A["agent-api"]
-  A --> R["Runtime.run_turn"]
-  R -->|事件| A
-  A -->|SSE| N
-  N -->|SSE 透传| B
-  B -.断线重连 Last-Event-ID.-> N
-  B -.刷新拉快照.-> N
+  U["宿主 / 语言客户端"] -->|POST messages：client_id + delivery| H["agent-host"]
+  H -->|submit_message| I["会话输入收件箱（持久）"]
+  I -->|run_session 消费| R["Agent / run_session"]
+  R -->|创建或恢复 Turn| T["Turn 循环"]
+  T -->|步骤安全点：Steer 注入 / Interrupt 取消| I
+  T -->|模型调用| M["agent-model（SSE 增量）"]
+  M -->|持久提交 + 实时 delta| E["会话公共事件（seq）+ 实时广播"]
+  T -->|工具批| TL["Toolbox / 工具进程"]
+  TL -->|观察| T
+  T -->|终态| S["agent-store"]
+  E -->|SSE / JSON 回放| H
+  H -->|cursor / 快照| U
 ```
+
+异常分支：
+
+- `submit_message` 在收件箱落盘后返回 `202`；重复 `client_id` 幂等返回同一条消息。
+- `run_session` 遇到可恢复错误返回 `Blocked` 并写 `turn.blocked`；新消息、`resume` 或重启恢复再次调度。
+- `Interrupt` 取消在途模型/工具调用；已冻结工具批补齐观察后写 `Canceled`，再以中断消息开始下一 Turn。
+- 模型重试时 `attempt` 递增；旧 attempt 的 `model.delta` 作废，只有成功响应进入持久 Turn 状态。
 
 ### 5.2 Turn 内部
 
 ```mermaid
 flowchart LR
-  R["Runtime.run_turn"] --> ACQ["Store.acquire 租约"]
-  ACQ -->|租约被占| BUSY["TurnError::Busy"]
-  ACQ -.->|输入/存储错误| SERR["TurnError::Store"]
-  ACQ --> HB["Store.renew 心跳"]
-  HB -->|失租/被接管| BUSY
-  HB -.->|仅过期或存储失败| SERR
-  ACQ --> CHECK["Store.load 判定是否已终止"]
-  CHECK -->|已终止| REL["Store.release 释放租约"]
-  CHECK -->|未终止| GATE{"本 turn 已认领维护？"}
-  GATE -->|已认领：恢复跳过| LOAD["Store.load 回放"]
-  GATE -->|未认领| MARK["Store.mark_session_maintained（校验租约）"]
-  MARK -->|存储失败| REL
-  MARK --> MAINT["turn 入口会话维护"]
-  MAINT -->|"满足保留条件：失败写墓碑摘要"| SSUM["摘要模型调用 + Store.save_session_summary（校验租约）"]
-  SSUM --> LOAD
-  MAINT -->|"取消 / 存储失败"| REL
-  MAINT -->|完成| LOAD
-  LOAD --> PREFIX["会话摘要 + 近期 turn + Skill + 记忆前缀"]
-  PREFIX --> BUDGET["token 与请求体预算；前缀降级"]
-  BUDGET -->|"超软阈值 / 请求体超限"| COMPACT["摘要旧 step + Compaction(trigger=Budget)"]
-  COMPACT --> BUDGET
-  BUDGET -->|预算内| MODEL["invoke_model(ModelRequest)"]
-  BUDGET -->|无法再降| LOCAL["Store.end（context_exhausted，本地，校验租约）"]
-  MODEL -->|供应商错误| MERR["TurnError::Model"]
-  MODEL -->|主调用 context_too_large| OVER["压缩旧 step + Compaction(trigger=OverflowRetry)；每 step 一次并持久化"]
-  OVER --> BUDGET
-  MODEL -->|该 step 已重试仍超限| CEND["Store.end（context_exhausted，校验租约）"]
-  MODEL --> STEP{"要执行工具 且 step >= max_steps"}
-  STEP -.->|是| WRAP["wrap_up 收尾（截断回退系统提示）"]
-  WRAP --> ENDS["Store.end 终止（step_limit）"]
-  STEP -->|否| FREEZE["Store.freeze 冻结响应（校验租约）"]
-  FREEZE --> ATT["Store.attempt 登记本批调用（校验租约）"]
-  ATT --> EXEC["Executor 批量执行"]
-  EXEC --> TOOL["Toolbox.run（写状态工具带 ToolCtx.lease）"]
-  EXEC -->|崩溃后重放| UNC["可能已开始：uncertain 观察，不自动重跑"]
-  TOOL --> APPEND["Store.append 写观察（校验租约）"]
-  APPEND -. 租约丢失/被接管 .-> BUSY
-  APPEND -. 仅过期未接管/存储失败 .-> SERR
-  APPEND --> ADV["Store.advance 推进步（校验租约）"]
-  ADV -->|批未齐| INC["TurnError::Incomplete（可恢复）"]
+  R["run_session"] --> ACQ["Store.acquire 会话租约"]
+  ACQ -->|被占用| BUSY["AgentError busy"]
+  ACQ --> HB["心跳续租"]
+  ACQ --> LOAD["Store.load 回放"]
+  LOAD -->|已终态| REL["释放租约"]
+  LOAD -->|可恢复| HOOK["TurnHook.before_model：消费 Steer / 检测 Interrupt"]
+  HOOK -->|Cancel| CANCEL["Canceled 终态"]
+  HOOK --> PREFIX["会话上下文 + 当前 Turn 装配"]
+  PREFIX --> BUDGET["预算 / 压缩 / 降级"]
+  BUDGET --> MODEL["complete_stream"]
+  MODEL -->|成功| FREEZE["Store.freeze"]
+  MODEL -->|临时错误| BLOCK["Blocked + turn.blocked"]
+  MODEL -->|Auth/Protocol| FAIL["Failed 终态"]
+  FREEZE -->|工具调用| EXEC["Executor 批量执行"]
+  EXEC --> APPEND["Store.append 观察"]
+  APPEND --> ADV["Store.advance"]
   ADV --> LOAD
-  MODEL -->|"无 tool_calls（finish 归一）"| FIN["Store.end 终止（complete / truncated，校验租约）"]
-  R -.取消.-> REL
-  BUSY -.-> REL
-  MERR -.-> REL
-  INC -.-> REL
-  LOCAL -.-> REL
-  ENDS -.-> REL
-  FIN -.-> REL
+  FREEZE -->|无工具调用| END["Completed 终态"]
+  CANCEL --> REL
+  BLOCK --> REL
+  FAIL --> REL
+  END --> REL
 ```
 
 ## 6. 状态所有权
 
 | 状态 | 所有者 | 访问方式 |
 | --- | --- | --- |
-| 对话记录、冻结步、完成标记、压缩视图、入口维护标记 | `agent-store` | `Store` 端口；只追加；除 `JsonlStore` 的 `seed` / `seed_parts` 创建 `User` 事件外，写前校验租约，回放得到状态 |
-| 会话日志、会话摘要、Skill 激活快照 | `agent-store` | `Store::session_view` / `save_session_summary` / `activate_skill` / `deactivate_skill`；除 `JsonlStore` 的 `seed` / `seed_parts` 创建 `TurnStarted` 外，写方法校验租约 |
-| 会话租约与写路径 fencing | `agent-store` | `Store::acquire` / `lease_state` / `renew` / `release`；每次获取生成唯一 token；除 `JsonlStore` 的 `seed` / `seed_parts` 外的写方法校验 session、owner、token 与有效期 |
-| 长期记忆记录 | `agent-memory` | `Memory` 端口；`data/memory`；显式写入、TTL、取代标记 |
-| 附件原件与规范化表示 | `agent-media` | `data/attachments`；按内容哈希存储 |
+| 会话创建、标题、创建/更新时间、列表、用户权限 | 宿主系统 | SDK 不接触 |
+| 会话输入收件箱与消息幂等 | `agent-store` | `submit_input` 追加；按 `(session, client_id)` 幂等；不要求执行租约 |
+| 输入消费记录 | `agent-store` | `consume_input`，持租约；Turn 日志存储已消费消息 id |
+| Turn 事件日志、冻结步、观察、压缩、终态 | `agent-store` | `Store` 端口；写前校验会话租约；回放得到状态 |
+| 会话执行上下文日志：Turn 索引、摘要、Skill 激活 | `agent-store` | `session_view` / `save_session_summary` / Skill 方法；持有租约 |
+| 公共会话事件与序号 | `agent-store` | `events/<session>.jsonl`；`append_public_event` 分配单调 `seq` |
+| 会话租约与写路径 fencing | `agent-store` | `acquire` / `lease_state` / `renew` / `release` |
+| 长期记忆 | `agent-memory` | `Memory` 端口；`data/memory` |
+| 附件原件与上传引用 | `agent-media` + `agent-runtime` | `data/attachments`；按内容哈希存储 |
 | Skill 目录 | `agent-skills` | 配置根目录下的 `SKILL.md`；激活状态在会话日志 |
-| 进程内并发配额与资源键 | `agent-core::Executor` | `Runtime` 持有一个实例；三类合计受 `in_flight` 约束 |
-| 工具注册表与访问级别 | `agent-tools` | `Toolbox` 端口；访问级别由配置覆盖，组装时生效，之后不能增删 |
-| 工具 artifact、后台 job 记录 | `agent-tools` | `data/artifacts`、`data/jobs`；启动对账标 `lost` |
-| 端口实例 | `agent-runtime` | 构造 `Runtime` 后只读 |
-| 进程诊断日志 | `agent-log` | 只追加，按天轮转；不参与恢复 |
-| 运行端口、token、实例锁 | 启动器 | `run/api.json`、`run/agent.lock` |
-| BFF 缓存 | 无 | 派生数据，可随时丢弃 |
+| 进程内并发配额与资源键 | `agent-core::Executor` | 每个 `Agent` 持有一个实例 |
+| 工具注册表、artifact、后台 job | `agent-tools` | `Toolbox`；`data/artifacts`、`data/jobs` |
+| 模型流式增量 | `agent-model` → `agent-runtime` 实时广播 | 不持久化；只作进度提示 |
+| Host 进程、token、单实例锁 | `agent-api` | `run/agent.lock`、`run/api.json` |
 | 浏览器 UI 状态 | 浏览器 | 从快照与事件重建 |
 
-`Executor` 的状态不持久化。进程退出后由租约和事件日志恢复。
+`Executor`、实时广播与运行中取消令牌不持久化。进程退出后由租约、事件日志和输入收件箱恢复。
 
 ## 7. 扩展点
 
-新增一层时先改本文件，再写代码。
-
-- **上下文管理**：`agent-core::context` 负责 token 估算、前缀装配与降级、压缩切点与摘要提示；`agent-core` 内部的私有 `session` 模块负责 turn 入口会话维护与共用摘要调用（入口生成会话摘要，turn 内压缩生成压缩摘要，请求 step 取当前 step）；`turn.rs` 编排循环、压缩与本地预检；事件归 `agent-store`。超窗重试守卫由 `Compaction` 的 trigger 持久化，跨恢复不重复。设计见 [context.md](design/context.md)。
-- **模型客户端**：`agent-model` 实现 `Model`。负责端点配置 `ClientSettings`、供应商协议、流式累积、总时限、输入上限、重试、取消、错误脱敏与分类、结束原因归一化为 `FinishKind`、响应结构校验以及结构化诊断事件。`[model.*]` TOML 字段、默认值、`context_window`、`input` 与交叉约束由 `agent-runtime` 持有；Agent 默认系统提示词归 `agent-core`，通过 `ModelRequest.system` 显式传入。模型能力与端点兼容项由 `ClientSettings` 配置描述，不在协议层按品牌写分支。`core` 不感知协议。协议、配置与错误分类见 [model.md](design/model.md)。
-- **API**：`agent-api` 只做协议转换、准入、取消与进程监管。业务规则留在 `core` 与 `runtime`。合同见 [API.md](specs/API.md)。
-- **Web**：`web/server` 只做静态资源、代理、SSE 转发和 UI 扩展注册。它不持有会话状态。设计见 [web.md](design/web.md)。
-- **扩展**：`agent-ext` 管理工具扩展进程与清单。UI 扩展由 BFF 加载。设计见 [extensions.md](design/extensions.md)。
-- **调度**：`agent-scheduler` 读取队列，把 turn 交给空闲 worker 调用 `Runtime::run_turn`。租约由 `run_turn` 按会话获取与释放；调度器不重复持租约。它不实现第二套循环。
-- **后台任务**：`agent-tools` 的 JobManager 在进程内管理后台子进程与状态，输出落 `data/jobs`。job 不跨 app 存活；多 worker 的 supervisor 与 runner 仍由 `agent-jobs` 预留。设计见 [tools.md](design/tools.md)。
-- **风险与故障处置**：进程、端口、状态、安全、配置的逐条方案与验收见 [risk-register.md](design/risk-register.md)。
+- **Rust SDK**：`agent-runtime::Agent` 提供 `open`、`open_with_model`、`submit_message`、`run_session`、`cancel_active_turn`、事件与快照查询、附件与清理。`AgentConfig` 是纯数据，可编程构造；TOML/home/CLI 归 `agent-config`。
+- **模型客户端**：`agent-model` 实现 `Model` 与 `complete_stream`；自定义模型只实现 `complete` 也能工作，只是没有增量。
+- **工具**：`Agent` 默认装配内置工具与启用的记忆/Skill 工具；`Toolbox` 支持模型可见 `run` 与非模型 `invoke`。工具实现按领域放在对应 crate，注册与生命周期归组合根。
+- **存储**：`JsonlStore` 实现 Turn 日志、会话上下文、输入收件箱、公共事件与租约。高级自定义存储需遵守 `Store` 端口合同。
+- **协议与语言客户端**：`agent-api` 只做协议转换、认证、调度与恢复触发；业务状态与规则留在 runtime/store。新增语言客户端只需实现 [API.md](specs/API.md) 的 HTTP/SSE 协议。
+- **扩展/调度**：`agent-ext`、`agent-scheduler`、`agent-jobs` 预留。
 
 ## 8. 验证
 
 ```sh
 cargo test --workspace
-cargo test -p agent-model
-cargo test -p agent-tools
-cargo run -p agent-runtime --example run_loop
-cargo run -p agent-runtime --bin agent-config -- validate
-# 预留，代码落地后启用
-# pnpm -C web/server test
-# pnpm -C web/app build
-# pnpm -C test/e2e test
+cargo build -p agent-api
+node --test sdk/typescript/test/*.test.mjs
+python -m unittest discover -s sdk/python/tests -v
+# Java: 编译 sdk/java/src 后运行 com.hiagent.sdk.ClientTest
+python test/e2e/cross_language.py
 ```
 
-测试分布：`agent-core` 执行器、`agent-store` 回放、租约 fencing、压缩 trigger 与 attempt、`agent-tools` 工具集、前台进程、后台 job、Windows Job Object、`agent-runtime` 配置与 Turn 集成（含失租不落盘、跨恢复超窗守卫、截断/过滤边界）、`agent-config` 端到端。Web 层用 BFF 单测与 Playwright e2e 覆盖双服务链路。测试不依赖仓库内的固定路径，临时目录在系统临时根下每次新建。
+测试覆盖：核心 Turn 循环、存储租约与回放、工具与 job、模型协议与重试、配置与 CLI、Rust SDK 多轮/插话/终态/阻塞恢复、Host 冒烟、三语言客户端协议行为与跨语言共用同一会话。

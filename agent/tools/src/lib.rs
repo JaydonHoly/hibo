@@ -215,6 +215,10 @@ impl Toolbox for Registry {
         let tool = self.select(&call.name, true)?;
         self.execute(ctx, tool, &call.args).await
     }
+
+    async fn invoke(&self, ctx: &ToolCtx<'_>, call: ToolCall) -> Result<Value, ToolError> {
+        Registry::invoke(self, ctx, call).await
+    }
 }
 
 /// 标准工具箱与后台 job manager。调用方在退出前 `shutdown().await`。

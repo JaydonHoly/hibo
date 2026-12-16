@@ -1,8 +1,8 @@
 use agent_model::ThinkingFormat;
-use agent_runtime::config::{
+use agent_config::{
     resolve_home, Config, ConfigError, CONFIG_FILE, EXAMPLE, MAX_CONFIG_BYTES,
 };
-use agent_runtime::ToolAccess;
+use agent_core::ToolAccess;
 use std::fs;
 use std::path::PathBuf;
 
@@ -1267,7 +1267,7 @@ read_file = "model"
     assert_eq!(config.tools.get("job_output"), Some(&ToolAccess::Hidden));
     assert_eq!(config.tools.get("read_file"), Some(&ToolAccess::Model));
 
-    let tools = agent_runtime::build_tools(&config).unwrap();
+    let tools = Config::build_tools(&config).unwrap();
     let names: Vec<String> = tools
         .toolbox
         .specs()
@@ -1310,7 +1310,7 @@ missing_tool = "off"
         "tool-access-unknown",
     )
     .unwrap();
-    let error = agent_runtime::build_tools(&unknown)
+    let error = Config::build_tools(&unknown)
         .err()
         .expect("unknown tool name must fail");
     assert!(error.to_string().contains("missing_tool"), "{error}");

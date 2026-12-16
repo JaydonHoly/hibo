@@ -7,16 +7,36 @@ use crate::model_call::invoke_model;
 use crate::session::{summarize, summary_char_budget};
 use crate::{
     AcquireError, CompactionTrigger, ContextLimits, EndReason, Executor, FinishKind, Lease,
-    LeaseState, Memory, Message, Model, ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest,
-    ModelResponse, Observation, Outcome, SessionView, SkillCatalog, Store, ToolCall, ToolCtx,
-    ToolError, ToolSpec, Toolbox,
+    LeaseState, Memory, Message, Model, ModelCallPurpose, ModelDeltaSink, ModelError,
+    ModelErrorKind, ModelRequest, ModelResponse, Observation, Outcome, SessionView, SkillCatalog,
+    Store, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox,
 };
+use async_trait::async_trait;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// 循环安全点的钩子。模型调用前调用。用于执行层注入用户插话与检测打断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookDecision {
+    Continue,
+    Cancel,
+}
+
+#[async_trait]
+pub trait TurnHook: Send + Sync {
+    /// 前置：已持有会话租约，state 为当前持久状态。
+    /// 可以写入新的用户消息事件；返回 Cancel 时循环以 TurnError::Cancelled 退出。
+    async fn before_model(
+        &self,
+        ctx: &TurnCtx,
+        state: &crate::TurnState,
+        lease: &Lease,
+    ) -> Result<HookDecision, TurnError>;
+}
 
 /// 一次 turn 所需的全部端口。由 runtime 组装，循环只读。
 pub struct Deps {
@@ -30,6 +50,10 @@ pub struct Deps {
     pub skills: Option<Arc<dyn SkillCatalog>>,
     /// 按模型校准的上下文估算器。所有 turn 共享。
     pub meter: Arc<ContextMeter>,
+    /// 模型调用前的执行层钩子。
+    pub hook: Option<Arc<dyn TurnHook>>,
+    /// 模型实时增量接收方。为 `None` 时使用非流式调用。
+    pub delta: Option<Arc<dyn ModelDeltaSink>>,
 }
 
 #[derive(Clone)]
@@ -218,9 +242,24 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
             return Err(TurnError::Cancelled);
         }
 
-        let state = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
-        if state.end.is_some() {
+        let mut state = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
+        if state.is_terminal() {
             return Ok(());
+        }
+
+        if state.frozen.is_none() {
+            if let Some(hook) = &deps.hook {
+                if hook.before_model(ctx, &state, lease).await? == HookDecision::Cancel {
+                    return Err(TurnError::Cancelled);
+                }
+                state = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
+                if state.is_terminal() {
+                    return Ok(());
+                }
+                if ctx.cancel.is_cancelled() {
+                    return Err(TurnError::Cancelled);
+                }
+            }
         }
 
         let specs = deps.tools.specs();
@@ -231,6 +270,9 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
                 let messages = match prepare_messages(ctx, deps, &state, &specs, lease).await? {
                     ContextReady::Messages(messages) => messages,
                     ContextReady::Exhausted(notice) => {
+                        if ctx.cancel.is_cancelled() {
+                            return Err(TurnError::Cancelled);
+                        }
                         deps.store
                             .end(lease, &ctx.turn, EndReason::ContextExhausted, &notice)
                             .await
@@ -259,6 +301,9 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
                     }
                     Err(error) => return Err(model_failure(error)),
                 };
+                if ctx.cancel.is_cancelled() {
+                    return Err(TurnError::Cancelled);
+                }
                 // 上限只拦新的工具批。已冻结的批次照常执行，文字回答直接终止。
                 if !response.tool_calls.is_empty() && state.step >= ctx.max_steps {
                     let closing = wrap_up(ctx, deps, state.step, &messages).await?;
@@ -283,6 +328,9 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
         };
 
         if response.tool_calls.is_empty() {
+            if ctx.cancel.is_cancelled() {
+                return Err(TurnError::Cancelled);
+            }
             deps.store
                 .end(lease, &ctx.turn, end_reason(&response), &response.text)
                 .await
@@ -780,14 +828,7 @@ async fn compact_turn(
 }
 
 fn current_user_text(state: &crate::TurnState) -> String {
-    state
-        .messages
-        .iter()
-        .find_map(|message| match message {
-            Message::User { text, .. } => Some(text.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
+    state.latest_user_text()
 }
 /// 取消不是供应商失败。模型端把取消作为 `ModelErrorKind::Cancelled` 返回，
 /// 这里归一为 turn 级取消，调用方只按一个变体判断。

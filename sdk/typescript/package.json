@@ -1,0 +1,20 @@
+{
+  "name": "@hi-agent/sdk",
+  "version": "0.1.0",
+  "description": "Thin TypeScript/JavaScript client for the local Agent Host protocol",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

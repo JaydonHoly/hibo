@@ -1,216 +1,268 @@
-# HTTP 与 SSE API
+# 本地 Agent Host 协议
 
 ## 1. 适用范围
 
-本规范约束 Rust agent 服务对 Node BFF 暴露的 HTTP 合同。浏览器不直接调用本 API。
+本规范约束本地 Agent Host（`agent-host`，`agent-api` crate）对 TS/JS、Python、Java 等语言客户端暴露的 HTTP/JSON + SSE 合同。
+
+Host 只负责协议转换、认证、调度和进程生命周期。会话元数据（标题、创建/更新时间、列表、权限）归宿主应用，不在本协议内。SDK 接收宿主给出的 `SessionId`，负责该会话内的多轮 Turn 执行、输入收件箱、插话、终态与事件。
 
 版本：`v1`。路径前缀 `/v1`。只有本文件定义的入口是公开合同。
 
-## 2. 传输与认证
+## 2. 进程、发现与认证
 
-- 协议：HTTP/1.1，JSON UTF-8，SSE 用于事件流。
-- 绑定：`127.0.0.1:<port>`，端口由启动时分配，写入运行时文件。
-- 认证：每个请求带 `Authorization: Bearer <token>`。token 每次启动随机生成，写入 `~/.hip/run/api.json`（`0600`）。
-- 拒绝非 loopback 来源和错误 token。返回 `401`，不区分“无 token”和“token 错”。
-- 请求可带 `X-Request-Id`。响应原样回显；没有时服务端生成。日志用同一个 id 关联 Rust 与 Node。
-- 时间戳：RFC 3339，UTC。ID：不透明字符串。
+- Host 绑定 `127.0.0.1:<port>`，端口由内核分配。拒绝非 loopback 绑定。
+- 每个 home 只允许一个 Host 实例，使用 `<home>/run/agent.lock` 排他锁。
+- 启动时生成随机 Bearer token，原子写入 `<home>/run/api.json`（Unix `0600`）：
+  ```json
+  {"version":"0.1.0","protocol":1,"pid":123,"port":54321,"token":"...","home":"...","workspace":"...","started_at":"..."}
+  ```
+- 所有 `/v1` 请求带 `Authorization: Bearer <token>`。缺失或错误返回 `401`，不区分原因。
+- `/health` 无需认证。
+- 配置由 Rust 的 `agent-config` 解析。语言客户端不读取 `config.toml`，不接触模型 api key。
+- 客户端可以读取 `api.json` 连接已有 Host，也可以启动随 SDK 分发的 Host 二进制。
 
-## 3. 资源
+## 3. 资源与状态
 
-| 资源 | 说明 |
-| --- | --- |
-| Session | 会话。一个会话同一时刻最多一个 running turn |
-| Turn | 一次用户输入到最终回答 |
-| Event | Turn 内的有序事件，`seq` 从 1 递增 |
-| Tool | 已注册工具的名称与执行类 |
+- **Session**：宿主分配的 `SessionId`。Host 按需创建执行状态；不提供会话创建、标题、列表。
+- **Message**：用户输入。进入会话收件箱，持久化并分配 `message_id` 和会话内 `seq`。
+- **Turn**：一次用户消息驱动的执行单元。同一会话同时最多一个运行中的 Turn。
+- **Event**：持久公共事件（带 `cursor`）或实时模型增量（无 `cursor`、不重放）。
+- Turn 状态：`running`、`completed`、`canceled`、`failed`。可恢复错误产生 `turn.blocked` 事件，Turn 保持 `running` 且可恢复。
 
-Turn 状态：`running`、`completed`、`failed`、`canceled`。
+投递语义 `delivery`：
+
+| 取值 | 空闲 | Turn 运行中 | Turn 正好结束 |
+| --- | --- | --- | --- |
+| `steer`（默认） | 作为下一 Turn 首条输入 | 在下一个模型调用前的安全点并入当前 Turn | 作为下一 Turn 首条输入 |
+| `interrupt` | 作为下一 Turn 首条输入 | 取消当前 Turn（`canceled`），消息成为下一 Turn 首条输入 | 作为下一 Turn 首条输入 |
+| `next_turn` | 作为下一 Turn 首条输入 | 等当前 Turn 自然结束后作为下一 Turn 首条输入 | 同左 |
 
 ## 4. 端点
 
 ### `GET /health`
 
-无需认证。返回进程存活与版本。
+无需认证。
 
 ```json
-{"status":"ok","version":"0.1.0","uptime_s":42}
+{"status":"ok","version":"0.1.0","protocol":1,"uptime_s":42}
 ```
 
 ### `GET /v1/info`
 
-```json
-{"version":"0.1.0","model":"deepseek","tools":12,"home":"/home/u/.hip"}
-```
-
-不返回 api key、base_url 或任何配置原文。
-
-### `GET /v1/tools`
+返回协议版本、当前模型名和能力。不返回 api key、base_url 或配置原文。
 
 ```json
-{"tools":[{"name":"read_file","class":"parallel","description":"..."}]}
+{
+  "version":"0.1.0",
+  "protocol":1,
+  "model":"deepseek",
+  "capabilities":{
+    "delivery":["steer","interrupt","next_turn"],
+    "streaming":{"deltas":true,"cursor_replay":true},
+    "attachments":true,
+    "max_attachment_bytes":67108864
+  }
+}
 ```
 
-`class` 取值：`parallel`、`exclusive`、`heavy`。
+### `POST /v1/attachments`
 
-### `POST /v1/sessions`
+上传附件原始字节。请求头：
 
-请求：`{"title":"可选"}`。返回 `201`：
+- `Content-Type`：媒体类型，缺省 `application/octet-stream`
+- `X-File-Name`：显示名
+
+返回 `201`：
 
 ```json
-{"id":"s_...","title":"...","created_at":"2026-12-13T00:00:00Z"}
+{"attachment_id":"att_...","name":"notes.txt","media_type":"text/plain","size":12,"artifact":"..."}
 ```
 
-### `GET /v1/sessions`
+附件按内容寻址，重复上传幂等。消息通过 `attachment_ids` 引用。
 
-```json
-{"sessions":[{"id":"s_...","title":"...","updated_at":"..."}]}
-```
-
-按 `updated_at` 倒序。
-
-### `GET /v1/sessions/{id}/turns`
-
-```json
-{"turns":[{"id":"t_...","status":"completed","steps":3,"started_at":"...","ended_at":"..."}]}
-```
-
-### `POST /v1/sessions/{id}/messages`
-
-提交一条用户消息，异步执行。请求：
-
-```json
-{"text":"...","client_id":"b7f2...","thinking":"high"}
-```
-
-- `client_id` 是幂等键，由客户端为每次用户意图生成。同一 `(session_id, client_id)` 重复提交返回同一个 `turn_id`，不新建 turn。
-- `thinking` 可选，覆盖模型默认 thinking 级别。取值 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。省略时用 `config.toml` 的模型默认值；`off` 关闭。
-- `thinking` 不合法返回 `400`，错误码 `invalid_argument`。
-- 成功返回 `202`：`{"turn_id":"t_...","accepted_at":"..."}`。
-- 会话已有 running turn：`409`，错误码 `busy`，响应带 `turn_id`，客户端应改为订阅该 turn。
-- `text` 上限 256 KiB；请求体上限 1 MiB。
-
-### `GET /v1/turns/{id}`
-
-快照，用于重连或刷新页面后重建状态。
-
-```json
-{"id":"t_...","session_id":"s_...","status":"running","steps":2,
- "messages":[{"role":"assistant","text":"..."}],"next_seq":17}
-```
-
-`messages` 是已冻结的对话内容，不包含未完成的流式片段。
-
-### `GET /v1/turns/{id}/events`
-
-两种表示，由 `Accept` 决定：
-
-- `Accept: application/json`：返回 `{"next_seq":17,"events":[<envelope>...]}`，用于回放。`after` 查询参数指定从哪个 `seq` 之后开始，缺省 0。
-- `Accept: text/event-stream`：订阅实时事件流，见第 5 节。
-
-### `POST /v1/turns/{id}/cancel`
-
-请求取消。返回 `202`：
-
-```json
-{"turn_id":"t_...","status":"running"}
-```
-
-幂等：turn 已结束时返回 `200` 和当前状态，不报错。
-
-## 5. SSE 合同
+### `POST /v1/sessions/{session_id}/messages`
 
 请求：
 
-```text
-GET /v1/turns/{id}/events
-Accept: text/event-stream
-Last-Event-ID: 16
+```json
+{
+  "client_id": "3f0e...",
+  "delivery": "steer",
+  "input": {"text": "...", "attachment_ids": ["att_..."]}
+}
 ```
 
-响应头：
+返回 `202`：
 
-```text
-Content-Type: text/event-stream
-Cache-Control: no-cache
-X-Accel-Buffering: no
-```
-
-事件格式：
-
-```text
-id: 17
-event: model.delta
-data: {"v":1,"seq":17,"ts":"2026-12-13T00:00:01Z","type":"model.delta","data":{"text":"你"}}
-
+```json
+{"message_id":"m_...","seq":12,"accepted_at":"2026-12-16T05:00:00.000Z"}
 ```
 
 规则：
 
-- `id` 等于 `seq`。客户端断线重连时带 `Last-Event-ID`，服务端从下一个 `seq` 继续。
-- 心跳是注释行 `: ping`，每 15 秒一次。心跳不占 `seq`，不影响续传。
-- 同一 turn 的 `seq` 严格递增，不跳号，不重用。
-- 未知 `type` 由客户端忽略，不报错。这是前向兼容要求。
-- 单条事件编码后上限 256 KiB；超出时截断 `data` 字段并置 `"truncated":true`。
+- `client_id` 必填。同一 `(session_id, client_id)` 且输入指纹相同返回同一个 `message_id`；输入不同返回 `409 idempotency_conflict`。
+- 消息先持久化到收件箱，再返回。运行中提交不会返回 `busy`。
+- 输入为空（无文本且无附件）返回 `400`。
+- Host 在消息接受后进行调度；`session_id` 不要求事先创建。
 
-### 事件类型
+### `POST /v1/sessions/{session_id}/cancel`
 
-| type | data |
+取消当前活跃 Turn，不附加新消息。幂等。返回 `202`：
+
+```json
+{"session_id":"s1","status":"running"}
+```
+
+`status` 取值：`running`（已触发取消，等待终态事件）、`canceled`、`completed`、`failed`、`idle`。
+
+### `POST /v1/sessions/{session_id}/resume`
+
+唤醒调度器，恢复 `blocked` 的可恢复 Turn 或处理待消费输入。幂等。返回 `202`：
+
+```json
+{"session_id":"s1","accepted":true}
+```
+
+### `GET /v1/sessions/{session_id}`
+
+会话执行快照，用于刷新和断线重连。不包含标题等会话元数据。
+
+```json
+{
+  "session_id":"s1",
+  "active_turn": null,
+  "pending_inputs": [],
+  "turns":[
+    {
+      "turn_id":"t_...",
+      "status":"completed",
+      "steps":1,
+      "started_at":"2026-12-16T05:00:00.000Z",
+      "ended_at":"2026-12-16T05:00:01.000Z",
+      "final_text":"..."
+    }
+  ],
+  "blocked": null,
+  "next_seq":5
+}
+```
+
+`active_turn` 存在时是完整 Turn 快照：`{turn_id, session_id, status, steps, messages, final_text, end, next_seq, last_usage}`。`blocked` 非空时包含 `{turn_id, code, message, retryable}`。
+
+### `GET /v1/sessions/{session_id}/events`
+
+两种表示，由 `Accept` 决定：
+
+- `Accept: application/json`：返回 `{"next_cursor":"5","events":[<envelope>...]}`。查询参数 `after` / `cursor` 或请求头 `Last-Event-ID` 指定游标之后的持久事件，缺省 0。
+- `Accept: text/event-stream`：订阅实时事件。先回放游标之后的持久事件，再追加快照之后的新事件与模型增量，每 15 秒发送 `: ping` 注释。使用 HTTP chunked 传输。
+
+### `GET /v1/turns/{turn_id}`
+
+返回 Turn 快照（字段同 `active_turn`）。
+
+### `GET /v1/turns/{turn_id}/events`
+
+同会话事件接口，但只返回该 Turn 的事件；支持 JSON 与 SSE。
+
+### `DELETE /v1/sessions/{session_id}/data`
+
+清理该会话的全部 SDK 执行数据（Turn 日志、收件箱、公共事件、摘要、Skill 激活、租约等），返回 `204`。宿主删除会话时调用。附件 artifact 按 TTL 清理。
+
+## 5. 事件格式
+
+事件信封：
+
+```json
+{
+  "v": 1,
+  "type": "turn.ended",
+  "ts": "2026-12-16T05:00:01.000Z",
+  "cursor": "12",
+  "turn_id": "t_...",
+  "data": {"turn_id":"t_...","end":{"status":"completed","reason":"complete","text":"..."}}
+}
+```
+
+持久事件类型（`type` 点号分隔，`data` 字段为 snake_case）：
+
+| type | 说明 |
 | --- | --- |
-| `turn.started` | `{"turn_id":"...","session_id":"..."}` |
-| `model.delta` | `{"text":"..."}` |
-| `model.done` | `{"usage":{"input_tokens":0,"output_tokens":0}}`，字段可选；来自供应商返回的 token 用量，未返回时省略 |
-| `tool.call` | `{"call_id":"...","name":"...","args":{...}}`，`args` 超过 8 KiB 时截断并标记；`invalid` 可选，表示参数解析失败，该调用不会执行 |
-| `tool.result` | `{"call_id":"...","ok":true,"preview":"..."}` |
-| `turn.done` | `{"text":"...","steps":3}` |
-| `turn.error` | `{"code":"model_error","model_code":"context_too_large","message":"...","retryable":false}`，`model_code` 可选 |
+| `message.accepted` | 消息进入收件箱 |
+| `input.consumed` | 消息被消费：作为 Turn 初始输入（`kind=initial`）或并入运行中 Turn（`kind=steer`，带 `step`） |
+| `turn.started` | 新 Turn 开始，带 `trigger_message_id` |
+| `model.committed` | 模型响应已冻结：`step`、`finish`、`usage`、`text`、`tool_calls` |
+| `tool.call` | 模型发起工具调用 |
+| `tool.result` | 工具观察写入：`ok`、可选 `code`、`preview` |
+| `turn.compacted` | 上下文压缩 |
+| `turn.blocked` | 可恢复错误（非终态）：`code`、`message`、`retryable` |
+| `turn.ended` | Turn 终态：`end` 为 `TurnEnd` |
 
-`turn.done` 与 `turn.error` 二者之一必定是最后一条事件。
+实时增量 `model.delta`：
+
+```json
+{
+  "v": 1,
+  "type": "model.delta",
+  "ts": "...",
+  "cursor": null,
+  "turn_id": "t_...",
+  "data": {"turn_id":"t_...","step":0,"attempt":1,"text":"你"}
+}
+```
+
+规则：
+
+- 持久事件的 `cursor` 为会话内单调递增的序号，写入时分配并落盘。SSE 的 `id` 等于 `cursor`。
+- `model.delta` 不持久化、不重放。`attempt` 变化代表重试，旧 attempt 的片段作废。只有成功并冻结的响应进入 Turn 状态与后续上下文。
+- 断线重连：客户端先取快照，再按游标回放持久事件，然后继续接收实时增量。
+- 未知 `type` 和未知字段由客户端忽略。
+
+`TurnEnd` 形状：
+
+```json
+{"status":"completed","reason":"complete","text":"..."}
+{"status":"canceled","text":"..."}
+{"status":"failed","code":"auth","message":"...","text":"..."}
+```
+
+`reason` 取值：`complete`、`truncated`、`step_limit`、`context_exhausted`。
 
 ## 6. 错误
 
 ```json
-{"error":{"code":"busy","message":"...","retryable":false,"request_id":"..."}}
+{"error":{"code":"busy","message":"...","retryable":true,"request_id":"..."}}
 ```
 
 | HTTP | code | 含义 |
 | --- | --- | --- |
 | 400 | `invalid_argument` | 参数不合法 |
 | 401 | `unauthorized` | token 缺失或错误 |
-| 404 | `not_found` | 资源不存在 |
-| 409 | `busy` | 会话已有 running turn |
-| 413 | `payload_too_large` | 请求体或事件超过上限 |
-| 500 | `internal` | 未分类错误 |
-| 502 | `model_error` | 供应商调用失败 |
-| 504 | `model_timeout` | 供应商超时 |
+| 404 | `not_found` | 资源或端点不存在 |
+| 409 | `idempotency_conflict` | 同一 `client_id` 复用不同输入 |
+| 409 | `busy` | 会话被其他执行者持有 |
+| 413 | `payload_too_large` | 请求体超限 |
+| 500 | `storage_error` / `internal` / `configuration_error` | 内部或存储错误 |
 
-`retryable` 是服务端判断。客户端不得自行推断。
+`retryable` 是服务端判断。异步 Turn 的模型/执行错误在 `202` 之后通过事件送达，不改变 HTTP 状态。
 
-`turn.error.model_code` 取值为模型错误码：`auth`、`rate_limited`、`timeout`、`network`、`incomplete`、`server`、`protocol`、`context_too_large`、`cancelled`。异步 turn 在返回 `202` 后才发生模型错误，错误通过 `turn.error` 送达，不再改变 HTTP 状态。若实现同步预检，`context_too_large` 用 `413`，`timeout` 用 `504`，其余模型错误用 `502`。
+## 7. 幂等与顺序
 
-## 7. 幂等与重试
+- `POST messages` 使用 `client_id` 幂等；重试必须复用同一值。
+- 附件按内容寻址幂等。
+- `cancel`、`resume`、`GET` 幂等。
+- 输入按收件箱 `seq` 顺序处理。每一条消息恰好被消费一次：作为某 Turn 初始输入，或作为 `steer` 并入某 Turn。
+- `Interrupt` 先持久化再触发取消；崩溃恢复时不会继续执行被中断的旧 Turn。
 
-- `POST messages` 必须带 `client_id`。重试使用同一个值。
-- `POST cancel` 幂等。
-- `GET` 无副作用。
-- 服务端在写入 turn 之前先持久化 `client_id` 映射。进程崩溃后重试仍返回同一个 `turn_id`。
-- 客户端不得为同一次用户意图生成新的 `client_id`。
+## 8. 安全边界
 
-## 8. 并发与配额
-
-- 单会话单 running turn：由 Store 租约保证。
-- 全局并发由 `agent-core::Executor` 的配额控制，不在本层限制。
-- SSE 每 turn 一个订阅者即可；多订阅者由 BFF 合并，不由本服务扇出。
+- 只绑定 loopback。token 只出现在 Host、发现文件和本地客户端进程。
+- 配置与模型密钥只由 Rust 读取，不进入响应、事件或日志。
+- 请求体先限长再解析（Host 上限 32 MiB；附件另受模型能力上限约束）。
+- Host 在宿主进程权限下执行工具；`workspace` 不是权限边界。需要隔离或审批的使用方在宿主进程中限制工具或运行在独立环境。
 
 ## 9. 兼容性
 
 - `v1` 内只做加法：新增端点、可选字段、事件类型。
-- 删除字段、改变字段含义、改变状态机 → `/v2`。
+- 删除字段、改变字段语义、改变状态机 → `/v2`。
 - 客户端必须忽略未知字段和未知事件类型。
-- `seq` 语义、幂等键语义、错误码语义属于稳定合同。
-
-## 10. 安全边界
-
-- 只绑 loopback。启动时校验绑定地址，拒绝 `0.0.0.0`。
-- token 只出现在 Rust 与 Node 之间，不下发浏览器。
-- 不返回配置原文、api key、供应商响应体。
-- 请求体先限长再解析。
+- `protocol` 主版本经 `/v1/info` 校验；能力与限制通过 `capabilities` 协商。

@@ -365,6 +365,26 @@ impl Accumulator {
         Err(incomplete())
     }
 
+    pub(crate) fn text(&self) -> String {
+        let mut out = String::new();
+        for block in self.blocks.values() {
+            if let Block::Text(text) = block {
+                out.push_str(text);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn thinking(&self) -> String {
+        let mut out = String::new();
+        for block in self.blocks.values() {
+            if let Block::Thinking { thinking, .. } = block {
+                out.push_str(thinking);
+            }
+        }
+        out
+    }
+
     fn build(&mut self) -> Result<(ModelResponse, bool), ModelError> {
         let mut text = String::new();
         let mut thinking = Vec::new();

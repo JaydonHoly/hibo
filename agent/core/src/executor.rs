@@ -17,6 +17,7 @@ const KEY_PRUNE_THRESHOLD: usize = 64;
 /// 工具并发配额。
 ///
 /// `parallel` 与 `heavy` 是每类上限。`in_flight` 是三类合计的全局上限。
+#[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub parallel: usize,
     pub heavy: usize,
