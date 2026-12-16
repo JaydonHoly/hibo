@@ -276,6 +276,7 @@ impl JsonlStore {
     }
 
     /// 写入带附件的用户消息。附件是规范化后的表示，由调用方先落 artifact。
+    /// 已存在的非空 turn 文件报错；空的残留文件按未创建处理。首写失败删除残留文件。
     pub fn seed_parts(
         &self,
         turn: &str,
@@ -286,10 +287,16 @@ impl JsonlStore {
         ensure_id(turn)?;
         ensure_id(session)?;
         let _guard = self.write.lock().unwrap();
-        if self.turn_path(turn).exists() {
-            return Err(format!("turn exists: {turn}"));
+        let path = self.turn_path(turn);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() > 0 => return Err(format!("turn exists: {turn}")),
+            Ok(_) => {
+                fs::remove_file(&path).map_err(|error| error.to_string())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
         }
-        self.write_event_locked(
+        self.create_turn_locked(
             turn,
             &Event::User {
                 session: session.to_owned(),
@@ -303,6 +310,31 @@ impl JsonlStore {
                 turn: turn.to_owned(),
             },
         )?;
+        Ok(())
+    }
+
+    fn create_turn_locked(&self, turn: &str, event: &Event) -> Result<(), String> {
+        let path = self.turn_path(turn);
+        let line = serde_json::to_string(event).map_err(|error| error.to_string())?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("turn exists: {turn}")
+                } else {
+                    error.to_string()
+                }
+            })?;
+        let result = (|| -> std::io::Result<()> {
+            writeln!(file, "{line}")?;
+            file.sync_data()
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&path);
+            return Err(error.to_string());
+        }
         Ok(())
     }
 
@@ -708,24 +740,9 @@ impl Store for JsonlStore {
             if state.end.is_none() {
                 continue;
             }
-            let mut messages = state.view_messages();
-            if let Some(text) = state.final_text.as_deref() {
-                let already_present = matches!(
-                    messages.last(),
-                    Some(Message::Assistant { text: last, .. }) if last == text
-                );
-                if !already_present && !text.is_empty() {
-                    messages.push(Message::Assistant {
-                        text: text.to_owned(),
-                        reasoning: None,
-                        thinking: Vec::new(),
-                        tool_calls: Vec::new(),
-                    });
-                }
-            }
             turns.push(agent_core::SessionTurn {
                 turn: turn.clone(),
-                messages,
+                messages: state.view_messages(),
             });
         }
         Ok(SessionView {
@@ -1138,6 +1155,101 @@ mod tests {
             other => panic!("unexpected message: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn load_reports_missing_empty_and_corrupt_logs() {
+        let dir = root("load-errors");
+        let store = JsonlStore::open(&dir).unwrap();
+
+        assert!(store.load("missing").await.unwrap_err().contains("unknown turn"));
+        fs::write(dir.join("turns").join("empty.jsonl"), "").unwrap();
+        assert!(store.load("empty").await.unwrap_err().contains("unknown turn"));
+        fs::write(dir.join("turns").join("corrupt.jsonl"), "{not json}\n").unwrap();
+        assert!(store.load("corrupt").await.unwrap_err().contains("bad event"));
+        assert!(store.load("../escape").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_turn_file_is_reclaimed_on_seed() {
+        let dir = root("empty-seed");
+        let store = JsonlStore::open(&dir).unwrap();
+        fs::write(dir.join("turns").join("t1.jsonl"), "").unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        assert_eq!(store.load("t1").await.unwrap().messages.len(), 1);
+        assert!(store.seed("t1", "s1", "again").is_err());
+
+        fs::write(dir.join("turns").join("t2.jsonl"), "{}\n").unwrap();
+        assert!(store.seed("t2", "s1", "again").is_err());
+    }
+
+    #[tokio::test]
+    async fn session_view_skips_turn_without_end_and_uses_turn_view() {
+        let store = JsonlStore::open(root("session-view")).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        store
+            .append_session_event_locked(
+                "s1",
+                &SessionEvent::TurnEnded {
+                    turn: "t1".to_owned(),
+                    reason: EndReason::Complete,
+                },
+            )
+            .unwrap();
+        assert!(store.session_view("s1").await.unwrap().turns.is_empty());
+
+        store
+            .end(&lease, "t1", EndReason::Complete, "notice")
+            .await
+            .unwrap();
+        let view = store.session_view("s1").await.unwrap();
+        assert_eq!(view.turns.len(), 1);
+        let state = store.load("t1").await.unwrap();
+        assert_eq!(view.turns[0].messages, state.view_messages());
+        assert!(view.turns[0].messages.iter().all(
+            |message| matches!(message, Message::User { text, .. } if text == "hi")
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_view_fails_on_corrupt_uncovered_turn() {
+        let dir = root("session-corrupt");
+        let store = JsonlStore::open(&dir).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        store
+            .end(&lease, "t1", EndReason::Complete, "done")
+            .await
+            .unwrap();
+        fs::write(dir.join("turns").join("t1.jsonl"), "{bad}\n").unwrap();
+        assert!(store.session_view("s1").await.is_err());
+
+        store
+            .save_session_summary(&lease, "s1", "summary", &["t1".to_owned()], 1, None)
+            .await
+            .unwrap();
+        assert!(store.session_view("s1").await.unwrap().turns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn end_keeps_first_reason_and_text() {
+        let store = JsonlStore::open(root("end-idempotent")).unwrap();
+        store.seed("t1", "s1", "hi").unwrap();
+        let lease = store.acquire("s1", "w1").await.unwrap();
+        store
+            .end(&lease, "t1", EndReason::Complete, "first")
+            .await
+            .unwrap();
+        store
+            .end(&lease, "t1", EndReason::StepLimit, "second")
+            .await
+            .unwrap();
+        let state = store.load("t1").await.unwrap();
+        assert_eq!(state.end, Some(EndReason::Complete));
+        assert_eq!(state.final_text.as_deref(), Some("first"));
+        assert_eq!(store.session_view("s1").await.unwrap().turns.len(), 1);
+    }
+
     #[tokio::test]
     async fn session_maintained_survives_reopen() {
         let dir = root("maintained");

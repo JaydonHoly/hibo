@@ -211,6 +211,7 @@ pub struct TurnState {
     pub done: Vec<Observation>,
     /// 本步已登记执行、结果可能未知的 `call_id`。恢复时这些调用只报可能已开始，不自动重跑。
     pub attempts: Vec<String>,
+    /// 给用户看的结束语。与 `end` 同时写入：终止时为 `Some`，未终止时为 `None`。
     pub final_text: Option<String>,
     /// 终止原因。`None` 表示 turn 未终止。终止时 `final_text` 一定已写入。
     pub end: Option<EndReason>,

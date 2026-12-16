@@ -151,6 +151,9 @@ pub trait Store: Send + Sync {
     /// 租约有效期。调用方按它的三分之一续租。
     fn lease_ttl(&self) -> Duration;
     async fn release(&self, lease: &Lease) -> Result<(), String>;
+    /// 回放 turn 日志得到状态。不需要租约。
+    /// 成功返回完整回放状态。未知 turn、缺失或空文件、非法 id、损坏事件行与 I/O 错误返回 `Err`。
+    /// 实现采用 fail-closed，不跳过损坏行。
     async fn load(&self, turn: &str) -> Result<TurnState, String>;
     async fn freeze(
         &self,
@@ -191,8 +194,10 @@ pub trait Store: Send + Sync {
         step: u32,
         expected: usize,
     ) -> Result<bool, String>;
-    /// 写入终止标记。`text` 是给用户看的结束语。终止后 turn 不再推进。
-    /// 后置：`end` 已写入。重复调用保留第一次的原因与文字。
+    /// 写入终止标记。`text` 是给用户看的结束语，不追加为对话消息。终止后 turn 不再推进。
+    /// 必须先在会话日志写入 `turn_ended` 索引，再写 turn 终止标记。
+    /// 后置（成功）：turn 日志有终止标记，会话日志有对应索引。
+    /// 重复调用保留第一次的原因与文字。
     async fn end(
         &self,
         lease: &Lease,
@@ -215,6 +220,9 @@ pub trait Store: Send + Sync {
     /// 认领当前 turn 的入口会话维护。先写标记再执行；同一 turn 恢复时不再执行。
     async fn mark_session_maintained(&self, lease: &Lease, turn: &str) -> Result<(), String>;
     /// 会话视图：最新摘要、未摘要的已结束轮次、激活的 Skill。
+    /// `turns` 只包含会话日志已结束且 turn 日志已有终止标记的轮次。
+    /// 每轮消息取 turn 的 `TurnState::view_messages()`，不从 `final_text` 合成消息。
+    /// 会话日志或 `turns` 需要加载的 turn 日志损坏时返回 `Err`（fail-closed）。
     async fn session_view(&self, session: &str) -> Result<SessionView, String>;
     /// 保存会话摘要。`covered_turns` 是累计被覆盖的 turn。
     async fn save_session_summary(

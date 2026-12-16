@@ -104,7 +104,8 @@ impl std::error::Error for TurnError {}
 
 /// 跑完一个 turn。进入前拿会话租约，退出时释放。
 /// 前置：turn 已在 store 中存在。
-/// 后置：成功表示 turn 已终止（`TurnState.end` 说明原因），或已推进到下一可恢复点。
+/// 后置：返回 `Ok` 表示 turn 已终止（`TurnState.end` 说明原因）。
+/// 返回错误时 turn 可能停在可恢复点；调用方可按原 turn 恢复。
 pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
     let lease = deps
         .store
@@ -115,7 +116,10 @@ pub async fn run_turn(ctx: &TurnCtx, deps: &Deps) -> Result<(), TurnError> {
     let heartbeat = LeaseHeartbeat::start(deps.store.clone(), lease.clone(), ctx.cancel.clone());
     let result = async {
         let state = deps.store.load(&ctx.turn).await.map_err(TurnError::Store)?;
-        if state.end.is_none() && !state.session_maintained {
+        if state.end.is_some() {
+            return Ok(());
+        }
+        if !state.session_maintained {
             deps.store
                 .mark_session_maintained(&lease, &ctx.turn)
                 .await

@@ -73,7 +73,7 @@
 - 摘要与近期 turn 的估算 token 超过 `context.session_history_max_tokens`。
 - 近期 turn 的近似负载字节超过 `max_request_body_bytes / 4`。
 
-摘要带上旧摘要迭代，输出截断到 `summary_max_tokens`。摘要文本落事件，回放确定。近期轮次按 turn 的压缩视图原样进入前缀。
+摘要带上旧摘要迭代，输出截断到 `summary_max_tokens`。摘要文本落事件，回放确定。近期轮次按 turn 的压缩视图原样进入前缀。`session_view` 只返回会话日志已结束且 turn 日志已有终止标记的轮次；`End.text` 是给用户看的结束语，不合成消息进入前缀或摘要。会话索引或需要进入视图的 turn 日志损坏时 fail-closed 返回错误。
 
 ## 5. 记忆
 

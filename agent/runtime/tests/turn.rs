@@ -871,6 +871,16 @@ async fn step_limit_ends_the_turn_without_leaving_work_pending() {
         "a refused batch is not frozen, so nothing is left pending"
     );
 
+    let view = store.session_view("s1").await.unwrap();
+    assert_eq!(view.turns.len(), 1);
+    assert!(
+        view.turns[0].messages.iter().all(|message| !matches!(
+            message,
+            Message::Assistant { text, .. } if text.contains("Here is what I found so far.")
+        )),
+        "the user-facing closing notice must not enter the turn view"
+    );
+
     // 终止后重入必须直接返回：不调模型，也不重复同一个失败。
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
     assert_eq!(
@@ -988,6 +998,24 @@ async fn a_failed_rewrite_still_delivers_the_cut_answer() {
     // 截断是终态。重入不得再次调模型，也不得反复交付同一个截断结果。
     run(&ctx("t1", "s1"), &runtime).await.unwrap();
     assert_eq!(model.calls(), 2, "resume must not call the model");
+}
+
+#[tokio::test]
+async fn ended_turn_reentry_returns_ok_even_when_cancelled() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Scripted::new(vec![answer("done")]));
+    let runtime = runtime(store.clone(), model.clone(), Vec::new());
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+    assert_eq!(model.calls(), 1);
+
+    let cancelled = ctx("t1", "s1");
+    cancelled.cancel.cancel();
+    run(&cancelled, &runtime).await.unwrap();
+    assert_eq!(model.calls(), 1, "a terminal turn must not run again");
+
+    let lease = store.acquire("s1", "check").await.unwrap();
+    store.release(&lease).await.unwrap();
 }
 
 #[tokio::test]
