@@ -23,6 +23,7 @@ try {
 }
 ```
 
+直接调用模型：`client.complete(prompt, system, thinking)`，不创建会话或 Turn。
 插话：`session.submitMessage(clientId, text, "steer" | "interrupt" | "next_turn", List.of())`。
 附件：`client.uploadAttachment("notes.txt", bytes, "text/plain")`。
 断线续传：`session.events(cursor)` 或 `session.eventsJson(cursor)`。

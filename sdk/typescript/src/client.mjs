@@ -185,6 +185,13 @@ export class AgentClient {
     });
   }
 
+  async complete({ prompt, system, thinking } = {}) {
+    const body = { prompt };
+    if (system !== undefined && system !== null) body.system = system;
+    if (thinking !== undefined && thinking !== null) body.thinking = thinking;
+    return this.request("POST", "/v1/complete", { body });
+  }
+
   session(sessionId) {
     return new Session(this, sessionId);
   }

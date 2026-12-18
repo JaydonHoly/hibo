@@ -57,7 +57,7 @@
 | `context.memory_failed` | Rust | warn | turn_id, step, error |
 | `context.exhausted` | Rust | warn | turn_id, step, reason, projected, available；请求体分支另带 payload, body_limit |
 
-`code` 稳定，可供脚本匹配。`message` 只供人读。配置/校验错误另有 `field` 与 `fix`；`model.error` 用 `code`、`status`、`retryable` 定位，不带 `field`/`fix`。取消不是失败；`model.error` 在 `code=cancelled` 时降为 `debug`。`purpose` 取值 `step`、`rewrite`、`wrap_up`、`summary`，只用于诊断；`model.retry` 只在确实会开始下一次尝试时发出；`model.error` 在任何失败结束时发出一次，入口校验失败或调用尚未尝试时 `attempts` 为 0。
+`code` 稳定，可供脚本匹配。`message` 只供人读。配置/校验错误另有 `field` 与 `fix`；`model.error` 用 `code`、`status`、`retryable` 定位，不带 `field`/`fix`。取消不是失败；`model.error` 在 `code=cancelled` 时降为 `debug`。`purpose` 取值 `step`、`rewrite`、`wrap_up`、`summary`、`utility`，只用于诊断；`model.retry` 只在确实会开始下一次尝试时发出；`model.error` 在任何失败结束时发出一次，入口校验失败或调用尚未尝试时 `attempts` 为 0。
 
 ## 5. 关联字段
 
@@ -73,7 +73,7 @@
 
 - BFF 为每个 `/api/*` 请求生成 `request_id`，通过 `X-Request-Id` 传给 Rust。
 - Rust 日志与错误响应都带 `request_id`。
-- `model.*` 事件带 `turn_id`，不带 `request_id`。一次模型调用属于一个 turn，不直接对应浏览器请求。
+- `model.*` 事件带 `turn_id`，不带 `request_id`。Turn 内的模型调用使用所属 turn 的标识；`/v1/complete` 的直接调用使用 `complete-<pid>-<seq>` 诊断标识，不写 Turn 或事件日志。
 - SSE 连接只在打开、关闭、错误时记录，不为每条事件写日志。
 - 同一 `request_id` 在两个文件中可检索到对应记录。
 

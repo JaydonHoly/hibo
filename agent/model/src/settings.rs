@@ -346,6 +346,17 @@ impl ClientSettings {
         self.plan_for_level(protocol, parsed)
     }
 
+    /// 校验按次 thinking 覆盖是否适用于当前配置。
+    pub fn validate_thinking_override(&self, level: &str) -> Result<(), ModelError> {
+        let protocol = Protocol::parse(&self.provider).ok_or_else(|| {
+            ModelError::new(
+                ModelErrorKind::Protocol,
+                format!("provider {:?} is not supported", self.provider),
+            )
+        })?;
+        self.override_thinking(protocol, level).map(|_| ())
+    }
+
     pub(crate) fn override_thinking(
         &self,
         protocol: Protocol,

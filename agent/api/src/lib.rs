@@ -4,7 +4,7 @@
 
 use agent_config::{prepare_home, Config};
 use agent_runtime::{
-    Agent, AgentError, Delivery, LiveEvent, SessionRun, TurnStatus, UserInput,
+    Agent, AgentError, CompletionRequest, Delivery, LiveEvent, SessionRun, TurnStatus, UserInput,
 };
 use agent_store::SessionEventRecord;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -375,8 +375,11 @@ fn reason_phrase(status: u16) -> &'static str {
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "OK",
     }
 }
@@ -446,10 +449,48 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                     "delivery": ["steer", "interrupt", "next_turn"],
                     "streaming": {"deltas": true, "cursor_replay": true},
                     "attachments": true,
+                    "complete": true,
                     "max_attachment_bytes": max_attachment,
                 },
             });
             let _ = write_json(&mut stream, 200, &body).await;
+        }
+        ("POST", ["v1", "complete"]) => {
+            match parse_complete_request(&request.body) {
+                Ok(completion) => match host.agent.complete_once(completion).await {
+                    Ok(response) => {
+                        let body = json!({
+                            "text": response.text,
+                            "finish": response.finish,
+                            "usage": response.usage,
+                        });
+                        let _ = write_json(&mut stream, 200, &body).await;
+                    }
+                    Err(error) => {
+                        let status = status_for_error(&error);
+                        let _ = write_error(
+                            &mut stream,
+                            status,
+                            &error.code,
+                            &error.message,
+                            error.retryable,
+                            &request_id,
+                        )
+                        .await;
+                    }
+                },
+                Err(message) => {
+                    let _ = write_error(
+                        &mut stream,
+                        400,
+                        "invalid_argument",
+                        &message,
+                        false,
+                        &request_id,
+                    )
+                    .await;
+                }
+            }
         }
         ("POST", ["v1", "attachments"]) => {
             let name = request
@@ -683,6 +724,34 @@ fn cursor_from_request(request: &Request) -> u64 {
     raw.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0)
 }
 
+fn parse_complete_request(body: &[u8]) -> Result<CompletionRequest, String> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|error| format!("invalid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+    let prompt = object
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "prompt is required".to_owned())?
+        .to_owned();
+    let system = match object.get("system") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err("system must be a string".to_owned()),
+    };
+    let thinking = match object.get("thinking") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err("thinking must be a string".to_owned()),
+    };
+    Ok(CompletionRequest {
+        system,
+        prompt,
+        thinking,
+    })
+}
+
 fn parse_message_request(body: &[u8]) -> Result<(String, Delivery, UserInput), String> {
     let value: Value = serde_json::from_slice(body).map_err(|error| format!("invalid JSON: {error}"))?;
     let object = value
@@ -737,6 +806,10 @@ fn status_for_error(error: &AgentError) -> u16 {
         "invalid_argument" => 400,
         "not_found" => 404,
         "idempotency_conflict" | "busy" => 409,
+        "context_too_large" => 413,
+        "rate_limited" => 429,
+        "auth" | "network" | "incomplete" | "server" | "protocol" => 502,
+        "timeout" => 504,
         _ => 500,
     }
 }
@@ -977,5 +1050,42 @@ async fn stream_turn_events(
         .map_err(|error| error.to_string())?;
     let session = snapshot.session_id;
     stream_session_events(stream, host, &session, after, sse, Some(turn)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(code: &str) -> AgentError {
+        AgentError::new(code, "test")
+    }
+
+    #[test]
+    fn model_error_codes_map_to_http_statuses() {
+        assert_eq!(status_for_error(&error("invalid_argument")), 400);
+        assert_eq!(status_for_error(&error("context_too_large")), 413);
+        assert_eq!(status_for_error(&error("rate_limited")), 429);
+        for code in ["auth", "network", "incomplete", "server", "protocol"] {
+            assert_eq!(status_for_error(&error(code)), 502);
+        }
+        assert_eq!(status_for_error(&error("timeout")), 504);
+    }
+
+    #[test]
+    fn complete_request_parses_optional_fields() {
+        let request = parse_complete_request(br#"{"prompt":"hi"}"#).unwrap();
+        assert_eq!(request.system, "");
+        assert!(request.thinking.is_none());
+
+        let request =
+            parse_complete_request(br#"{"prompt":"hi","system":"s","thinking":"off"}"#).unwrap();
+        assert_eq!(request.system, "s");
+        assert_eq!(request.thinking.as_deref(), Some("off"));
+
+        assert!(parse_complete_request(br#"{"prompt":1}"#).is_err());
+        assert!(parse_complete_request(br#"{"prompt":"hi","system":1}"#).is_err());
+        assert!(parse_complete_request(br#"{"prompt":"hi","thinking":1}"#).is_err());
+        assert!(parse_complete_request(b"[]").is_err());
+    }
 }
 

@@ -96,6 +96,8 @@ pub enum ModelCallPurpose {
     TruncatedRewrite,
     WrapUp,
     Summary,
+    /// 不进入 Turn 的一次性模型调用。
+    Utility,
 }
 
 impl ModelCallPurpose {
@@ -105,6 +107,7 @@ impl ModelCallPurpose {
             Self::TruncatedRewrite => "rewrite",
             Self::WrapUp => "wrap_up",
             Self::Summary => "summary",
+            Self::Utility => "utility",
         }
     }
 }

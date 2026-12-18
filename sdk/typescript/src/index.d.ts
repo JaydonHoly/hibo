@@ -49,6 +49,23 @@ export interface TurnEvent {
   data: Record<string, unknown>;
 }
 
+export interface Usage {
+  input_tokens: number;
+  output_tokens: number;
+}
+
+export interface CompletionResult {
+  text: string;
+  finish: "normal" | "truncated";
+  usage: Usage | null;
+}
+
+export interface CompletionInput {
+  prompt: string;
+  system?: string;
+  thinking?: string;
+}
+
 export class AgentError extends Error {
   code: string;
   retryable: boolean;
@@ -67,6 +84,7 @@ export class AgentClient {
   info(): Promise<Record<string, unknown>>;
   health(): Promise<Record<string, unknown>>;
   uploadAttachment(name: string, bytes: Uint8Array | string, mediaType?: string): Promise<AttachmentRecord>;
+  complete(input: CompletionInput): Promise<CompletionResult>;
   session(sessionId: string): Session;
   stopHost(): void;
 }

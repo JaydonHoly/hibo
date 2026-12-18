@@ -154,6 +154,15 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(snapshot["turns"][0]["status"], "canceled")
         self.assertEqual(snapshot["turns"][1]["final_text"], "echo:say hello now|users:1")
 
+    def test_complete(self):
+        result = self.client.complete("title me", system="short titles", thinking="off")
+        self.assertEqual(result["text"], "echo:title me|users:1")
+        self.assertEqual(result["finish"], "normal")
+        self.assertEqual(result["usage"], {"input_tokens": 10, "output_tokens": 3})
+        with self.assertRaises(AgentError) as context:
+            self.client.complete("   ")
+        self.assertEqual(context.exception.code, "invalid_argument")
+
     def test_next_turn_and_attachments(self):
         session = self.client.session("py-next")
         session.submit_message(new_client_id(), "call sleep please")

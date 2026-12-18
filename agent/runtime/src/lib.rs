@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use sdk::{
-    Agent, AgentConfig, AgentError, AttachmentRecord, BlockedInfo, LiveEvent, MessageReceipt,
-    ModelConfig, SessionRun, SessionSnapshot, SkillsAgentConfig, TurnSnapshot, TurnSummary,
-    UserInput,
+    Agent, AgentConfig, AgentError, AttachmentRecord, BlockedInfo, CompletionRequest, LiveEvent,
+    MessageReceipt, ModelConfig, SessionRun, SessionSnapshot, SkillsAgentConfig, TurnSnapshot,
+    TurnSummary, UserInput,
 };
 
 pub use agent_core::{

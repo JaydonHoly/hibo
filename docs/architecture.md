@@ -251,7 +251,7 @@ flowchart LR
 
 ## 7. 扩展点
 
-- **Rust SDK**：`agent-runtime::Agent` 提供 `open`、`open_with_model`、`submit_message`、`run_session`、`cancel_active_turn`、事件与快照查询、附件与清理。`AgentConfig` 是纯数据，可编程构造；TOML/home/CLI 归 `agent-config`。
+- **Rust SDK**：`agent-runtime::Agent` 提供 `open`、`open_with_model`、`submit_message`、`run_session`、`complete_once`、`cancel_active_turn`、事件与快照查询、附件与清理。`AgentConfig` 是纯数据，可编程构造；TOML/home/CLI 归 `agent-config`。Host 的 `POST /v1/complete` 复用同一一次性模型调用。
 - **模型客户端**：`agent-model` 实现 `Model` 与 `complete_stream`；自定义模型只实现 `complete` 也能工作，只是没有增量。
 - **工具**：`Agent` 默认装配内置工具与启用的记忆/Skill 工具；`Toolbox` 支持模型可见 `run` 与非模型 `invoke`。工具实现按领域放在对应 crate，注册与生命周期归组合根。
 - **存储**：`JsonlStore` 实现 Turn 日志、会话上下文、输入收件箱、公共事件与租约。高级自定义存储需遵守 `Store` 端口合同。

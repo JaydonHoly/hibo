@@ -22,7 +22,8 @@ graph TD
   MC -->|HTTPS + SSE| OA["OpenAI 兼容端点"]
   MC -->|HTTPS + SSE| AN["Anthropic Messages"]
   MC -.->|tracing 事件| LOG["agent-log：订阅者"]
-  RT["agent-runtime 组合根"] -->|build_model| MC
+  RT["agent-runtime（Agent::open）"] -->|Client::new(ClientSettings)| MC
+  RT -->|"complete_once：purpose=utility"| MC
   RT -->|TurnCtx.system_prompt| CORE
 ```
 
@@ -174,7 +175,7 @@ flowchart TD
 
 `ClientSettings::validate()` 是客户端配置约束的唯一实现：provider、URL 形态与凭据策略、模型 id、超时/请求体/输出上限、thinking/compat 组合与映射。runtime 配置校验调用同一函数并映射为现有 `CONFIG_*` 字段错误；`Client::new` 对直接库调用者也调用它。上下文窗口、输入模态、`max_tokens < context_window` 仍由 runtime 校验。静态配置在构造期之后不再重复校验；每次调用只校验动态 thinking 覆盖值。
 
-组合根用 `agent-runtime::build_model` 从选中的条目构造客户端。系统提示词由 `agent-core::DEFAULT_SYSTEM_PROMPT` 或用户配置解析后写入 `TurnCtx.system_prompt`，调用方在 `ModelRequest.system` 中传递；摘要调用使用 `SUMMARY_SYSTEM_PROMPT`。
+组合根在 `Agent::open` 中用选中的条目构造客户端。`Agent::complete_once` 复用同一个客户端执行一次性模型调用（`ModelCallPurpose::Utility`），使用调用方给出的 system、单条用户消息与可选 thinking 覆盖，不进入 Turn、存储或事件。系统提示词由 `agent-core::DEFAULT_SYSTEM_PROMPT` 或用户配置解析后写入 `TurnCtx.system_prompt`，调用方在 `ModelRequest.system` 中传递；摘要调用使用 `SUMMARY_SYSTEM_PROMPT`。
 
 ### 7.1 模型能力与兼容项
 
@@ -284,7 +285,6 @@ ModelRequest.thinking
 | 模型目录与能力发现 | 由配置显式给出，不做自动发现 |
 | OAuth 与凭据存储 | 只用配置文件中的 api_key |
 | 上下文压缩 | 由 `agent-core` 上下文管理与 `agent-runtime` 编排；本模块只做输入上限兜底 |
-| `agent-api` 错误码映射 | `turn.error.model_code` 已在 API 合同定义；`agent-api` 尚未实现，HTTP 状态映射随 API 落地执行 |
 
 ## 11. 验证
 

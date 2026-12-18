@@ -11,6 +11,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
+_DEFAULT_TIMEOUT = object()
+
 
 class AgentError(Exception):
     def __init__(self, code="internal", message="agent host error", retryable=False, status=0, request_id=""):
@@ -104,8 +106,10 @@ class AgentClient:
         if self._process is not None and self._process.poll() is None:
             self._process.kill()
 
-    def _request(self, method, route, body=None, headers=None, raw=None, timeout=None):
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout or self.timeout)
+    def _request(self, method, route, body=None, headers=None, raw=None, timeout=_DEFAULT_TIMEOUT):
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = self.timeout
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         request_headers = {"Authorization": f"Bearer {self.token}"}
         if headers:
             request_headers.update(headers)
@@ -157,6 +161,14 @@ class AgentClient:
             raw=data,
             headers={"Content-Type": media_type, "X-File-Name": safe_name},
         )
+
+    def complete(self, prompt, system=None, thinking=None, timeout=None):
+        body = {"prompt": prompt}
+        if system is not None:
+            body["system"] = system
+        if thinking is not None:
+            body["thinking"] = thinking
+        return self._request("POST", "/v1/complete", body=body, timeout=timeout)
 
     def session(self, session_id):
         return Session(self, session_id)

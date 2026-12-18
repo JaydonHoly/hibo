@@ -1,12 +1,12 @@
 //! SDK 门面测试：多轮会话、收件箱、插话、终态、事件与可恢复阻塞。
 
 use agent_core::{
-    Delivery, Model, ModelDeltaSink, ModelError, ModelErrorKind, ModelRequest, ModelResponse,
-    TurnEnd, TurnStatus,
+    Delivery, FinishKind, Model, ModelCallPurpose, ModelDeltaSink, ModelError, ModelErrorKind,
+    ModelRequest, ModelResponse, TurnEnd, TurnStatus, Usage,
 };
 use agent_model::{ClientSettings, ModelCompat};
 use agent_runtime::{
-    Agent, AgentConfig, ModelConfig, SessionRun, UserInput,
+    Agent, AgentConfig, CompletionRequest, ModelConfig, SessionRun, UserInput,
 };
 use async_trait::async_trait;
 use std::collections::VecDeque;
@@ -14,9 +14,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Clone)]
+struct Captured {
+    system: String,
+    thinking: Option<String>,
+    purpose: ModelCallPurpose,
+    tools: usize,
+    messages: Vec<agent_core::Message>,
+}
+
 struct Scripted {
     queue: Mutex<VecDeque<Result<ModelResponse, ModelError>>>,
-    requests: Mutex<Vec<Vec<agent_core::Message>>>,
+    captured: Mutex<Vec<Captured>>,
     delay: Duration,
 }
 
@@ -24,7 +33,7 @@ impl Scripted {
     fn new(responses: Vec<Result<ModelResponse, ModelError>>) -> Self {
         Self {
             queue: Mutex::new(responses.into()),
-            requests: Mutex::new(Vec::new()),
+            captured: Mutex::new(Vec::new()),
             delay: Duration::ZERO,
         }
     }
@@ -35,17 +44,29 @@ impl Scripted {
     }
 
     fn requests(&self) -> Vec<Vec<agent_core::Message>> {
-        self.requests.lock().unwrap().clone()
+        self.captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|captured| captured.messages.clone())
+            .collect()
+    }
+
+    fn captured(&self) -> Vec<Captured> {
+        self.captured.lock().unwrap().clone()
     }
 }
 
 #[async_trait]
 impl Model for Scripted {
     async fn complete(&self, request: ModelRequest<'_>) -> Result<ModelResponse, ModelError> {
-        self.requests
-            .lock()
-            .unwrap()
-            .push(request.messages.to_vec());
+        self.captured.lock().unwrap().push(Captured {
+            system: request.system.to_owned(),
+            thinking: request.thinking.map(str::to_owned),
+            purpose: request.purpose,
+            tools: request.tools.len(),
+            messages: request.messages.to_vec(),
+        });
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
@@ -269,6 +290,96 @@ async fn auth_error_is_terminal_failed() {
         &record.event,
         agent_store::PublicEvent::TurnEnded { end: TurnEnd::Failed { code, .. }, .. } if code == "auth"
     )));
+}
+
+#[tokio::test]
+async fn complete_once_calls_model_without_session_state() {
+    let model = Arc::new(Scripted::new(vec![Ok(ModelResponse {
+        text: "short title".to_owned(),
+        reasoning: None,
+        thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        finish: FinishKind::Truncated,
+        usage: Some(Usage {
+            input_tokens: 12,
+            output_tokens: 3,
+        }),
+    })]));
+    let (agent, _root) = agent_with_model("complete", model.clone());
+    let response = agent
+        .complete_once(CompletionRequest {
+            system: "sys".to_owned(),
+            prompt: "make a title".to_owned(),
+            thinking: Some("off".to_owned()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.text, "short title");
+    assert_eq!(response.finish, FinishKind::Truncated);
+    assert_eq!(response.usage.unwrap().input_tokens, 12);
+    let captured = model.captured();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].system, "sys");
+    assert_eq!(captured[0].thinking.as_deref(), Some("off"));
+    assert_eq!(captured[0].purpose, ModelCallPurpose::Utility);
+    assert_eq!(captured[0].tools, 0);
+    assert_eq!(
+        captured[0].messages,
+        vec![agent_core::Message::User {
+            text: "make a title".to_owned(),
+            attachments: Vec::new(),
+        }]
+    );
+    assert!(agent.session_events("s1", 0).unwrap().is_empty());
+    assert!(agent.list_turns("s1").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn complete_once_validates_input_and_maps_model_errors() {
+    let model = Arc::new(Scripted::new(vec![Err(ModelError::new(
+        ModelErrorKind::RateLimited,
+        "slow down",
+    ))]));
+    let (agent, _root) = agent_with_model("complete-errors", model.clone());
+    let error = agent
+        .complete_once(CompletionRequest {
+            system: String::new(),
+            prompt: "  ".to_owned(),
+            thinking: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_argument");
+    let error = agent
+        .complete_once(CompletionRequest {
+            system: String::new(),
+            prompt: "hi".to_owned(),
+            thinking: Some("bogus".to_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_argument");
+    let error = agent
+        .complete_once(CompletionRequest {
+            system: String::new(),
+            prompt: "hi".to_owned(),
+            thinking: Some("   ".to_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_argument");
+    assert!(model.captured().is_empty());
+    let error = agent
+        .complete_once(CompletionRequest {
+            system: String::new(),
+            prompt: "hi".to_owned(),
+            thinking: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "rate_limited");
+    assert!(error.retryable);
+    assert_eq!(model.captured().len(), 1);
 }
 
 #[tokio::test]

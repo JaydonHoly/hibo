@@ -26,15 +26,15 @@ npm pack --prefix sdk/npm/hibo-win32-x64
 npm pack --prefix sdk/npm/hibo-linux-x64
 
 # 在 Windows 上打包 Linux 包会丢失可执行位，需要修正
-python sdk/npm/fix_tarball_mode.py sdk/npm/hibo-linux-x64/hibo-linux-x64-0.1.0.tgz
+python sdk/npm/fix_tarball_mode.py sdk/npm/hibo-linux-x64/hibo-linux-x64-0.2.0.tgz
 ```
 
 登录并发布：
 
 ```sh
-npm publish --registry=https://nexus.bjgongruan.com/repository/npm-hosted/ --access public sdk/npm/hibo-win32-x64/hibo-win32-x64-0.1.0.tgz
-npm publish --registry=https://nexus.bjgongruan.com/repository/npm-hosted/ --access public sdk/npm/hibo-linux-x64/hibo-linux-x64-0.1.0.tgz
-npm publish --registry=https://nexus.bjgongruan.com/repository/npm-hosted/ --access public sdk/typescript/hibo-0.1.0.tgz
+npm publish --registry=https://nexus.bjgongruan.com/repository/npm-hosted/ --access public sdk/npm/hibo-win32-x64/hibo-win32-x64-0.2.0.tgz
+npm publish --registry=https://nexus.bjgongruan.com/repository/npm-hosted/ --access public sdk/npm/hibo-linux-x64/hibo-linux-x64-0.2.0.tgz
+npm publish --registry=https://nexus.bjgongruan.com/repository/npm-hosted/ --access public sdk/typescript/hibo-0.2.0.tgz
 ```
 
 使用方在项目 `.npmrc` 中配置：

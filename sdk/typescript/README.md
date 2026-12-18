@@ -30,6 +30,7 @@ for await (const event of session.events()) {
 
 平台包由 npm 按 `os` / `cpu` 自动选择：`hibo-win32-x64`、`hibo-linux-x64`。
 
+直接调用模型：`client.complete({ prompt, system, thinking })`，不创建会话或 Turn。
 插话：`session.submitMessage({ clientId, text, delivery: "steer" | "interrupt" | "next_turn" })`。
 附件：`client.uploadAttachment("notes.txt", "text", "text/plain")`，然后传 `attachmentIds`。
 断线续传：`session.events({ after: cursor })` 或 `session.eventsJson({ after })`。

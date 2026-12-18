@@ -3,10 +3,10 @@
 use crate::Runtime;
 use agent_core::{
     estimate_tokens, AcquireError, CompactionTrigger, ContentPart, ContextLimits, Delivery,
-    EndReason, HookDecision, Lease, LeaseState, Limits, Memory, Message, Model, ModelDelta,
-    ModelDeltaSink, ModelErrorKind, ModelResponse, Observation, Outcome, Store, Tool, ToolAccess,
-    ToolError, TurnCtx, TurnEnd, TurnError, TurnHook, TurnState, TurnStatus, Usage,
-    DEFAULT_SYSTEM_PROMPT,
+    EndReason, HookDecision, Lease, LeaseState, Limits, Memory, Message, Model, ModelCallPurpose,
+    ModelDelta, ModelDeltaSink, ModelErrorKind, ModelRequest, ModelResponse, Observation, Outcome,
+    Store, Tool, ToolAccess, ToolError, TurnCtx, TurnEnd, TurnError, TurnHook, TurnState,
+    TurnStatus, Usage, DEFAULT_SYSTEM_PROMPT,
 };
 use agent_media::{MediaCaps, MediaStore};
 use agent_model::ClientSettings;
@@ -94,6 +94,14 @@ pub struct UserInput {
     pub text: String,
     #[serde(default)]
     pub attachment_ids: Vec<String>,
+}
+
+/// 一次性模型调用的输入。`system` 为空时不发送系统提示词。
+#[derive(Clone, Debug)]
+pub struct CompletionRequest {
+    pub system: String,
+    pub prompt: String,
+    pub thinking: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -252,6 +260,7 @@ pub struct Agent {
     media: MediaStore,
     media_caps: MediaCaps,
     tools: Option<agent_tools::StandardTools>,
+    model: Arc<dyn Model>,
     runtime: Runtime,
     live: broadcast::Sender<LiveEvent>,
     active: Mutex<HashMap<String, CancellationToken>>,
@@ -333,7 +342,7 @@ impl Agent {
         });
         let mut runtime = Runtime::new(
             observing,
-            model,
+            model.clone(),
             toolbox,
             config.limits,
             config.call_timeout,
@@ -368,6 +377,7 @@ impl Agent {
             media,
             media_caps,
             tools: Some(standard),
+            model,
             runtime,
             live,
             active: Mutex::new(HashMap::new()),
@@ -379,6 +389,42 @@ impl Agent {
 
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// 一次性模型调用。复用配置中的模型客户端，不创建会话、Turn、事件或持久数据。
+    pub async fn complete_once(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<ModelResponse, AgentError> {
+        if request.prompt.trim().is_empty() {
+            return Err(AgentError::invalid("prompt is empty"));
+        }
+        if let Some(level) = request.thinking.as_deref() {
+            self.config
+                .model
+                .settings
+                .validate_thinking_override(level)
+                .map_err(|error| AgentError::invalid(error.message))?;
+        }
+        let messages = [Message::User {
+            text: request.prompt,
+            attachments: Vec::new(),
+        }];
+        let cancel = CancellationToken::new();
+        let turn_id = next_completion_id();
+        let model_request = ModelRequest {
+            turn_id: &turn_id,
+            step: 0,
+            purpose: ModelCallPurpose::Utility,
+            system: &request.system,
+            thinking: request.thinking.as_deref(),
+            messages: &messages,
+            tools: &[],
+            cancel: &cancel,
+        };
+        self.model.complete(model_request).await.map_err(|error| {
+            AgentError::new(error.kind.code(), error.message).retryable(error.kind.retryable())
+        })
     }
 
     pub fn store(&self) -> &Arc<JsonlStore> {
@@ -1074,6 +1120,15 @@ fn build_media_caps(config: &AgentConfig) -> MediaCaps {
         max_text_bytes: context_text_bytes.min(inline),
         ..defaults
     }
+}
+
+fn next_completion_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "complete-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 fn turn_id_for_message(session: &str, message_id: &str) -> String {

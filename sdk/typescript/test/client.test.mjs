@@ -112,6 +112,17 @@ test("next_turn waits for the active turn", async () => {
   assert.equal(snapshot.turns[1].final_text, "echo:after waiting|users:2");
 });
 
+test("complete calls the model without a session", async () => {
+  const result = await client.complete({ prompt: "title me", system: "short titles", thinking: "off" });
+  assert.equal(result.text, "echo:title me|users:1");
+  assert.equal(result.finish, "normal");
+  assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 3 });
+  await assert.rejects(
+    () => client.complete({ prompt: "   " }),
+    (error) => error instanceof AgentError && error.code === "invalid_argument",
+  );
+});
+
 test("attachment upload and message reference", async () => {
   const session = client.session("ts-attach");
   const attachment = await client.uploadAttachment("notes.txt", "hello attachment", "text/plain");

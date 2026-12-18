@@ -60,10 +60,41 @@ Host 只负责协议转换、认证、调度和进程生命周期。会话元数
     "delivery":["steer","interrupt","next_turn"],
     "streaming":{"deltas":true,"cursor_replay":true},
     "attachments":true,
+    "complete":true,
     "max_attachment_bytes":67108864
   }
 }
 ```
+
+### `POST /v1/complete`
+
+一次性模型补全。使用当前配置的模型与凭据，不创建会话、Turn、事件或任何持久数据，也不加载 Agent 系统提示词、工具、附件或会话历史。
+
+请求：
+
+```json
+{"system":"给出简短标题","prompt":"...","thinking":"off"}
+```
+
+- `prompt` 必填且非空白；缺失、非字符串或空白返回 `400 invalid_argument`。
+- `system` 可选，字符串；缺省为空表示不发送系统提示词。
+- `thinking` 可选，字符串；取值同模型配置的 thinking 级别。缺省用模型默认值，`off` 关闭 thinking。非法或不适用于当前模型的取值返回 `400 invalid_argument`。
+- 未知字段忽略。
+
+返回 `200`：
+
+```json
+{
+  "text":"...",
+  "finish":"normal",
+  "usage":{"input_tokens":10,"output_tokens":3}
+}
+```
+
+- `finish` 为 `normal` 或 `truncated`。
+- 供应商未返回用量时 `usage` 为 `null`。
+- 请求不幂等，不带重试去重键；每次请求执行一次补全（模型客户端内部按配置重试）。
+- 模型调用失败直接返回错误，不写会话事件。HTTP 状态见第 6 节。
 
 ### `POST /v1/attachments`
 
@@ -241,13 +272,18 @@ Host 只负责协议转换、认证、调度和进程生命周期。会话元数
 | 409 | `idempotency_conflict` | 同一 `client_id` 复用不同输入 |
 | 409 | `busy` | 会话被其他执行者持有 |
 | 413 | `payload_too_large` | 请求体超限 |
+| 413 | `context_too_large` | 模型请求体或上下文超限 |
+| 429 | `rate_limited` | 模型供应商限流 |
 | 500 | `storage_error` / `internal` / `configuration_error` | 内部或存储错误 |
+| 502 | `auth` / `network` / `incomplete` / `server` / `protocol` | 模型调用失败 |
+| 504 | `timeout` | 模型调用超时 |
 
 `retryable` 是服务端判断。异步 Turn 的模型/执行错误在 `202` 之后通过事件送达，不改变 HTTP 状态。
 
 ## 7. 幂等与顺序
 
 - `POST messages` 使用 `client_id` 幂等；重试必须复用同一值。
+- `POST /v1/complete` 不幂等；每次请求执行一次模型补全。
 - 附件按内容寻址幂等。
 - `cancel`、`resume`、`GET` 幂等。
 - 输入按收件箱 `seq` 顺序处理。每一条消息恰好被消费一次：作为某 Turn 初始输入，或作为 `steer` 并入某 Turn。

@@ -54,6 +54,8 @@ for event in session.events():
 
 Java 客户端位于 `sdk/java`，只依赖 JDK 17 标准库，编译与用法见 `sdk/java/README.md`。
 
+直接调用模型（不创建会话或 Turn）：Host 提供 `POST /v1/complete`，各语言客户端提供 `client.complete(...)`，Rust 提供 `Agent::complete_once`。协议见 [docs/specs/API.md](docs/specs/API.md)。
+
 ## 插话语义
 
 - `steer`：运行中在下一个模型调用前并入当前 Turn；Turn 即将结束时成为下一 Turn 首条输入。

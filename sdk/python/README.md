@@ -21,6 +21,7 @@ finally:
     stream.close()
 ```
 
+直接调用模型：`client.complete(prompt, system=None, thinking=None)`，不创建会话或 Turn。
 插话：`session.submit_message(client_id, text, delivery="steer" | "interrupt" | "next_turn")`。
 附件：`client.upload_attachment("notes.txt", b"...", "text/plain")`，然后传 `attachment_ids=[...]`。
 断线续传：`session.events(after=cursor)` 或 `session.events_json(after=...)`。

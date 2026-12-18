@@ -86,7 +86,47 @@ input = ["text"]
         base = f"http://127.0.0.1:{info['port']}"
         token = info["token"]
         print("health", http(base + "/health"))
-        print("info", http(base + "/v1/info", token))
+        status, info_body = http(base + "/v1/info", token)
+        print("info", status, info_body)
+        assert status == 200 and json.loads(info_body)["capabilities"].get("complete") is True
+        status, body = http(
+            base + "/v1/complete",
+            token,
+            method="POST",
+            body={"prompt": "title me", "system": "short titles", "thinking": "off"},
+        )
+        print("complete", status, body)
+        assert status == 200, (status, body)
+        completed = json.loads(body)
+        assert completed["text"] == "echo:title me|users:1", completed
+        assert completed["finish"] == "normal", completed
+        assert completed["usage"] == {"input_tokens": 10, "output_tokens": 3}, completed
+        status, body = http(base + "/v1/complete", token, method="POST", body={"prompt": "no usage"})
+        print("complete no usage", status, body)
+        assert status == 200, (status, body)
+        completed = json.loads(body)
+        assert completed["text"] == "echo:no usage|users:1", completed
+        assert completed["usage"] is None, completed
+        status, body = http(base + "/v1/complete", token, method="POST", body={"prompt": "   "})
+        print("complete invalid", status, body)
+        assert status == 400 and json.loads(body)["error"]["code"] == "invalid_argument", (status, body)
+        status, body = http(
+            base + "/v1/complete", token, method="POST", body={"prompt": "hi", "thinking": "   "}
+        )
+        print("complete blank thinking", status, body)
+        assert status == 400 and json.loads(body)["error"]["code"] == "invalid_argument", (status, body)
+        status, body = http(
+            base + "/v1/complete", token, method="POST", body={"prompt": "mock auth failure"}
+        )
+        print("complete model error", status, body)
+        assert status == 502, (status, body)
+        error = json.loads(body)["error"]
+        assert error["code"] == "auth" and error["retryable"] is False, error
+        status, body = http(base + "/v1/complete", method="POST", body={"prompt": "no token"})
+        assert status == 401, (status, body)
+        turns_dir = os.path.join(home, "data", "turns")
+        if os.path.isdir(turns_dir):
+            assert not os.listdir(turns_dir), os.listdir(turns_dir)
         status, body = http(
             base + "/v1/sessions/s1/messages",
             token,

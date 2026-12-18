@@ -153,14 +153,39 @@ public class AgentClient implements AutoCloseable {
                 String.valueOf(map.get("artifact")));
     }
 
+    public CompletionResult complete(String prompt) {
+        return complete(prompt, null, null);
+    }
+
+    public CompletionResult complete(String prompt, String system, String thinking) {
+        Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("prompt", prompt);
+        if (system != null) body.put("system", system);
+        if (thinking != null) body.put("thinking", thinking);
+        // Wait for the Host model call budget; do not impose a shorter client timeout.
+        Map<String, Object> map = requestObject("POST", "/v1/complete", body, null, null);
+        Object usageValue = map.get("usage");
+        Usage usage = null;
+        if (usageValue instanceof Map<?, ?> usageMap) {
+            long input = usageMap.get("input_tokens") instanceof Number number ? number.longValue() : 0L;
+            long output = usageMap.get("output_tokens") instanceof Number number ? number.longValue() : 0L;
+            usage = new Usage(input, output);
+        }
+        return new CompletionResult(String.valueOf(map.get("text")), String.valueOf(map.get("finish")), usage);
+    }
+
     public Session session(String sessionId) {
         return new Session(this, sessionId);
     }
 
     Map<String, Object> requestObject(String method, String route, Object body, byte[] raw) {
+        return requestObject(method, route, body, raw, Duration.ofSeconds(120));
+    }
+
+    private Map<String, Object> requestObject(String method, String route, Object body, byte[] raw, Duration timeout) {
         HttpRequest.Builder builder = authorize(HttpRequest.newBuilder(URI.create(baseUrl + route)))
-                .timeout(Duration.ofSeconds(120))
                 .header("Accept", "application/json");
+        if (timeout != null) builder.timeout(timeout);
         byte[] bytes = null;
         if (raw != null) {
             bytes = raw;

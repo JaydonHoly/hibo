@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-config",
  "agent-core",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "agent-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
  "agent-log",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agent-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "agent-log"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "tracing",
@@ -60,14 +60,14 @@ dependencies = [
 
 [[package]]
 name = "agent-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
 ]
 
 [[package]]
 name = "agent-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
  "async-trait",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "agent-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
  "async-trait",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "agent-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
  "agent-media",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "agent-skills"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
  "agent-store",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "agent-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
  "async-trait",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "agent-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-core",
  "async-trait",

@@ -73,6 +73,7 @@ input = ["text"]
             client = AgentClient.connectHome(home.toString());
 
             testHealthInfoAuth();
+            testComplete();
             testMultiTurn();
             testIdempotencyAndEvents();
             testSteer();
@@ -119,6 +120,20 @@ input = ["text"]
             unauthorized = "unauthorized".equals(error.getCode());
         }
         check(unauthorized, "wrong token must be unauthorized");
+    }
+
+    private static void testComplete() {
+        CompletionResult result = client.complete("title me", "short titles", "off");
+        check("echo:title me|users:1".equals(result.text()), "complete text");
+        check("normal".equals(result.finish()), "complete finish");
+        check(result.usage() != null && result.usage().inputTokens() == 10 && result.usage().outputTokens() == 3, "complete usage");
+        boolean invalid = false;
+        try {
+            client.complete("   ");
+        } catch (AgentException error) {
+            invalid = "invalid_argument".equals(error.getCode());
+        }
+        check(invalid, "blank prompt invalid");
     }
 
     @SuppressWarnings("unchecked")

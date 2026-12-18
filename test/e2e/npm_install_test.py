@@ -30,8 +30,8 @@ def wait_file(path, timeout=15):
 
 def main():
     platform = "hibo-win32-x64" if os.name == "nt" else "hibo-linux-x64"
-    tgz_platform = ROOT / "sdk" / "npm" / platform / f"{platform}-0.1.0.tgz"
-    tgz_main = ROOT / "sdk" / "typescript" / "hibo-0.1.0.tgz"
+    tgz_platform = ROOT / "sdk" / "npm" / platform / f"{platform}-0.2.0.tgz"
+    tgz_main = ROOT / "sdk" / "typescript" / "hibo-0.2.0.tgz"
     if not tgz_platform.exists() or not tgz_main.exists():
         print("tarballs missing; run npm pack first", file=sys.stderr)
         return 2
@@ -91,8 +91,14 @@ try {
     console.error("unexpected answer", text);
     process.exit(1);
   }
+  const completion = await client.complete({ prompt: "hello from npm", system: "release check", thinking: "off" });
+  if (completion.text !== "echo:hello from npm|users:1") {
+    console.error("unexpected completion", completion);
+    process.exit(1);
+  }
   console.log("binary=" + resolveHostBinary());
   console.log("answer=" + text);
+  console.log("completion=" + completion.text);
 } finally {
   client.stopHost();
 }

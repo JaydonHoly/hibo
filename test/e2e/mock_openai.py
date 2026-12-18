@@ -83,6 +83,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         messages = request.get("messages", [])
+        if "mock auth failure" in last_user(messages).lower():
+            payload = json.dumps({"error": {"message": "mock auth rejected"}}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         decision = decide(messages)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -135,9 +144,10 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 send(f"data: {json.dumps(event)}\n\n")
                 time.sleep(0.02)
-            send(
-                'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\n'
-            )
+            final = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+            if "no usage" not in text.lower():
+                final["usage"] = {"prompt_tokens": 10, "completion_tokens": 3}
+            send(f"data: {json.dumps(final)}\n\n")
             send("data: [DONE]\n\n")
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
