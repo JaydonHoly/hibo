@@ -15,12 +15,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
-const PROTOCOL_VERSION: u32 = 1;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const HEARTBEAT_SECONDS: u64 = 15;
@@ -38,8 +37,6 @@ pub struct Host {
     pub port: u16,
     pub home: PathBuf,
     pub workspace: PathBuf,
-    pub model_name: String,
-    pub started: Instant,
     pub api_file: PathBuf,
     _lock: File,
 }
@@ -51,7 +48,6 @@ impl Host {
             .map_err(|error| format!("resolve workspace: {error}"))?;
         prepare_home(&home).map_err(|error| error.to_string())?;
         let loaded = Config::load(&home).map_err(|error| error.to_string())?;
-        let model_name = loaded.config.agent.model.clone();
         let agent = Agent::open(loaded.config.agent_config(&workspace))
             .map_err(|error| error.to_string())?;
         let agent = Arc::new(agent);
@@ -76,8 +72,6 @@ impl Host {
         let api_file = home.join("run").join("api.json");
         let started_at = ms_to_rfc(now_ms());
         let info = json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol": PROTOCOL_VERSION,
             "pid": std::process::id(),
             "port": port,
             "home": home.display().to_string(),
@@ -96,8 +90,6 @@ impl Host {
             port,
             home,
             workspace,
-            model_name,
-            started: Instant::now(),
             api_file,
             _lock: lock,
         })
@@ -393,13 +385,7 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
     let path = request.path.clone();
 
     if method == "GET" && path == "/health" {
-        let body = json!({
-            "status": "ok",
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol": PROTOCOL_VERSION,
-            "uptime_s": host.started.elapsed().as_secs(),
-        });
-        let _ = write_json(&mut stream, 200, &body).await;
+        let _ = write_json(&mut stream, 200, &json!({"status": "ok"})).await;
         return Ok(());
     }
 
@@ -409,29 +395,7 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
         .filter(|segment| !segment.is_empty())
         .collect();
     match (method.as_str(), segments.as_slice()) {
-        ("GET", ["v1", "info"]) => {
-            let caps = host.agent.media_caps();
-            let max_attachment = caps
-                .max_image_bytes
-                .max(caps.max_audio_bytes)
-                .max(caps.max_text_bytes)
-                .max(caps.max_other_bytes)
-                .max(caps.max_video_bytes);
-            let body = json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": PROTOCOL_VERSION,
-                "model": host.model_name,
-                "capabilities": {
-                    "delivery": ["steer", "interrupt", "next_turn"],
-                    "streaming": {"deltas": true, "cursor_replay": true},
-                    "attachments": true,
-                    "complete": true,
-                    "max_attachment_bytes": max_attachment,
-                },
-            });
-            let _ = write_json(&mut stream, 200, &body).await;
-        }
-        ("POST", ["v1", "complete"]) => {
+        ("POST", ["complete"]) => {
             match parse_complete_request(&request.body) {
                 Ok(completion) => match host.agent.complete_once(completion).await {
                     Ok(response) => {
@@ -468,7 +432,7 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                 }
             }
         }
-        ("POST", ["v1", "attachments"]) => {
+        ("POST", ["attachments"]) => {
             let name = request
                 .headers
                 .get("x-file-name")
@@ -477,8 +441,13 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
             let media_type = request.headers.get("content-type").map(String::as_str);
             match host.agent.add_attachment(&name, media_type, &request.body) {
                 Ok(record) => {
-                    let _ = write_json(&mut stream, 201, &serde_json::to_value(record).unwrap())
-                        .await;
+                    let body = json!({
+                        "id": record.attachment_id,
+                        "name": record.name,
+                        "media_type": record.media_type,
+                        "size": record.size,
+                    });
+                    let _ = write_json(&mut stream, 201, &body).await;
                 }
                 Err(error) => {
                     let status = status_for_error(&error);
@@ -494,7 +463,7 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                 }
             }
         }
-        ("POST", ["v1", "sessions", session, "messages"]) => {
+        ("POST", ["sessions", session, "messages"]) => {
             match parse_message_request(&request.body) {
                 Ok((client_id, delivery, input)) => {
                     match host
@@ -507,7 +476,6 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                             let body = json!({
                                 "message_id": receipt.message_id,
                                 "seq": receipt.seq,
-                                "accepted_at": ms_to_rfc(receipt.accepted_at),
                             });
                             let _ = write_json(&mut stream, 202, &body).await;
                         }
@@ -538,7 +506,7 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                 }
             }
         }
-        ("POST", ["v1", "sessions", session, "cancel"]) => {
+        ("POST", ["sessions", session, "cancel"]) => {
             match host.agent.cancel_active_turn(session).await {
                 Ok(status) => {
                     let label = match status {
@@ -548,12 +516,7 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                         Some(TurnStatus::Failed) => "failed",
                         None => "idle",
                     };
-                    let _ = write_json(
-                        &mut stream,
-                        202,
-                        &json!({"session_id": session, "status": label}),
-                    )
-                    .await;
+                    let _ = write_json(&mut stream, 202, &json!({"status": label})).await;
                 }
                 Err(error) => {
                     let status = status_for_error(&error);
@@ -569,21 +532,39 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                 }
             }
         }
-        ("POST", ["v1", "sessions", session, "resume"]) => {
+        ("POST", ["sessions", session, "resume"]) => {
             host.scheduler.wake(session);
-            let _ = write_json(
-                &mut stream,
-                202,
-                &json!({"session_id": session, "accepted": true}),
-            )
-            .await;
+            let _ = write_json(&mut stream, 202, &json!({"accepted": true})).await;
         }
-        ("GET", ["v1", "sessions", session]) => {
+        ("GET", ["sessions", session]) => {
             match host.agent.session_snapshot(session).await {
                 Ok(snapshot) => {
-                    let mut value = serde_json::to_value(snapshot).unwrap();
-                    convert_turn_timestamps(&mut value);
-                    let _ = write_json(&mut stream, 200, &value).await;
+                    let turns: Vec<Value> = snapshot
+                        .turns
+                        .into_iter()
+                        .map(|turn| {
+                            json!({
+                                "turn_id": turn.turn_id,
+                                "status": turn.status,
+                                "text": turn.final_text,
+                                "usage": turn.usage,
+                            })
+                        })
+                        .collect();
+                    let blocked = snapshot.blocked.map(|blocked| {
+                        json!({
+                            "turn_id": blocked.turn_id,
+                            "code": blocked.code,
+                            "message": blocked.message,
+                            "retryable": blocked.retryable,
+                        })
+                    });
+                    let _ = write_json(
+                        &mut stream,
+                        200,
+                        &json!({"turns": turns, "blocked": blocked}),
+                    )
+                    .await;
                 }
                 Err(error) => {
                     let status = status_for_error(&error);
@@ -599,7 +580,7 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                 }
             }
         }
-        ("DELETE", ["v1", "sessions", session, "data"]) => {
+        ("DELETE", ["sessions", session]) => {
             match host.agent.purge_session_data(session) {
                 Ok(()) => {
                     let _ = write_empty(&mut stream, 204).await;
@@ -618,33 +599,19 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
                 }
             }
         }
-        ("GET", ["v1", "sessions", session, "events"]) => {
+        ("GET", ["sessions", session, "events"]) => {
             let after = cursor_from_request(&request);
             let sse = accepts_sse(&request.headers);
-            let _ = stream_session_events(&mut stream, &host, session, after, sse, None).await;
-        }
-        ("GET", ["v1", "turns", turn]) => match host.agent.turn_snapshot(turn).await {
-            Ok(snapshot) => {
-                let _ = write_json(&mut stream, 200, &serde_json::to_value(snapshot).unwrap())
-                    .await;
-            }
-            Err(error) => {
-                let status = status_for_error(&error);
-                let _ = write_error(
-                    &mut stream,
-                    status,
-                    &error.code,
-                    &error.message,
-                    error.retryable,
-                    &request_id,
-                )
-                .await;
-            }
-        },
-        ("GET", ["v1", "turns", turn, "events"]) => {
-            let after = cursor_from_request(&request);
-            let sse = accepts_sse(&request.headers);
-            let _ = stream_turn_events(&mut stream, &host, turn, after, sse).await;
+            let turn_filter = request.query.get("turn_id").map(String::as_str);
+            let _ = stream_session_events(
+                &mut stream,
+                &host,
+                session,
+                after,
+                sse,
+                turn_filter,
+            )
+            .await;
         }
         _ => {
             let _ = write_error(
@@ -707,44 +674,58 @@ fn parse_complete_request(body: &[u8]) -> Result<CompletionRequest, String> {
     })
 }
 
+fn next_client_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "auto-{}-{}",
+        now_ms(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 fn parse_message_request(body: &[u8]) -> Result<(String, Delivery, UserInput), String> {
-    let value: Value = serde_json::from_slice(body).map_err(|error| format!("invalid JSON: {error}"))?;
+    let value: Value =
+        serde_json::from_slice(body).map_err(|error| format!("invalid JSON: {error}"))?;
     let object = value
         .as_object()
         .ok_or_else(|| "request body must be a JSON object".to_owned())?;
-    let client_id = object
-        .get("client_id")
+    let client_id = match object.get("client_id") {
+        None | Some(Value::Null) => next_client_id(),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err("client_id must not be empty".to_owned());
+            }
+            trimmed.to_owned()
+        }
+        Some(_) => return Err("client_id must be a string".to_owned()),
+    };
+    let delivery = match object
+        .get("delivery")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "client_id is required".to_owned())?
-        .to_owned();
-    let delivery = match object.get("delivery").and_then(Value::as_str).unwrap_or("steer") {
+        .unwrap_or("steer")
+    {
         "steer" => Delivery::Steer,
         "interrupt" => Delivery::Interrupt,
         "next_turn" => Delivery::NextTurn,
         other => return Err(format!("unsupported delivery: {other}")),
     };
-    let input_value = object
-        .get("input")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "input object is required".to_owned())?;
-    let text = input_value
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let attachment_ids = match input_value.get("attachment_ids") {
+    let text = match object.get("text") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err("text must be a string".to_owned()),
+    };
+    let attachment_ids = match object.get("attachments") {
         Some(Value::Array(items)) => items
             .iter()
             .map(|item| {
                 item.as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| "attachment_ids must be strings".to_owned())
+                    .ok_or_else(|| "attachments must be strings".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?,
         Some(Value::Null) | None => Vec::new(),
-        Some(_) => return Err("attachment_ids must be an array".to_owned()),
+        Some(_) => return Err("attachments must be an array".to_owned()),
     };
     Ok((
         client_id,
@@ -769,18 +750,6 @@ fn status_for_error(error: &AgentError) -> u16 {
     }
 }
 
-fn convert_turn_timestamps(value: &mut Value) {
-    if let Some(turns) = value.get_mut("turns").and_then(Value::as_array_mut) {
-        for turn in turns {
-            for field in ["started_at", "ended_at"] {
-                if let Some(ms) = turn.get(field).and_then(Value::as_u64) {
-                    turn[field] = Value::String(ms_to_rfc(ms));
-                }
-            }
-        }
-    }
-}
-
 fn record_envelope(record: &SessionEventRecord) -> Value {
     let mut data = serde_json::to_value(&record.event).unwrap_or(Value::Null);
     let event_type = data
@@ -790,12 +759,19 @@ fn record_envelope(record: &SessionEventRecord) -> Value {
         .replace('_', ".");
     if let Some(object) = data.as_object_mut() {
         object.remove("type");
+        object.remove("turn_id");
+        if event_type == "turn.ended" {
+            if let Some(Value::Object(end)) = object.remove("end") {
+                for (key, value) in end {
+                    object.insert(key, value);
+                }
+            }
+        }
     }
     json!({
-        "v": 1,
+        "seq": record.seq,
         "type": event_type,
         "ts": ms_to_rfc(record.ts),
-        "cursor": record.seq.to_string(),
         "turn_id": record.event.turn_id(),
         "data": data,
     })
@@ -824,10 +800,9 @@ fn delta_envelope(turn_id: &str, step: u32, attempt: u32, delta: &agent_runtime:
         data.insert("reasoning".to_owned(), Value::String(reasoning.clone()));
     }
     Some(json!({
-        "v": 1,
+        "seq": null,
         "type": "model.delta",
         "ts": ms_to_rfc(now_ms()),
-        "cursor": null,
         "turn_id": event_turn,
         "data": Value::Object(data),
     }))
@@ -879,6 +854,12 @@ async fn end_sse(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush().await
 }
 
+fn matches_turn(record: &SessionEventRecord, turn_filter: Option<&str>) -> bool {
+    turn_filter
+        .map(|turn| record.event.turn_id() == Some(turn))
+        .unwrap_or(true)
+}
+
 async fn stream_session_events(
     stream: &mut TcpStream,
     host: &Arc<Host>,
@@ -888,37 +869,31 @@ async fn stream_session_events(
     turn_filter: Option<&str>,
 ) -> Result<(), String> {
     if !sse {
-        let events = match turn_filter {
-            Some(turn) => host.agent.turn_events(turn, after).await,
-            None => host.agent.session_events(session, after),
-        }
-        .map_err(|error| error.to_string())?;
-        let next_cursor = events
-            .last()
-            .map(|record| record.seq.to_string())
-            .unwrap_or_else(|| after.to_string());
-        let envelopes: Vec<Value> = events.iter().map(record_envelope).collect();
-        write_json(
-            stream,
-            200,
-            &json!({"next_cursor": next_cursor, "events": envelopes}),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let events = host
+            .agent
+            .session_events(session, after)
+            .map_err(|error| error.to_string())?;
+        let envelopes: Vec<Value> = events
+            .iter()
+            .filter(|record| matches_turn(record, turn_filter))
+            .map(record_envelope)
+            .collect();
+        write_json(stream, 200, &json!({"events": envelopes}))
+            .await
+            .map_err(|error| error.to_string())?;
         return Ok(());
     }
     let mut receiver = host.agent.live_subscribe();
     begin_sse(stream)
         .await
         .map_err(|error| error.to_string())?;
-    let replay = match turn_filter {
-        Some(turn) => host.agent.turn_events(turn, after).await,
-        None => host.agent.session_events(session, after),
-    }
-    .map_err(|error| error.to_string())?;
+    let replay = host
+        .agent
+        .session_events(session, after)
+        .map_err(|error| error.to_string())?;
     let mut last_seq = after;
     for record in &replay {
-        if record.seq <= last_seq {
+        if record.seq <= last_seq || !matches_turn(record, turn_filter) {
             continue;
         }
         send_durable_sse(stream, record)
@@ -936,10 +911,8 @@ async fn stream_session_events(
                         if event_session != session || record.seq <= last_seq {
                             continue;
                         }
-                        if let Some(turn) = turn_filter {
-                            if record.event.turn_id() != Some(turn) {
-                                continue;
-                            }
+                        if !matches_turn(&record, turn_filter) {
+                            continue;
                         }
                         if send_durable_sse(stream, &record).await.is_err() {
                             break;
@@ -963,12 +936,9 @@ async fn stream_session_events(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let replay = match turn_filter {
-                            Some(turn) => host.agent.turn_events(turn, last_seq).await,
-                            None => host.agent.session_events(session, last_seq),
-                        }.unwrap_or_default();
+                        let replay = host.agent.session_events(session, last_seq).unwrap_or_default();
                         for record in &replay {
-                            if record.seq <= last_seq {
+                            if record.seq <= last_seq || !matches_turn(record, turn_filter) {
                                 continue;
                             }
                             if send_durable_sse(stream, record).await.is_err() {
@@ -989,22 +959,6 @@ async fn stream_session_events(
     }
     let _ = end_sse(stream).await;
     Ok(())
-}
-
-async fn stream_turn_events(
-    stream: &mut TcpStream,
-    host: &Arc<Host>,
-    turn: &str,
-    after: u64,
-    sse: bool,
-) -> Result<(), String> {
-    let snapshot = host
-        .agent
-        .turn_snapshot(turn)
-        .await
-        .map_err(|error| error.to_string())?;
-    let session = snapshot.session_id;
-    stream_session_events(stream, host, &session, after, sse, Some(turn)).await
 }
 
 #[cfg(test)]
@@ -1041,6 +995,28 @@ mod tests {
         assert!(parse_complete_request(br#"{"prompt":"hi","system":1}"#).is_err());
         assert!(parse_complete_request(br#"{"prompt":"hi","thinking":1}"#).is_err());
         assert!(parse_complete_request(b"[]").is_err());
+    }
+
+    #[test]
+    fn message_request_is_flat_and_client_id_is_optional() {
+        let (client_id, delivery, input) =
+            parse_message_request(br#"{"text":"hi","attachments":["att_1"]}"#).unwrap();
+        assert!(!client_id.is_empty());
+        assert_eq!(delivery, Delivery::Steer);
+        assert_eq!(input.text, "hi");
+        assert_eq!(input.attachment_ids, vec!["att_1"]);
+
+        let (client_id, delivery, input) = parse_message_request(
+            br#"{"client_id":"c1","delivery":"interrupt","text":"stop"}"#,
+        )
+        .unwrap();
+        assert_eq!(client_id, "c1");
+        assert_eq!(delivery, Delivery::Interrupt);
+        assert_eq!(input.text, "stop");
+
+        assert!(parse_message_request(br#"{"text":1}"#).is_err());
+        assert!(parse_message_request(br#"{"text":"hi","attachments":[1]}"#).is_err());
+        assert!(parse_message_request(br#"{"client_id":"  ","text":"hi"}"#).is_err());
     }
 }
 

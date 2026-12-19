@@ -92,6 +92,15 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if "mock rate limit" in last_user(messages).lower():
+            payload = json.dumps({"error": {"message": "mock rate limited"}}).encode("utf-8")
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         decision = decide(messages)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

@@ -9,8 +9,8 @@ AgentClient client = AgentClient.connectHome("/home/user/.hibo");
 // 或：AgentClient.connect("http://127.0.0.1:54321")
 // 或：AgentClient.launch(home, workspace, binary)
 Session session = client.session("my-session");
-session.submitMessage(AgentClient.newClientId(), "你好");
-var snapshot = session.waitForIdle(15000);
+TurnResult reply = session.ask("你好");
+System.out.println(reply.text());
 
 EventStream stream = session.events(0);
 try {
@@ -21,12 +21,14 @@ try {
 } finally {
     stream.close();
 }
+client.close();
 ```
 
 直接调用模型：`client.complete(prompt, system, thinking)`，不创建会话或 Turn。
-插话：`session.submitMessage(clientId, text, "steer" | "interrupt" | "next_turn", List.of())`。
-附件：`client.uploadAttachment("notes.txt", bytes, "text/plain")`。
-断线续传：`session.events(cursor)` 或 `session.eventsJson(cursor)`。
+发送消息：`session.send(text, attachments, delivery, clientId)`；`delivery` 为 `steer` | `interrupt` | `next_turn`。
+等待回答：`session.ask(text, attachments)`。
+附件：`client.uploadAttachment("notes.txt", bytes, "text/plain")`，返回 `AttachmentRecord(id, name, mediaType, size)`。
+断线续传：`session.events(after)` 或 `session.events(after, turnId)`。
 
 编译与测试：
 

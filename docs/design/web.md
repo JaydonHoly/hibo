@@ -115,7 +115,7 @@ Node 缺少必需变量时拒绝启动，并打印缺失项。开发模式例外
 3. Windows：创建 Job Object，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，把启动器自身加入。
 4. 加载并校验配置。
 5. `agent-api` 绑定 `127.0.0.1:0`，取得实际端口。
-6. 原子写入 `run/api.json`：`{version, protocol, pid, port, home, workspace, started_at}`，权限 `0600`。
+6. 原子写入 `run/api.json`：`{pid, port, home, workspace, started_at}`，权限 `0600`。
 7. 启动 Node 子进程，传入环境变量；stdout/stderr 追加到 `logs/web.console.log`。
 8. 轮询 Node 的 `/healthz`，10 秒内未就绪则记录失败并重启一次。
 9. 按配置打开浏览器。
@@ -208,7 +208,7 @@ BFF 是“为这一个前端服务的边缘层”，只做组合与转发。参�
 - 重新实现 turn 状态机、重试或配额。
 - 在 BFF 内合并多个 turn 的事件流。
 
-客户端缓存（React Query 等）是派生数据：收到 SSE 事件时失效或更新，重连时以 `GET /v1/turns/{id}` 为准。
+客户端缓存（React Query 等）是派生数据：收到 SSE 事件时失效或更新，重连时以 `GET /sessions/{id}` 快照与事件回放为准。
 
 ## 8. SSE 转发
 
@@ -237,7 +237,7 @@ BFF 是“为这一个前端服务的边缘层”，只做组合与转发。参�
 flowchart LR
   U["用户输入"] --> B["浏览器"]
   B -->|POST /api/...| N["Node BFF"]
-  N -->|POST /v1/...| A["agent-api"]
+  N -->|POST /sessions/...| A["agent-api"]
   A --> R["Runtime.run_turn"]
   R --> S["Store"]
   R --> M["Model"]

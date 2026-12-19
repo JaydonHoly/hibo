@@ -126,7 +126,7 @@
 
 1. BFF 不持有领域状态。它只代理、转发 SSE、提供静态资源。
 2. 客户端缓存是派生数据。收到 SSE 事件时更新或失效。
-3. 重连或刷新时调用 `GET /v1/turns/{id}` 拉快照，以 Rust 为准。
+3. 重连或刷新时调用 `GET /sessions/{id}` 拉快照并回放事件，以 Rust 为准。
 4. turn 的唯一写者是 `agent-store`。BFF 不读 `data/`，不写 turn 文件。
 5. BFF 不实现重试、配额、状态机。
 
@@ -173,15 +173,15 @@
 
 **方案**：
 
-1. 客户端为每次用户意图生成 `client_id`。
-2. Rust 在执行前持久化 `(session_id, client_id) → turn_id` 映射。
-3. 重复提交返回同一个 `turn_id`，不新建 turn。
+1. 客户端为每次用户意图生成 `client_id`；不传时由 Host 生成新值，不做幂等。
+2. Rust 在收件箱持久化 `(session_id, client_id) → message_id` 映射。
+3. 重复提交返回同一个 `message_id`，不新建消息。
 4. 取消幂等；turn 已结束时返回当前状态。
 
 **验收**：
 
-- 同一 `client_id` 连续提交两次，只产生一个 turn。
-- 在映射写入后、执行前杀掉 Rust，重启后重试仍返回同一个 turn。
+- 同一 `client_id` 连续提交两次，只产生一条消息。
+- 在消息落盘后、执行前杀掉 Rust，重启后重试仍返回同一条消息。
 
 **落点**：[API.md](../specs/API.md) §7。
 
@@ -308,14 +308,12 @@
 
 **方案**：
 
-1. `run/api.json` 带 `version`。
-2. Node 启动时调用 `GET /v1/info`，主版本不匹配则显示错误页，不进入服务。
-3. 工具扩展清单声明 `protocol` 主版本；不支持时拒绝加载。
-4. `v1` 内只做加法，见 [API.md](../specs/API.md) §9。
+1. 当前开发版不校验版本；Node 启动时检查 Host `/health` 可达，失败则显示错误页。
+2. 工具扩展清单声明 `protocol` 主版本；不支持时拒绝加载。
 
 **验收**：
 
-- 伪造不兼容版本，Node 显示明确错误，不白屏。
+- Host 不可达时，Node 显示明确错误，不白屏。
 - 扩展协议不匹配时，其他扩展仍可用。
 
 **落点**：[API.md](../specs/API.md) §9、[extensions.md](extensions.md) §2.1。
@@ -330,7 +328,7 @@
 | R4 | 日志分裂 | `request_id` 跨进程 | 两边可检索同一 id |
 | R5 | BFF 复制状态 | 无领域状态 + 快照对齐 | 杀 Node 不丢 turn |
 | R6 | SSE 断线 | 序号 + Last-Event-ID + 快照 | 断 5 秒无重复 |
-| R7 | 重复提交 | `client_id` 幂等 | 两次提交一个 turn |
+| R7 | 重复提交 | `client_id` 幂等 | 两次提交一条消息 |
 | R8 | 本机端口未认证访问 | loopback + 后续认证或 OS 级通道 | Host/Origin 校验生效 |
 | R9 | UI 扩展不可信 | 独立 origin sandbox iframe | 读不到宿主数据 |
 | R10 | 工具扩展越权 | 最小环境 + 只传 args | 环境无模型密钥 |

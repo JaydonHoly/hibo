@@ -130,7 +130,7 @@ docs/
     agent.log          # Rust，当日日志，JSON 行
   run/
     agent.lock         # Agent Host 单实例排他锁
-    api.json           # 0600，{version, protocol, pid, port, home, workspace, started_at}
+    api.json           # 0600，{pid, port, home, workspace, started_at}
   extensions/          # 预留
 ```
 
@@ -169,7 +169,7 @@ graph TD
 - 同一会话同时只允许一个 Turn 执行者。租约被占用或丢失时返回 `busy`；失败方被 fencing 拒绝写入。
 - 模型临时错误（限流、超时、网络、5xx、不完整流）转为 `turn.blocked` 非终态，保留可恢复 Turn；`Auth` / `Protocol` 写 `Failed` 终态；取消/打断写 `Canceled` 终态。
 - Host 崩溃后由单实例锁回收；未完成 Turn 或被中断的输入由下次启动恢复扫描重新调度。
-- 客户端断开只关闭 SSE 连接，不取消 Turn；重连按游标和快照补齐。
+- 客户端断开只关闭 SSE 连接，不取消 Turn；重连按 `seq` 和快照补齐。
 - 用户 `Interrupt` 先持久化在收件箱，再触发取消；崩溃后恢复时不会继续执行旧 Turn。
 
 ## 5. 数据流向
@@ -178,7 +178,7 @@ graph TD
 
 ```mermaid
 flowchart LR
-  U["宿主 / 语言客户端"] -->|POST messages：client_id + delivery| H["hibo"]
+  U["宿主 / 语言客户端"] -->|POST messages：text + delivery| H["hibo"]
   H -->|submit_message| I["会话输入收件箱（持久）"]
   I -->|run_session 消费| R["Agent / run_session"]
   R -->|创建或恢复 Turn| T["Turn 循环"]
@@ -189,7 +189,7 @@ flowchart LR
   TL -->|观察| T
   T -->|终态| S["agent-store"]
   E -->|SSE / JSON 回放| H
-  H -->|cursor / 快照| U
+  H -->|seq / 快照| U
 ```
 
 异常分支：
@@ -251,7 +251,7 @@ flowchart LR
 
 ## 7. 扩展点
 
-- **Rust SDK**：`agent-runtime::Agent` 提供 `open`、`open_with_model`、`submit_message`、`run_session`、`complete_once`、`cancel_active_turn`、事件与快照查询、附件与清理。`AgentConfig` 是纯数据，可编程构造；TOML/home/CLI 归 `agent-config`。Host 的 `POST /v1/complete` 复用同一一次性模型调用。
+- **Rust SDK**：`agent-runtime::Agent` 提供 `open`、`open_with_model`、`submit_message`、`run_session`、`complete_once`、`cancel_active_turn`、事件与快照查询、附件与清理。`AgentConfig` 是纯数据，可编程构造；TOML/home/CLI 归 `agent-config`。Host 的 `POST /complete` 复用同一一次性模型调用。
 - **模型客户端**：`agent-model` 实现 `Model` 与 `complete_stream`；自定义模型只实现 `complete` 也能工作，只是没有增量。
 - **工具**：`Agent` 默认装配内置工具与启用的记忆/Skill 工具；`Toolbox` 支持模型可见 `run` 与非模型 `invoke`。工具实现按领域放在对应 crate，注册与生命周期归组合根。
 - **存储**：`JsonlStore` 实现 Turn 日志、会话上下文、输入收件箱、公共事件与租约。高级自定义存储需遵守 `Store` 端口合同。

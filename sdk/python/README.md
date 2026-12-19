@@ -3,16 +3,16 @@
 无第三方依赖的同步薄客户端，使用标准库 `http.client`。
 
 ```python
-from agent_sdk import AgentClient, new_client_id
+from agent_sdk import AgentClient
 
 client = AgentClient.connect(home="/home/user/.hibo")
 # 或：AgentClient.connect(home, launch=True, binary="./hibo", workspace=".")
 # 或：AgentClient.connect(base_url="http://127.0.0.1:54321")
 session = client.session("my-session")
-session.submit_message(new_client_id(), "你好")
-snapshot = session.wait_for_idle()
+reply = session.ask("你好")
+print(reply["text"])
 
-stream = session.events()
+stream = session.events(after=0)
 try:
     for event in stream:
         if event["type"] == "turn.ended":
@@ -22,9 +22,10 @@ finally:
 ```
 
 直接调用模型：`client.complete(prompt, system=None, thinking=None)`，不创建会话或 Turn。
-插话：`session.submit_message(client_id, text, delivery="steer" | "interrupt" | "next_turn")`。
-附件：`client.upload_attachment("notes.txt", b"...", "text/plain")`，然后传 `attachment_ids=[...]`。
-断线续传：`session.events(after=cursor)` 或 `session.events_json(after=...)`。
+发送消息：`session.send(text, attachments=None, delivery="steer" | "interrupt" | "next_turn", client_id=None)`。
+等待回答：`session.ask(text, attachments=None)`。
+附件：`client.upload_attachment("notes.txt", b"...", "text/plain")`，返回 `{id, name, media_type, size}`。
+断线续传：`session.events(after=cursor, turn_id=...)`。
 
 测试：
 

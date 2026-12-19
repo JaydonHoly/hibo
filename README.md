@@ -27,34 +27,28 @@ npm install hibo
 主包按平台自动安装 `hibo-win32-x64` 或 `hibo-linux-x64` 平台包，`launch: true` 时直接使用平台包内的 `hibo` 二进制。
 
 ```ts
-import { AgentClient, newClientId } from "hibo";
+import { AgentClient } from "hibo";
 
 const client = await AgentClient.connect({ home: process.env.HOME + "/.hibo" });
 const session = client.session("my-session");
-await session.submitMessage({ clientId: newClientId(), text: "你好" });
-for await (const event of session.events()) {
-  if (event.type === "turn.ended") {
-    console.log(event.data.end);
-    break;
-  }
-}
+const reply = await session.ask("你好");
+console.log(reply.text);
+client.close();
 ```
 
 ```python
-from agent_sdk import AgentClient, new_client_id
+from agent_sdk import AgentClient
 
 client = AgentClient.connect(home="/home/user/.hibo")
 session = client.session("my-session")
-session.submit_message(new_client_id(), "你好")
-for event in session.events():
-    if event["type"] == "turn.ended":
-        print(event["data"]["end"])
-        break
+reply = session.ask("你好")
+print(reply["text"])
+client.close()
 ```
 
 Java 客户端位于 `sdk/java`，只依赖 JDK 17 标准库，编译与用法见 `sdk/java/README.md`。
 
-直接调用模型（不创建会话或 Turn）：Host 提供 `POST /v1/complete`，各语言客户端提供 `client.complete(...)`，Rust 提供 `Agent::complete_once`。协议见 [docs/specs/API.md](docs/specs/API.md)。
+直接调用模型（不创建会话或 Turn）：Host 提供 `POST /complete`，各语言客户端提供 `client.complete(...)`，Rust 提供 `Agent::complete_once`。协议见 [docs/specs/API.md](docs/specs/API.md)。
 
 ## 插话语义
 

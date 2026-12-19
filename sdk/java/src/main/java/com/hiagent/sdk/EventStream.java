@@ -39,7 +39,7 @@ public class EventStream implements AutoCloseable {
 
     private void connect() {
         closeConnection();
-        String route = session.eventRoute(turnId) + "?after=" + cursor;
+        String route = session.eventRoute(cursor, turnId);
         try {
             HttpResponse<InputStream> current = session.client().openEventStream(route);
             if (current.statusCode() != 200) {
@@ -73,11 +73,8 @@ public class EventStream implements AutoCloseable {
                 }
                 Event event = parseFrame(frame);
                 if (event == null) continue;
-                if (event.cursor() != null) {
-                    try {
-                        cursor = Math.max(cursor, Long.parseLong(event.cursor()));
-                    } catch (NumberFormatException ignored) {
-                    }
+                if (event.seq() != null) {
+                    cursor = Math.max(cursor, event.seq());
                 }
                 return event;
             } catch (IOException error) {
@@ -104,7 +101,6 @@ public class EventStream implements AutoCloseable {
         return null;
     }
 
-    @SuppressWarnings("unchecked")
     private Event parseFrame(List<String> lines) {
         String eventName = null;
         String eventId = null;
@@ -132,8 +128,11 @@ public class EventStream implements AutoCloseable {
         try {
             Map<String, Object> payload = Json.parseObject(data.toString());
             if (payload.get("type") == null && eventName != null) payload.put("type", eventName);
-            if (!payload.containsKey("cursor") || payload.get("cursor") == null) {
-                if (eventId != null) payload.put("cursor", eventId);
+            if ((!payload.containsKey("seq") || payload.get("seq") == null) && eventId != null) {
+                try {
+                    payload.put("seq", Long.parseLong(eventId));
+                } catch (NumberFormatException ignored) {
+                }
             }
             return Event.fromMap(payload);
         } catch (Exception error) {

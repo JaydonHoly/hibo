@@ -1,4 +1,4 @@
-import { AgentClient, newClientId } from "../src/index.mjs";
+import { AgentClient } from "../src/index.mjs";
 
 const [baseUrl, sessionId, text, expected] = process.argv.slice(2);
 if (!expected) {
@@ -7,11 +7,9 @@ if (!expected) {
 }
 const client = await AgentClient.connect({ baseUrl });
 const session = client.session(sessionId);
-await session.submitMessage({ clientId: newClientId(), text });
-const snapshot = await session.waitForIdle({ timeoutMs: 15000 });
-const actual = snapshot.turns.at(-1)?.final_text;
-if (actual !== expected) {
-  console.error(`expected ${expected}, got ${actual}`);
+const result = await session.ask(text);
+if (result.text !== expected) {
+  console.error(`expected ${expected}, got ${result.text}`);
   process.exit(1);
 }
-console.log(actual);
+console.log(result.text);

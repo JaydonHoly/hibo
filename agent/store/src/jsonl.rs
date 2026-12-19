@@ -196,6 +196,8 @@ pub enum PublicEvent {
     TurnEnded {
         turn_id: String,
         end: TurnEnd,
+        #[serde(default)]
+        usage: Option<Usage>,
     },
 }
 

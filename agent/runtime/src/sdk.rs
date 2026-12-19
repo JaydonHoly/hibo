@@ -128,6 +128,7 @@ pub struct TurnSummary {
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
     pub final_text: Option<String>,
+    pub usage: Option<Usage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -653,6 +654,7 @@ impl Agent {
                 PublicEvent::TurnEnded {
                     turn_id: turn_id.to_owned(),
                     end,
+                    usage: state.last_usage,
                 },
             );
         }
@@ -911,32 +913,6 @@ impl Agent {
             .map_err(err_store(session))
     }
 
-    pub async fn turn_events(
-        &self,
-        turn: &str,
-        after_seq: u64,
-    ) -> Result<Vec<SessionEventRecord>, AgentError> {
-        let state = self.store.load(turn).await.map_err(err_store(turn))?;
-        let events = self
-            .store
-            .session_events(&state.session, after_seq)
-            .map_err(err_store(&state.session))?;
-        Ok(events
-            .into_iter()
-            .filter(|record| record.event.turn_id() == Some(turn))
-            .collect())
-    }
-
-    pub async fn turn_snapshot(&self, turn: &str) -> Result<TurnSnapshot, AgentError> {
-        let state = self.store.load(turn).await.map_err(err_store(turn))?;
-        let next_seq = self.latest_seq(&state.session)?;
-        Ok(turn_snapshot_with_id(
-            state,
-            turn.to_owned(),
-            next_seq,
-        ))
-    }
-
     pub async fn list_turns(&self, session: &str) -> Result<Vec<TurnSummary>, AgentError> {
         let events = self
             .store
@@ -969,19 +945,10 @@ impl Agent {
                 started_at: started.get(&turn).copied(),
                 ended_at: ended.get(&turn).copied(),
                 final_text: state.final_text.clone(),
+                usage: state.last_usage,
             });
         }
         Ok(summaries)
-    }
-
-    fn latest_seq(&self, session: &str) -> Result<u64, AgentError> {
-        Ok(self
-            .store
-            .session_events(session, 0)
-            .map_err(err_store(session))?
-            .last()
-            .map(|record| record.seq)
-            .unwrap_or(0))
     }
 
     pub async fn session_snapshot(&self, session: &str) -> Result<SessionSnapshot, AgentError> {
@@ -1406,12 +1373,9 @@ impl Store for ObservingStore {
         reason: EndReason,
         text: &str,
     ) -> Result<(), String> {
-        let already = self
-            .inner
-            .load(turn)
-            .await
-            .map(|state| state.is_terminal())
-            .unwrap_or(false);
+        let before = self.inner.load(turn).await;
+        let already = before.as_ref().map(|state| state.is_terminal()).unwrap_or(false);
+        let usage = before.as_ref().ok().and_then(|state| state.last_usage);
         self.inner.end(lease, turn, reason, text).await?;
         if !already {
             let _ = emit_public(
@@ -1424,6 +1388,7 @@ impl Store for ObservingStore {
                         reason,
                         text: text.to_owned(),
                     },
+                    usage,
                 },
             );
         }

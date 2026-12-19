@@ -1,13 +1,10 @@
 package com.hiagent.sdk;
 
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -72,13 +69,13 @@ input = ["text"]
             waitFile(home.resolve("run/api.json"));
             client = AgentClient.connectHome(home.toString());
 
-            testHealthInfo();
             testComplete();
-            testMultiTurn();
+            testAskMultiTurn();
             testIdempotencyAndEvents();
             testSteer();
             testInterrupt();
             testNextTurnAndAttachment();
+            testControlAndBlankClientId();
             System.out.println("JAVA SDK TESTS OK");
         } finally {
             if (host != null) host.destroyForcibly();
@@ -105,14 +102,33 @@ input = ["text"]
         if (!condition) throw new AssertionError(message);
     }
 
-    @SuppressWarnings("unchecked")
-    private static void testHealthInfo() throws Exception {
-        Map<String, Object> health = client.health();
-        check("ok".equals(health.get("status")), "health status");
-        Map<String, Object> info = client.info();
-        check(((Number) info.get("protocol")).intValue() == 1, "protocol version");
-        Map<String, Object> caps = (Map<String, Object>) info.get("capabilities");
-        check(((List<Object>) caps.get("delivery")).size() == 3, "delivery capabilities");
+    private static SessionSnapshot waitTurns(Session session, int count, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            SessionSnapshot snapshot = session.snapshot();
+            List<TurnSummary> turns = snapshot.turns();
+            if (turns.size() >= count && !"running".equals(turns.get(turns.size() - 1).status())) {
+                return snapshot;
+            }
+            Thread.sleep(100);
+        }
+        throw new IllegalStateException("timeout waiting for " + count + " turns");
+    }
+
+    private static List<Event> collectUntilEnded(Session session, long after, String turnId) {
+        List<Event> events = new ArrayList<>();
+        EventStream stream = turnId == null ? session.events(after) : session.events(after, turnId);
+        try {
+            while (true) {
+                Event event = stream.next();
+                if (event == null) throw new IllegalStateException("event stream closed");
+                events.add(event);
+                if ("turn.ended".equals(event.type())) break;
+            }
+        } finally {
+            stream.close();
+        }
+        return events;
     }
 
     private static void testComplete() {
@@ -129,115 +145,123 @@ input = ["text"]
         check(invalid, "blank prompt invalid");
     }
 
-    @SuppressWarnings("unchecked")
-    private static void testMultiTurn() {
+    private static void testAskMultiTurn() {
         Session session = client.session("java-multi");
-        session.submitMessage(AgentClient.newClientId(), "first");
-        Map<String, Object> snapshot = session.waitForIdle(15000);
-        List<Object> turns = (List<Object>) snapshot.get("turns");
-        check("echo:first|users:1".equals(((Map<String, Object>) turns.get(turns.size() - 1)).get("final_text")), "first text");
-        session.submitMessage(AgentClient.newClientId(), "second");
-        snapshot = session.waitForIdle(15000);
-        turns = (List<Object>) snapshot.get("turns");
-        check(turns.size() == 2, "two turns");
-        check("echo:second|users:2".equals(((Map<String, Object>) turns.get(turns.size() - 1)).get("final_text")), "second text");
+        TurnResult first = session.ask("first");
+        check("echo:first|users:1".equals(first.text()), "first text");
+        check(first.turnId().startsWith("t_"), "turn id");
+        check(first.usage() != null && first.usage().inputTokens() == 10, "usage");
+        TurnResult second = session.ask("second");
+        check("echo:second|users:2".equals(second.text()), "second text");
+        SessionSnapshot snapshot = session.snapshot();
+        check(snapshot.turns().size() == 2, "two turns");
+        check("echo:second|users:2".equals(snapshot.turns().get(1).text()), "second snapshot text");
+        check(snapshot.blocked() == null, "not blocked");
     }
 
-    @SuppressWarnings("unchecked")
     private static void testIdempotencyAndEvents() {
         Session session = client.session("java-events");
-        String clientId = AgentClient.newClientId();
-        MessageReceipt receipt = session.submitMessage(clientId, "streamed");
-        EventStream stream = session.events(0);
+        MessageReceipt receipt = session.send("streamed", List.of(), "steer", "c-1");
+        List<Event> events = collectUntilEnded(session, 0, null);
         boolean sawDelta = false;
         Event ended = null;
-        try {
-            Event event;
-            while ((event = stream.next()) != null) {
-                if ("model.delta".equals(event.type())) {
-                    sawDelta = true;
-                    check(event.cursor() == null, "delta has no cursor");
-                }
-                if ("turn.ended".equals(event.type())) {
-                    ended = event;
-                    break;
-                }
+        for (Event event : events) {
+            if ("model.delta".equals(event.type())) {
+                sawDelta = true;
+                check(event.seq() == null, "delta has no seq");
             }
-        } finally {
-            stream.close();
+            if ("turn.ended".equals(event.type())) ended = event;
         }
         check(sawDelta, "saw model.delta");
         check(ended != null, "saw turn.ended");
-        MessageReceipt duplicate = session.submitMessage(clientId, "streamed");
+        check("completed".equals(ended.data().get("status")), "completed status");
+        check("echo:streamed|users:1".equals(ended.data().get("text")), "completed text");
+        check(ended.seq() != null, "ended has seq");
+        MessageReceipt duplicate = session.send("streamed", List.of(), "steer", "c-1");
         check(receipt.messageId().equals(duplicate.messageId()), "idempotent message id");
-        Map<String, Object> replay = session.eventsJson(0);
-        List<Object> events = (List<Object>) replay.get("events");
         long accepted = events.stream()
-                .map(item -> (Map<String, Object>) item)
-                .filter(item -> "message.accepted".equals(item.get("type")))
+                .filter(item -> "message.accepted".equals(item.type()))
                 .count();
         check(accepted == 1, "one message.accepted event");
-        Map<String, Object> tail = session.eventsJson(Long.parseLong(ended.cursor()));
-        check(((List<Object>) tail.get("events")).isEmpty(), "tail replay empty");
-        Map<String, Object> byTurn = session.turnEvents(ended.turnId(), 0);
-        check(!((List<Object>) byTurn.get("events")).isEmpty(), "turn events present");
+        String endedTurnId = ended.turnId();
+        List<Event> byTurn = collectUntilEnded(session, 0, endedTurnId);
+        check(!byTurn.isEmpty(), "turn events present");
+        check(byTurn.stream().allMatch(event -> endedTurnId.equals(event.turnId())), "turn filtered");
     }
 
-    @SuppressWarnings("unchecked")
     private static void testSteer() throws Exception {
         Session session = client.session("java-steer");
-        session.submitMessage(AgentClient.newClientId(), "call sleep please");
+        session.send("call sleep please");
         Thread.sleep(250);
-        session.submitMessage(AgentClient.newClientId(), "steer remember banana", "steer", List.of());
-        Map<String, Object> snapshot = session.waitForIdle(20000);
-        List<Object> turns = (List<Object>) snapshot.get("turns");
-        check(turns.size() == 1, "steer stays in one turn");
-        check("steered: banana".equals(((Map<String, Object>) turns.get(0)).get("final_text")), "steer text");
-        Map<String, Object> events = session.eventsJson(0);
-        boolean consumed = ((List<Object>) events.get("events")).stream()
-                .map(item -> (Map<String, Object>) item)
-                .anyMatch(item -> "input.consumed".equals(item.get("type"))
-                        && "steer".equals(((Map<String, Object>) item.get("data")).get("kind")));
+        session.send("steer remember banana", List.of(), "steer");
+        SessionSnapshot snapshot = waitTurns(session, 1, 20000);
+        check(snapshot.turns().size() == 1, "steer stays in one turn");
+        check("steered: banana".equals(snapshot.turns().get(0).text()), "steer text");
+        List<Event> events = collectUntilEnded(session, 0, null);
+        boolean consumed = events.stream()
+                .anyMatch(event -> "input.consumed".equals(event.type())
+                        && "steer".equals(event.data().get("kind")));
         check(consumed, "steer consumed event");
     }
 
-    @SuppressWarnings("unchecked")
     private static void testInterrupt() throws Exception {
         Session session = client.session("java-interrupt");
-        session.submitMessage(AgentClient.newClientId(), "long sleep please");
+        session.send("long sleep please");
         Thread.sleep(250);
-        session.submitMessage(AgentClient.newClientId(), "say hello now", "interrupt", List.of());
-        Map<String, Object> snapshot = session.waitForIdle(25000);
-        List<Object> turns = (List<Object>) snapshot.get("turns");
-        check(turns.size() == 2, "interrupt produces two turns");
-        check("canceled".equals(((Map<String, Object>) turns.get(0)).get("status")), "first turn canceled");
-        check("echo:say hello now|users:1".equals(((Map<String, Object>) turns.get(1)).get("final_text")), "second turn answer");
+        session.send("say hello now", List.of(), "interrupt");
+        SessionSnapshot snapshot = waitTurns(session, 2, 25000);
+        check(snapshot.turns().size() == 2, "interrupt produces two turns");
+        check("canceled".equals(snapshot.turns().get(0).status()), "first turn canceled");
+        check("echo:say hello now|users:1".equals(snapshot.turns().get(1).text()), "second turn answer");
     }
 
-    @SuppressWarnings("unchecked")
+    private static void testControlAndBlankClientId() throws Exception {
+        Session session = client.session("java-control");
+        session.send("long sleep please");
+        Thread.sleep(250);
+        String status = session.cancel();
+        check(status != null && !status.isBlank(), "cancel status");
+        long deadline = System.currentTimeMillis() + 15000;
+        while (System.currentTimeMillis() < deadline) {
+            SessionSnapshot snapshot = session.snapshot();
+            List<TurnSummary> turns = snapshot.turns();
+            if (!turns.isEmpty() && "canceled".equals(turns.get(turns.size() - 1).status())) break;
+            Thread.sleep(100);
+        }
+        check("canceled".equals(session.snapshot().turns().get(session.snapshot().turns().size() - 1).status()), "canceled");
+        session.resume();
+        session.delete();
+        boolean invalid = false;
+        try {
+            client.session("java-blank").send("hi", List.of(), "steer", "  ");
+        } catch (AgentException error) {
+            invalid = "invalid_argument".equals(error.getCode());
+        }
+        check(invalid, "blank client_id invalid");
+    }
+
     private static void testNextTurnAndAttachment() throws Exception {
         Session session = client.session("java-next");
-        session.submitMessage(AgentClient.newClientId(), "call sleep please");
-        session.submitMessage(AgentClient.newClientId(), "after waiting", "next_turn", List.of());
-        Map<String, Object> snapshot = session.waitForIdle(20000);
-        List<Object> turns = (List<Object>) snapshot.get("turns");
-        check(turns.size() == 2, "next_turn produces two turns");
-        check("echo:after waiting|users:2".equals(((Map<String, Object>) turns.get(1)).get("final_text")), "next turn answer");
+        session.send("call sleep please");
+        session.send("after waiting", List.of(), "next_turn");
+        SessionSnapshot snapshot = waitTurns(session, 2, 20000);
+        check(snapshot.turns().size() == 2, "next_turn produces two turns");
+        check("echo:after waiting|users:2".equals(snapshot.turns().get(1).text()), "next turn answer");
 
-        AttachmentRecord attachment = client.uploadAttachment("notes.txt", "hello attachment".getBytes(StandardCharsets.UTF_8), "text/plain");
-        check(attachment.attachmentId().startsWith("att_"), "attachment id");
+        AttachmentRecord attachment = client.uploadAttachment(
+                "notes.txt", "hello attachment".getBytes(StandardCharsets.UTF_8), "text/plain");
+        check(attachment.id().startsWith("att_"), "attachment id");
         Session attach = client.session("java-attach");
-        attach.submitMessage(AgentClient.newClientId(), "with file", "steer", List.of(attachment.attachmentId()));
-        Map<String, Object> attachSnapshot = attach.waitForIdle(15000);
-        List<Object> attachTurns = (List<Object>) attachSnapshot.get("turns");
-        check("completed".equals(((Map<String, Object>) attachTurns.get(attachTurns.size() - 1)).get("status")), "attachment turn completed");
-        Map<String, Object> events = attach.eventsJson(0);
-        Map<String, Object> accepted = ((List<Object>) events.get("events")).stream()
-                .map(item -> (Map<String, Object>) item)
-                .filter(item -> "message.accepted".equals(item.get("type")))
-                .map(item -> (Map<String, Object>) item.get("data"))
+        TurnResult result = attach.ask("with file", List.of(attachment.id()));
+        check("echo:with file [File: notes.txt]\nhello attachment|users:1".equals(result.text()), "attachment turn text");
+        List<Event> events = collectUntilEnded(attach, 0, null);
+        Map<String, Object> accepted = events.stream()
+                .filter(item -> "message.accepted".equals(item.type()))
+                .map(item -> item.data())
                 .findFirst()
                 .orElseThrow();
-        check(((List<Object>) accepted.get("attachments")).size() == 1, "attachment recorded");
+        @SuppressWarnings("unchecked")
+        List<Object> attachments = (List<Object>) accepted.get("attachments");
+        check(attachments != null && attachments.size() == 1, "attachment recorded");
     }
 }

@@ -1,1 +1,1 @@
-export { AgentClient, AgentError, newClientId, resolveHostBinary } from "./client.mjs";
+export { AgentClient, AgentError } from "./client.mjs";

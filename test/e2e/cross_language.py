@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
-from agent_sdk import AgentClient, new_client_id  # noqa: E402
+from agent_sdk import AgentClient  # noqa: E402
 
 
 def wait_file(path, timeout=15):
@@ -76,9 +76,8 @@ input = ["text"]
 
         client = AgentClient.connect(base_url=base)
         session = client.session(session_id)
-        session.submit_message(new_client_id(), "python first")
-        snapshot = session.wait_for_idle()
-        assert snapshot["turns"][-1]["final_text"] == "echo:python first|users:1", snapshot
+        first = session.ask("python first")
+        assert first["text"] == "echo:python first|users:1", first
 
         expected_node = "echo:node second|users:2"
         subprocess.run(
@@ -111,7 +110,7 @@ input = ["text"]
             stdout=subprocess.PIPE,
         )
         snapshot = session.snapshot()
-        assert [turn["final_text"] for turn in snapshot["turns"]] == [
+        assert [turn["text"] for turn in snapshot["turns"]] == [
             "echo:python first|users:1",
             expected_node,
             expected_java,

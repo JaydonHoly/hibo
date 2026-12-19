@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
-from agent_sdk import AgentClient, AgentError, new_client_id  # noqa: E402
+from agent_sdk import AgentClient, AgentError  # noqa: E402
 
 
 def wait_file(path, timeout=15):
@@ -86,28 +86,19 @@ class ClientTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.stack.close()
 
-    def test_health_and_info(self):
-        self.assertEqual(self.client.health()["status"], "ok")
-        info = self.client.info()
-        self.assertEqual(info["protocol"], 1)
-        self.assertEqual(info["capabilities"]["delivery"], ["steer", "interrupt", "next_turn"])
+    def wait_turns(self, session, count, timeout=20):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            snapshot = session.snapshot()
+            turns = snapshot["turns"]
+            if len(turns) >= count and turns[-1]["status"] != "running":
+                return snapshot
+            time.sleep(0.1)
+        raise RuntimeError(f"timeout waiting for {count} turns in {session.session_id}")
 
-    def test_multi_turn_context(self):
-        session = self.client.session("py-multi")
-        session.submit_message(new_client_id(), "first")
-        snapshot = session.wait_for_idle()
-        self.assertEqual(snapshot["turns"][-1]["final_text"], "echo:first|users:1")
-        session.submit_message(new_client_id(), "second")
-        snapshot = session.wait_for_idle()
-        self.assertEqual(len(snapshot["turns"]), 2)
-        self.assertEqual(snapshot["turns"][-1]["final_text"], "echo:second|users:2")
-
-    def test_idempotency_and_events(self):
-        session = self.client.session("py-events")
-        client_id = new_client_id()
-        receipt = session.submit_message(client_id, "streamed")
+    def collect_until_ended(self, session, **options):
         events = []
-        stream = session.events()
+        stream = session.events(**options)
         try:
             for event in stream:
                 events.append(event)
@@ -115,40 +106,67 @@ class ClientTests(unittest.TestCase):
                     break
         finally:
             stream.close()
-        delta = next(event for event in events if event["type"] == "model.delta")
-        self.assertIsNone(delta["cursor"])
-        ended = next(event for event in events if event["type"] == "turn.ended")
-        self.assertEqual(ended["data"]["end"]["status"], "completed")
-        duplicate = session.submit_message(client_id, "streamed")
+        return events
+
+    def test_ask_multi_turn_context(self):
+        session = self.client.session("py-multi")
+        first = session.ask("first")
+        self.assertEqual(first["text"], "echo:first|users:1")
+        self.assertTrue(first["turn_id"].startswith("t_"))
+        self.assertEqual(first["usage"], {"input_tokens": 10, "output_tokens": 3})
+        second = session.ask("second")
+        self.assertEqual(second["text"], "echo:second|users:2")
+        snapshot = session.snapshot()
+        self.assertEqual(len(snapshot["turns"]), 2)
+        self.assertEqual(snapshot["turns"][-1]["text"], "echo:second|users:2")
+        self.assertIsNone(snapshot["blocked"])
+
+    def test_send_idempotency_and_events(self):
+        session = self.client.session("py-events")
+        receipt = session.send("streamed", client_id="c-1")
+        events = self.collect_until_ended(session)
+        duplicate = session.send("streamed", client_id="c-1")
         self.assertEqual(duplicate["message_id"], receipt["message_id"])
-        replay = session.events_json()
-        accepted = [event for event in replay["events"] if event["type"] == "message.accepted"]
+        accepted = [event for event in events if event["type"] == "message.accepted"]
         self.assertEqual(len(accepted), 1)
-        tail = session.events_json(after=int(ended["cursor"]))
-        self.assertEqual(tail["events"], [])
-        turn_events = session.turn_events(ended["turn_id"])
-        self.assertTrue(all(event["turn_id"] == ended["turn_id"] for event in turn_events["events"]))
+        delta = next(event for event in events if event["type"] == "model.delta")
+        self.assertIsNone(delta["seq"])
+        ended = next(event for event in events if event["type"] == "turn.ended")
+        self.assertEqual(ended["data"]["status"], "completed")
+        self.assertEqual(ended["data"]["text"], "echo:streamed|users:1")
+        self.assertEqual(ended["data"]["usage"], {"input_tokens": 10, "output_tokens": 3})
+        by_turn = self.collect_until_ended(session, turn_id=ended["turn_id"])
+        self.assertTrue(all(event["turn_id"] == ended["turn_id"] for event in by_turn))
 
     def test_steer_and_next_turn(self):
         session = self.client.session("py-steer")
-        session.submit_message(new_client_id(), "call sleep please")
+        session.send("call sleep please")
         time.sleep(0.25)
-        session.submit_message(new_client_id(), "steer remember banana", delivery="steer")
-        snapshot = session.wait_for_idle(timeout=20)
+        session.send("steer remember banana", delivery="steer")
+        snapshot = self.wait_turns(session, 1)
         self.assertEqual(len(snapshot["turns"]), 1)
-        self.assertEqual(snapshot["turns"][0]["final_text"], "steered: banana")
-        events = session.events_json()["events"]
-        self.assertTrue(any(e["type"] == "input.consumed" and e["data"]["kind"] == "steer" for e in events))
+        self.assertEqual(snapshot["turns"][0]["text"], "steered: banana")
+        events = self.collect_until_ended(session)
+        self.assertTrue(
+            any(e["type"] == "input.consumed" and e["data"]["kind"] == "steer" for e in events)
+        )
+
+        next_session = self.client.session("py-next")
+        next_session.send("call sleep please")
+        next_session.send("after waiting", delivery="next_turn")
+        snapshot = self.wait_turns(next_session, 2)
+        self.assertEqual(len(snapshot["turns"]), 2)
+        self.assertEqual(snapshot["turns"][1]["text"], "echo:after waiting|users:2")
 
     def test_interrupt_cancels_and_starts_next(self):
         session = self.client.session("py-interrupt")
-        session.submit_message(new_client_id(), "long sleep please")
+        session.send("long sleep please")
         time.sleep(0.25)
-        session.submit_message(new_client_id(), "say hello now", delivery="interrupt")
-        snapshot = session.wait_for_idle(timeout=25)
+        session.send("say hello now", delivery="interrupt")
+        snapshot = self.wait_turns(session, 2, timeout=25)
         self.assertEqual(len(snapshot["turns"]), 2)
         self.assertEqual(snapshot["turns"][0]["status"], "canceled")
-        self.assertEqual(snapshot["turns"][1]["final_text"], "echo:say hello now|users:1")
+        self.assertEqual(snapshot["turns"][1]["text"], "echo:say hello now|users:1")
 
     def test_complete(self):
         result = self.client.complete("title me", system="short titles", thinking="off")
@@ -159,23 +177,34 @@ class ClientTests(unittest.TestCase):
             self.client.complete("   ")
         self.assertEqual(context.exception.code, "invalid_argument")
 
-    def test_next_turn_and_attachments(self):
-        session = self.client.session("py-next")
-        session.submit_message(new_client_id(), "call sleep please")
-        session.submit_message(new_client_id(), "after waiting", delivery="next_turn")
-        snapshot = session.wait_for_idle(timeout=20)
-        self.assertEqual(len(snapshot["turns"]), 2)
-        self.assertEqual(snapshot["turns"][1]["final_text"], "echo:after waiting|users:2")
+    def test_control_and_blank_client_id(self):
+        session = self.client.session("py-control")
+        session.send("long sleep please")
+        time.sleep(0.25)
+        cancelled = session.cancel()
+        self.assertIn("status", cancelled)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            snapshot = session.snapshot()
+            if snapshot["turns"] and snapshot["turns"][-1]["status"] == "canceled":
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("cancel timeout")
+        self.assertEqual(session.snapshot()["turns"][-1]["status"], "canceled")
+        self.assertEqual(session.resume(), {"accepted": True})
+        session.delete()
+        with self.assertRaises(AgentError) as context:
+            self.client.session("py-blank").send("hi", client_id="  ")
+        self.assertEqual(context.exception.code, "invalid_argument")
 
+    def test_attachments(self):
         attachment = self.client.upload_attachment("notes.txt", "hello attachment", "text/plain")
-        self.assertTrue(attachment["attachment_id"].startswith("att_"))
-        session2 = self.client.session("py-attach")
-        session2.submit_message(
-            new_client_id(), "with file", attachment_ids=[attachment["attachment_id"]]
-        )
-        snapshot = session2.wait_for_idle()
-        self.assertEqual(snapshot["turns"][-1]["status"], "completed")
-        events = session2.events_json()["events"]
+        self.assertTrue(attachment["id"].startswith("att_"))
+        session = self.client.session("py-attach")
+        result = session.ask("with file", attachments=[attachment["id"]])
+        self.assertEqual(result["text"], "echo:with file [File: notes.txt]\nhello attachment|users:1")
+        events = self.collect_until_ended(session)
         accepted = next(e for e in events if e["type"] == "message.accepted")
         self.assertEqual(len(accepted["data"]["attachments"]), 1)
 

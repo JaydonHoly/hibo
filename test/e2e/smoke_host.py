@@ -81,13 +81,15 @@ input = ["text"]
             stderr=subprocess.DEVNULL,
         )
         info = wait_file(os.path.join(home, "run", "api.json"))
+        assert "token" not in info, info
         base = f"http://127.0.0.1:{info['port']}"
-        print("health", http(base + "/health"))
-        status, info_body = http(base + "/v1/info")
-        print("info", status, info_body)
-        assert status == 200 and json.loads(info_body)["capabilities"].get("complete") is True
+        status, body = http(base + "/health")
+        print("health", status, body)
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        assert http(base + "/v1/info")[0] == 404
+        assert http(base + "/v1/sessions/s1")[0] == 404
         status, body = http(
-            base + "/v1/complete",
+            base + "/complete",
             method="POST",
             body={"prompt": "title me", "system": "short titles", "thinking": "off"},
         )
@@ -97,22 +99,22 @@ input = ["text"]
         assert completed["text"] == "echo:title me|users:1", completed
         assert completed["finish"] == "normal", completed
         assert completed["usage"] == {"input_tokens": 10, "output_tokens": 3}, completed
-        status, body = http(base + "/v1/complete", method="POST", body={"prompt": "no usage"})
+        status, body = http(base + "/complete", method="POST", body={"prompt": "no usage"})
         print("complete no usage", status, body)
         assert status == 200, (status, body)
         completed = json.loads(body)
         assert completed["text"] == "echo:no usage|users:1", completed
         assert completed["usage"] is None, completed
-        status, body = http(base + "/v1/complete", method="POST", body={"prompt": "   "})
+        status, body = http(base + "/complete", method="POST", body={"prompt": "   "})
         print("complete invalid", status, body)
         assert status == 400 and json.loads(body)["error"]["code"] == "invalid_argument", (status, body)
         status, body = http(
-            base + "/v1/complete", method="POST", body={"prompt": "hi", "thinking": "   "}
+            base + "/complete", method="POST", body={"prompt": "hi", "thinking": "   "}
         )
         print("complete blank thinking", status, body)
         assert status == 400 and json.loads(body)["error"]["code"] == "invalid_argument", (status, body)
         status, body = http(
-            base + "/v1/complete", method="POST", body={"prompt": "mock auth failure"}
+            base + "/complete", method="POST", body={"prompt": "mock auth failure"}
         )
         print("complete model error", status, body)
         assert status == 502, (status, body)
@@ -122,45 +124,56 @@ input = ["text"]
         if os.path.isdir(turns_dir):
             assert not os.listdir(turns_dir), os.listdir(turns_dir)
         status, body = http(
-            base + "/v1/sessions/s1/messages",
+            base + "/sessions/s1/messages",
             method="POST",
             body={
-                "client_id": "c1",
                 "delivery": "steer",
-                "input": {"text": "hello world"},
+                "text": "hello world",
             },
         )
         print("submit", status, body)
+        assert status == 202, (status, body)
+        receipt = json.loads(body)
+        assert receipt["message_id"].startswith("m_"), receipt
         deadline = time.time() + 15
         while time.time() < deadline:
-            status, snap = http(base + "/v1/sessions/s1")
+            status, snap = http(base + "/sessions/s1")
             parsed = json.loads(snap)
-            if parsed["active_turn"] is None and parsed["turns"]:
+            if parsed["turns"] and parsed["turns"][-1]["status"] != "running":
                 print("snapshot", json.dumps(parsed, indent=2)[:2000])
                 break
             time.sleep(0.2)
-        status, events = http(base + "/v1/sessions/s1/events")
+        else:
+            raise RuntimeError("turn timeout")
+        status, events = http(base + "/sessions/s1/events")
         print("events", status, events[:2000])
+        assert status == 200
+        envelopes = json.loads(events)["events"]
+        assert all("seq" in item and "v" not in item for item in envelopes), envelopes
+        ended_env = next(item for item in envelopes if item["type"] == "turn.ended")
+        assert "end" not in ended_env["data"] and "turn_id" not in ended_env["data"], ended_env
+        assert ended_env["data"]["status"] == "completed", ended_env
+        assert "usage" in ended_env["data"], ended_env
         # steer mid-tool test
         http(
-            base + "/v1/sessions/s2/messages",
+            base + "/sessions/s2/messages",
             method="POST",
-            body={"client_id": "s2-1", "delivery": "steer", "input": {"text": "call sleep please"}},
+            body={"client_id": "s2-1", "delivery": "steer", "text": "call sleep please"},
         )
         time.sleep(0.3)
         status, body = http(
-            base + "/v1/sessions/s2/messages",
+            base + "/sessions/s2/messages",
             method="POST",
-            body={"client_id": "s2-2", "delivery": "steer", "input": {"text": "steer remember banana"}},
+            body={"client_id": "s2-2", "delivery": "steer", "text": "steer remember banana"},
         )
         print("steer submit", status, body)
         deadline = time.time() + 15
         while time.time() < deadline:
-            _, snap = http(base + "/v1/sessions/s2")
+            _, snap = http(base + "/sessions/s2")
             parsed = json.loads(snap)
-            if parsed["active_turn"] is None and len(parsed["turns"]) >= 1 and parsed["turns"][-1]["status"] != "running":
+            if len(parsed["turns"]) >= 1 and parsed["turns"][-1]["status"] != "running":
                 print("steer turns", parsed["turns"])
-                text = parsed["turns"][-1]["final_text"]
+                text = parsed["turns"][-1]["text"]
                 assert text == "steered: banana", text
                 break
             time.sleep(0.2)
@@ -168,29 +181,54 @@ input = ["text"]
             raise RuntimeError("steer timeout")
         # interrupt test
         http(
-            base + "/v1/sessions/s3/messages",
+            base + "/sessions/s3/messages",
             method="POST",
-            body={"client_id": "s3-1", "delivery": "steer", "input": {"text": "long sleep please"}},
+            body={"client_id": "s3-1", "delivery": "steer", "text": "long sleep please"},
         )
         time.sleep(0.3)
         status, body = http(
-            base + "/v1/sessions/s3/messages",
+            base + "/sessions/s3/messages",
             method="POST",
-            body={"client_id": "s3-2", "delivery": "interrupt", "input": {"text": "say hello now"}},
+            body={"client_id": "s3-2", "delivery": "interrupt", "text": "say hello now"},
         )
         print("interrupt submit", status, body)
         deadline = time.time() + 15
         while time.time() < deadline:
-            _, snap = http(base + "/v1/sessions/s3")
+            _, snap = http(base + "/sessions/s3")
             parsed = json.loads(snap)
-            if len(parsed["turns"]) >= 2 and parsed["active_turn"] is None:
+            if len(parsed["turns"]) >= 2 and parsed["turns"][-1]["status"] != "running":
                 print("interrupt turns", parsed["turns"])
                 assert parsed["turns"][0]["status"] == "canceled", parsed["turns"]
-                assert parsed["turns"][1]["final_text"] == "echo:say hello now|users:1", parsed["turns"]
+                assert parsed["turns"][1]["text"] == "echo:say hello now|users:1", parsed["turns"]
                 break
             time.sleep(0.2)
         else:
             raise RuntimeError("interrupt timeout")
+        # cancel / resume / delete
+        http(
+            base + "/sessions/s4/messages",
+            method="POST",
+            body={"client_id": "s4-1", "delivery": "steer", "text": "long sleep please"},
+        )
+        time.sleep(0.3)
+        status, body = http(base + "/sessions/s4/cancel", method="POST")
+        print("cancel", status, body)
+        assert status == 202 and "status" in json.loads(body), (status, body)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            _, snap = http(base + "/sessions/s4")
+            parsed = json.loads(snap)
+            if parsed["turns"] and parsed["turns"][-1]["status"] == "canceled":
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("cancel timeout")
+        status, body = http(base + "/sessions/s4/resume", method="POST")
+        print("resume", status, body)
+        assert status == 202 and json.loads(body) == {"accepted": True}, (status, body)
+        status, body = http(base + "/sessions/s4", method="DELETE")
+        print("delete", status, body)
+        assert status == 204, (status, body)
         print("OK")
     finally:
         if host:

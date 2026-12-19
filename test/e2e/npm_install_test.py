@@ -30,8 +30,8 @@ def wait_file(path, timeout=15):
 
 def main():
     platform = "hibo-win32-x64" if os.name == "nt" else "hibo-linux-x64"
-    tgz_platform = ROOT / "sdk" / "npm" / platform / f"{platform}-0.2.0.tgz"
-    tgz_main = ROOT / "sdk" / "typescript" / "hibo-0.2.0.tgz"
+    tgz_platform = ROOT / "sdk" / "npm" / platform / f"{platform}-0.3.0.tgz"
+    tgz_main = ROOT / "sdk" / "typescript" / "hibo-0.3.0.tgz"
     if not tgz_platform.exists() or not tgz_main.exists():
         print("tarballs missing; run npm pack first", file=sys.stderr)
         return 2
@@ -79,16 +79,14 @@ input = ["text"]
         script = tmp / "run.mjs"
         script.write_text(
             """
-import { AgentClient, newClientId, resolveHostBinary } from "hibo";
+import { AgentClient } from "hibo";
 const [home, workspace] = process.argv.slice(2);
 const client = await AgentClient.connect({ home, launch: true, workspace });
 try {
   const session = client.session("npm-e2e");
-  await session.submitMessage({ clientId: newClientId(), text: "hello from npm" });
-  const snapshot = await session.waitForIdle({ timeoutMs: 20000 });
-  const text = snapshot.turns.at(-1)?.final_text;
-  if (text !== "echo:hello from npm|users:1") {
-    console.error("unexpected answer", text);
+  const reply = await session.ask("hello from npm");
+  if (reply.text !== "echo:hello from npm|users:1") {
+    console.error("unexpected answer", reply);
     process.exit(1);
   }
   const completion = await client.complete({ prompt: "hello from npm", system: "release check", thinking: "off" });
@@ -96,11 +94,10 @@ try {
     console.error("unexpected completion", completion);
     process.exit(1);
   }
-  console.log("binary=" + resolveHostBinary());
-  console.log("answer=" + text);
+  console.log("answer=" + reply.text);
   console.log("completion=" + completion.text);
 } finally {
-  client.stopHost();
+  client.close();
 }
 """,
             encoding="utf-8",

@@ -15,7 +15,7 @@ function moduleFilename() {
   }
 }
 
-export function resolveHostBinary(explicit) {
+function resolveHostBinary(explicit) {
   if (explicit) return explicit;
   if (process.env.HIBO_BINARY) return process.env.HIBO_BINARY;
   const exeName = process.platform === "win32" ? "hibo.exe" : "hibo";
@@ -40,10 +40,6 @@ export class AgentError extends Error {
     this.status = status;
     this.requestId = requestId;
   }
-}
-
-export function newClientId() {
-  return randomUUID();
 }
 
 async function readDiscovery(home) {
@@ -116,7 +112,7 @@ export class AgentClient {
     });
   }
 
-  stopHost() {
+  close() {
     if (this.spawnedProcess && !this.spawnedProcess.killed) {
       this.spawnedProcess.kill();
     }
@@ -157,19 +153,9 @@ export class AgentClient {
     return parsed;
   }
 
-  async info() {
-    return this.request("GET", "/v1/info");
-  }
-
-  async health() {
-    const response = await this.fetchImpl(`${this.baseUrl}/health`);
-    if (!response.ok) throw new AgentError({ code: "http_error", message: `HTTP ${response.status}`, status: response.status });
-    return response.json();
-  }
-
   async uploadAttachment(name, bytes, mediaType = "application/octet-stream") {
     const payload = typeof bytes === "string" ? Buffer.from(bytes) : bytes;
-    return this.request("POST", "/v1/attachments", {
+    return this.request("POST", "/attachments", {
       rawBody: payload,
       headers: {
         "Content-Type": mediaType,
@@ -182,7 +168,7 @@ export class AgentClient {
     const body = { prompt };
     if (system !== undefined && system !== null) body.system = system;
     if (thinking !== undefined && thinking !== null) body.thinking = thinking;
-    return this.request("POST", "/v1/complete", { body });
+    return this.request("POST", "/complete", { body });
   }
 
   session(sessionId) {
@@ -197,17 +183,66 @@ class Session {
   }
 
   path(suffix = "") {
-    return `/v1/sessions/${encodeURIComponent(this.sessionId)}${suffix}`;
+    return `/sessions/${encodeURIComponent(this.sessionId)}${suffix}`;
   }
 
-  async submitMessage({ clientId, text = "", attachmentIds = [], delivery = "steer" }) {
-    if (!clientId) throw new Error("clientId is required");
+  async send(text, { attachments = [], delivery = "steer", clientId = randomUUID() } = {}) {
     return this.client.request("POST", this.path("/messages"), {
       body: {
-        client_id: clientId,
+        text,
+        attachments,
         delivery,
-        input: { text, attachment_ids: attachmentIds },
+        client_id: clientId,
       },
+    });
+  }
+
+  async ask(text, { attachments = [] } = {}) {
+    const receipt = await this.send(text, { attachments, delivery: "next_turn" });
+    const controller = new AbortController();
+    let turnId = null;
+    try {
+      for await (const event of this.events({ after: 0, signal: controller.signal })) {
+        const data = event.data || {};
+        if (event.type === "turn.started" && data.trigger_message_id === receipt.message_id) {
+          turnId = event.turn_id || data.turn_id || null;
+          continue;
+        }
+        if (event.type === "turn.blocked") {
+          const snapshot = await this.snapshot();
+          if (snapshot.blocked) {
+            throw new AgentError({
+              code: snapshot.blocked.code || "blocked",
+              message: snapshot.blocked.message || "turn blocked",
+              retryable: Boolean(snapshot.blocked.retryable),
+            });
+          }
+          continue;
+        }
+        if (!turnId || event.turn_id !== turnId) continue;
+        if (event.type === "turn.ended") {
+          if (data.status === "completed") {
+            return {
+              turn_id: turnId,
+              text: data.text ?? "",
+              reason: data.reason ?? "complete",
+              usage: data.usage ?? null,
+            };
+          }
+          throw new AgentError({
+            code: data.code || data.status || "failed",
+            message: data.message || data.text || `turn ${data.status || "failed"}`,
+            retryable: false,
+          });
+        }
+      }
+    } finally {
+      controller.abort();
+    }
+    throw new AgentError({
+      code: "incomplete",
+      message: "event stream ended before turn ended",
+      retryable: true,
     });
   }
 
@@ -223,48 +258,13 @@ class Session {
     return this.client.request("GET", this.path());
   }
 
-  async eventsJson({ after = 0 } = {}) {
-    return this.client.request("GET", this.path(`/events?after=${after}`));
-  }
-
-  async turn(turnId) {
-    return this.client.request("GET", `/v1/turns/${encodeURIComponent(turnId)}`);
-  }
-
-  async turnEvents(turnId, { after = 0 } = {}) {
-    return this.client.request("GET", `/v1/turns/${encodeURIComponent(turnId)}/events?after=${after}`);
-  }
-
-  async deleteData() {
-    return this.client.request("DELETE", this.path("/data"));
-  }
-
-  async waitForIdle({ timeoutMs = 15000, pollMs = 100 } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let snapshot;
-    while (Date.now() < deadline) {
-      snapshot = await this.snapshot();
-      if (
-        !snapshot.active_turn &&
-        snapshot.pending_inputs.length === 0 &&
-        (!snapshot.turns || snapshot.turns.length === 0 || snapshot.turns[snapshot.turns.length - 1].status !== "running")
-      ) {
-        return snapshot;
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
-    }
-    throw new AgentError({
-      code: "timeout",
-      message: `session ${this.sessionId} did not become idle`,
-      retryable: true,
-    });
+  async delete() {
+    return this.client.request("DELETE", this.path());
   }
 
   async *events({ after = 0, turnId = null, signal = undefined, reconnect = true } = {}) {
     let cursor = after;
-    const route = turnId
-      ? `/v1/turns/${encodeURIComponent(turnId)}/events`
-      : this.path("/events");
+    const route = this.path("/events");
     while (true) {
       const controller = new AbortController();
       const onAbort = () => controller.abort();
@@ -273,8 +273,10 @@ class Session {
         else signal.addEventListener("abort", onAbort, { once: true });
       }
       try {
+        const query = new URLSearchParams({ after: String(cursor) });
+        if (turnId) query.set("turn_id", turnId);
         const response = await this.client.fetchImpl(
-          `${this.client.baseUrl}${route}?after=${cursor}`,
+          `${this.client.baseUrl}${route}?${query}`,
           {
             method: "GET",
             headers: {
@@ -305,10 +307,7 @@ class Session {
               buffer = buffer.slice(index + 2);
               const event = parseSseFrame(frame);
               if (!event) continue;
-              if (event.cursor !== null && event.cursor !== undefined) {
-                const next = Number.parseInt(event.cursor, 10);
-                if (!Number.isNaN(next)) cursor = Math.max(cursor, next);
-              }
+              if (typeof event.seq === "number" && event.seq > cursor) cursor = event.seq;
               yield event;
             }
           }
@@ -350,7 +349,10 @@ function parseSseFrame(frame) {
   try {
     const payload = JSON.parse(dataLines.join("\n"));
     if (!payload.type && eventName) payload.type = eventName;
-    if (payload.cursor === undefined) payload.cursor = id;
+    if (payload.seq === undefined && id !== null) {
+      const next = Number.parseInt(id, 10);
+      if (!Number.isNaN(next)) payload.seq = next;
+    }
     return payload;
   } catch {
     return null;

@@ -73,7 +73,7 @@
 
 - BFF 为每个 `/api/*` 请求生成 `request_id`，通过 `X-Request-Id` 传给 Rust。
 - Rust 日志与错误响应都带 `request_id`。
-- `model.*` 事件带 `turn_id`，不带 `request_id`。Turn 内的模型调用使用所属 turn 的标识；`/v1/complete` 的直接调用使用 `complete-<pid>-<seq>` 诊断标识，不写 Turn 或事件日志。
+- `model.*` 事件带 `turn_id`，不带 `request_id`。Turn 内的模型调用使用所属 turn 的标识；`/complete` 的直接调用使用 `complete-<pid>-<seq>` 诊断标识，不写 Turn 或事件日志。
 - SSE 连接只在打开、关闭、错误时记录，不为每条事件写日志。
 - 同一 `request_id` 在两个文件中可检索到对应记录。
 

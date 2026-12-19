@@ -3,10 +3,9 @@ package com.hiagent.sdk;
 import java.util.Map;
 
 public record Event(
-        int v,
+        Long seq,
         String type,
         String ts,
-        String cursor,
         String turnId,
         Map<String, Object> data) {
     @SuppressWarnings("unchecked")
@@ -15,14 +14,12 @@ public record Event(
         Map<String, Object> dataMap = data instanceof Map<?, ?> value
                 ? (Map<String, Object>) value
                 : Map.of();
-        Object cursor = map.get("cursor");
+        Object seq = map.get("seq");
         Object turnId = map.get("turn_id");
-        Object v = map.get("v");
         return new Event(
-                v instanceof Number number ? number.intValue() : 1,
+                seq instanceof Number number ? number.longValue() : null,
                 String.valueOf(map.getOrDefault("type", "")),
                 map.get("ts") == null ? null : String.valueOf(map.get("ts")),
-                cursor == null ? null : String.valueOf(cursor),
                 turnId == null ? null : String.valueOf(turnId),
                 dataMap);
     }

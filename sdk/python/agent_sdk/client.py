@@ -24,10 +24,6 @@ class AgentError(Exception):
         self.request_id = request_id
 
 
-def new_client_id() -> str:
-    return str(uuid.uuid4())
-
-
 def _parse_error(status, body):
     try:
         parsed = json.loads(body.decode("utf-8")) if body else {}
@@ -100,7 +96,7 @@ class AgentClient:
         info = _wait_discovery(home, timeout)
         return cls(f"http://127.0.0.1:{info['port']}", timeout=request_timeout, process=process)
 
-    def stop_host(self):
+    def close(self):
         if self._process is not None and self._process.poll() is None:
             self._process.kill()
 
@@ -132,28 +128,13 @@ class AgentClient:
             raise _parse_error(status, data)
         return parsed
 
-    def health(self):
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
-        try:
-            connection.request("GET", "/health")
-            response = connection.getresponse()
-            data = response.read()
-            if response.status != 200:
-                raise _parse_error(response.status, data)
-            return json.loads(data.decode("utf-8"))
-        finally:
-            connection.close()
-
-    def info(self):
-        return self._request("GET", "/v1/info")
-
     def upload_attachment(self, name, data, media_type="application/octet-stream"):
         if isinstance(data, str):
             data = data.encode("utf-8")
         safe_name = "".join(ch if 32 <= ord(ch) <= 126 else "_" for ch in name)
         return self._request(
             "POST",
-            "/v1/attachments",
+            "/attachments",
             raw=data,
             headers={"Content-Type": media_type, "X-File-Name": safe_name},
         )
@@ -164,7 +145,7 @@ class AgentClient:
             body["system"] = system
         if thinking is not None:
             body["thinking"] = thinking
-        return self._request("POST", "/v1/complete", body=body, timeout=timeout)
+        return self._request("POST", "/complete", body=body, timeout=timeout)
 
     def session(self, session_id):
         return Session(self, session_id)
@@ -176,20 +157,61 @@ class Session:
         self.session_id = session_id
 
     def _path(self, suffix=""):
-        return f"/v1/sessions/{quote(self.session_id, safe='')}{suffix}"
+        return f"/sessions/{quote(self.session_id, safe='')}{suffix}"
 
-    def submit_message(self, client_id, text="", delivery="steer", attachment_ids=None):
-        if not client_id:
-            raise ValueError("client_id is required")
+    def send(self, text="", attachments=None, delivery="steer", client_id=None):
         return self.client._request(
             "POST",
             self._path("/messages"),
             body={
-                "client_id": client_id,
+                "text": text,
+                "attachments": list(attachments or []),
                 "delivery": delivery,
-                "input": {"text": text, "attachment_ids": list(attachment_ids or [])},
+                "client_id": client_id if client_id is not None else str(uuid.uuid4()),
             },
         )
+
+    def ask(self, text="", attachments=None):
+        receipt = self.send(text, attachments=attachments, delivery="next_turn")
+        stream = self.events(after=0)
+        turn_id = None
+        try:
+            for event in stream:
+                data = event.get("data") or {}
+                if (
+                    event.get("type") == "turn.started"
+                    and data.get("trigger_message_id") == receipt["message_id"]
+                ):
+                    turn_id = event.get("turn_id") or data.get("turn_id")
+                    continue
+                if event.get("type") == "turn.blocked":
+                    snapshot = self.snapshot()
+                    blocked = snapshot.get("blocked")
+                    if blocked:
+                        raise AgentError(
+                            blocked.get("code", "blocked"),
+                            blocked.get("message", "turn blocked"),
+                            bool(blocked.get("retryable", False)),
+                        )
+                    continue
+                if turn_id is None or event.get("turn_id") != turn_id:
+                    continue
+                if event.get("type") == "turn.ended":
+                    if data.get("status") == "completed":
+                        return {
+                            "turn_id": turn_id,
+                            "text": data.get("text", ""),
+                            "reason": data.get("reason", "complete"),
+                            "usage": data.get("usage"),
+                        }
+                    raise AgentError(
+                        data.get("code", data.get("status", "failed")),
+                        data.get("message", data.get("text", "turn failed")),
+                        False,
+                    )
+        finally:
+            stream.close()
+        raise AgentError("incomplete", "event stream ended before turn ended", True)
 
     def cancel(self):
         return self.client._request("POST", self._path("/cancel"))
@@ -200,31 +222,8 @@ class Session:
     def snapshot(self):
         return self.client._request("GET", self._path())
 
-    def events_json(self, after=0):
-        return self.client._request("GET", self._path(f"/events?after={after}"))
-
-    def turn(self, turn_id):
-        return self.client._request("GET", f"/v1/turns/{quote(turn_id, safe='')}")
-
-    def turn_events(self, turn_id, after=0):
-        return self.client._request("GET", f"/v1/turns/{quote(turn_id, safe='')}/events?after={after}")
-
-    def delete_data(self):
-        return self.client._request("DELETE", self._path("/data"))
-
-    def wait_for_idle(self, timeout=15, poll=0.1):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            snapshot = self.snapshot()
-            turns = snapshot.get("turns") or []
-            if (
-                snapshot.get("active_turn") is None
-                and not snapshot.get("pending_inputs")
-                and (not turns or turns[-1].get("status") != "running")
-            ):
-                return snapshot
-            time.sleep(poll)
-        raise AgentError("timeout", f"session {self.session_id} did not become idle", True)
+    def delete(self):
+        return self.client._request("DELETE", self._path())
 
     def events(self, after=0, turn_id=None, reconnect=True):
         return EventStream(self, after=after, turn_id=turn_id, reconnect=reconnect)
@@ -263,15 +262,13 @@ class EventStream:
 
     def _connect(self):
         self._close_connection()
-        route = (
-            f"/v1/turns/{quote(self.turn_id, safe='')}/events"
-            if self.turn_id
-            else self.session._path("/events")
-        )
+        route = f"{self.session._path('/events')}?after={self.cursor}"
+        if self.turn_id:
+            route += f"&turn_id={quote(self.turn_id, safe='')}"
         connection = http.client.HTTPConnection(self.client.host, self.client.port, timeout=None)
         connection.request(
             "GET",
-            f"{route}?after={self.cursor}",
+            route,
             headers={
                 "Accept": "text/event-stream",
             },
@@ -306,10 +303,10 @@ class EventStream:
                 event = _parse_sse_frame(frame)
                 if event is None:
                     continue
-                cursor = event.get("cursor")
-                if cursor is not None:
+                seq = event.get("seq")
+                if seq is not None:
                     try:
-                        self.cursor = max(self.cursor, int(cursor))
+                        self.cursor = max(self.cursor, int(seq))
                     except Exception:
                         pass
                 return event
@@ -353,6 +350,9 @@ def _parse_sse_frame(lines):
         return None
     if not payload.get("type") and event_name:
         payload["type"] = event_name
-    if "cursor" not in payload:
-        payload["cursor"] = event_id
+    if "seq" not in payload and event_id is not None:
+        try:
+            payload["seq"] = int(event_id)
+        except Exception:
+            payload["seq"] = None
     return payload

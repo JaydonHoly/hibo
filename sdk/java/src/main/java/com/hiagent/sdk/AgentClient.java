@@ -11,7 +11,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
-import java.util.UUID;
 
 public class AgentClient implements AutoCloseable {
     private final String baseUrl;
@@ -22,10 +21,6 @@ public class AgentClient implements AutoCloseable {
         this.baseUrl = baseUrl.replaceAll("/+$", "");
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         this.process = process;
-    }
-
-    public static String newClientId() {
-        return UUID.randomUUID().toString();
     }
 
     public static AgentClient connect(String baseUrl) {
@@ -94,15 +89,11 @@ public class AgentClient implements AutoCloseable {
         throw new AgentException("host_unavailable", "hibo discovery not ready: " + lastError, true, 0, "");
     }
 
-    public void stopHost() {
+    @Override
+    public void close() {
         if (process != null && process.isAlive()) {
             process.destroy();
         }
-    }
-
-    @Override
-    public void close() {
-        stopHost();
     }
 
     public String baseUrl() {
@@ -113,21 +104,9 @@ public class AgentClient implements AutoCloseable {
         return http;
     }
 
-    public Map<String, Object> health() {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/health"))
-                .timeout(Duration.ofSeconds(30))
-                .GET()
-                .build();
-        return sendObject(request);
-    }
-
-    public Map<String, Object> info() {
-        return requestObject("GET", "/v1/info", null, null);
-    }
-
     public AttachmentRecord uploadAttachment(String name, byte[] data, String mediaType) {
         String safeName = name.replaceAll("[^\\x20-\\x7e]", "_");
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/v1/attachments"))
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/attachments"))
                 .timeout(Duration.ofSeconds(120))
                 .header("Content-Type", mediaType == null ? "application/octet-stream" : mediaType)
                 .header("X-File-Name", safeName)
@@ -135,11 +114,10 @@ public class AgentClient implements AutoCloseable {
                 .build();
         Map<String, Object> map = sendObject(request);
         return new AttachmentRecord(
-                String.valueOf(map.get("attachment_id")),
+                String.valueOf(map.get("id")),
                 String.valueOf(map.get("name")),
                 String.valueOf(map.get("media_type")),
-                ((Number) map.get("size")).longValue(),
-                String.valueOf(map.get("artifact")));
+                ((Number) map.get("size")).longValue());
     }
 
     public CompletionResult complete(String prompt) {
@@ -152,14 +130,8 @@ public class AgentClient implements AutoCloseable {
         if (system != null) body.put("system", system);
         if (thinking != null) body.put("thinking", thinking);
         // Wait for the Host model call budget; do not impose a shorter client timeout.
-        Map<String, Object> map = requestObject("POST", "/v1/complete", body, null, null);
-        Object usageValue = map.get("usage");
-        Usage usage = null;
-        if (usageValue instanceof Map<?, ?> usageMap) {
-            long input = usageMap.get("input_tokens") instanceof Number number ? number.longValue() : 0L;
-            long output = usageMap.get("output_tokens") instanceof Number number ? number.longValue() : 0L;
-            usage = new Usage(input, output);
-        }
+        Map<String, Object> map = requestObject("POST", "/complete", body, null, null);
+        Usage usage = Session.parseUsage(map.get("usage"));
         return new CompletionResult(String.valueOf(map.get("text")), String.valueOf(map.get("finish")), usage);
     }
 
