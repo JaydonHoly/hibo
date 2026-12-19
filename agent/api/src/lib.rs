@@ -1,6 +1,6 @@
 //! 语言中立的本地 Agent Host：HTTP/JSON + SSE。
 //!
-//! Host 只做协议转换、认证、调度与进程生命周期；状态和执行规则归 `agent-runtime`。
+//! Host 只做协议转换、调度与进程生命周期；状态和执行规则归 `agent-runtime`。
 
 use agent_config::{prepare_home, Config};
 use agent_runtime::{
@@ -36,7 +36,6 @@ pub struct Host {
     pub scheduler: Arc<Scheduler>,
     pub listener: TcpListener,
     pub port: u16,
-    pub token: String,
     pub home: PathBuf,
     pub workspace: PathBuf,
     pub model_name: String,
@@ -74,7 +73,6 @@ impl Host {
             .local_addr()
             .map_err(|error| format!("local address: {error}"))?
             .port();
-        let token = random_token()?;
         let api_file = home.join("run").join("api.json");
         let started_at = ms_to_rfc(now_ms());
         let info = json!({
@@ -82,7 +80,6 @@ impl Host {
             "protocol": PROTOCOL_VERSION,
             "pid": std::process::id(),
             "port": port,
-            "token": token,
             "home": home.display().to_string(),
             "workspace": workspace.display().to_string(),
             "started_at": started_at,
@@ -97,7 +94,6 @@ impl Host {
             scheduler,
             listener,
             port,
-            token,
             home,
             workspace,
             model_name,
@@ -166,12 +162,6 @@ impl Scheduler {
         }
     }
 
-}
-
-fn random_token() -> Result<String, String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| format!("random token: {error}"))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn now_ms() -> u64 {
@@ -370,7 +360,6 @@ fn reason_phrase(status: u16) -> &'static str {
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
-        401 => "Unauthorized",
         404 => "Not Found",
         408 => "Request Timeout",
         409 => "Conflict",
@@ -411,19 +400,6 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
             "uptime_s": host.started.elapsed().as_secs(),
         });
         let _ = write_json(&mut stream, 200, &body).await;
-        return Ok(());
-    }
-
-    if !authorized(&request.headers, &host.token) {
-        let _ = write_error(
-            &mut stream,
-            401,
-            "unauthorized",
-            "missing or invalid bearer token",
-            false,
-            &request_id,
-        )
-        .await;
         return Ok(());
     }
 
@@ -684,27 +660,6 @@ async fn handle_connection(mut stream: TcpStream, host: Arc<Host>) -> Result<(),
     }
     let _ = stream.flush().await;
     Ok(())
-}
-
-fn authorized(headers: &HashMap<String, String>, token: &str) -> bool {
-    let Some(value) = headers.get("authorization") else {
-        return false;
-    };
-    let Some(provided) = value.strip_prefix("Bearer ") else {
-        return false;
-    };
-    constant_time_eq(provided.as_bytes(), token.as_bytes())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 fn accepts_sse(headers: &HashMap<String, String>) -> bool {

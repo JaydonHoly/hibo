@@ -11,7 +11,7 @@
 | 后端 | Rust，`agent-api`（axum） |
 | 前端 | Node BFF（Fastify）+ 浏览器（Vite + React + TS） |
 | 通信 | HTTP + SSE，仅 loopback |
-| 认证 | 启动时生成的 Bearer token，只在 Rust 与 Node 之间 |
+| 认证 | 无；开发版只依赖 loopback 绑定 |
 | 配置 | 唯一用户文件 `~/.hibo/config.toml`，Rust 解析 |
 | 进程 | Rust 启动器为父进程，Node 为子进程 |
 
@@ -23,7 +23,7 @@
 | Tauri | 使用系统 WebView，与“不用 WebView”冲突 |
 | Electron | 自带 Chromium，本质是浏览器应用；留作后续桌面打包选项 |
 | 后端改 Node | 现有 Rust 服务已实现并测试；后端不是瓶颈，重写不增加能力 |
-| 浏览器直连 Rust | token 会进入浏览器；跨域与 DNS rebinding 面更大 |
+| 浏览器直连 Rust | 跨域与 DNS rebinding 面更大 |
 | 固定 Rust 端口 | 多实例冲突；先探测再绑定存在 TOCTOU 竞态 |
 
 逐条故障、方案与验收见 [risk-register.md](risk-register.md)。
@@ -34,7 +34,7 @@
 graph TD
   B["浏览器"] -->|HTTP + SSE| N["Node BFF"]
   N -->|静态资源| B
-  N -->|HTTP + SSE, Bearer| A["agent-api（Rust）"]
+  N -->|HTTP + SSE| A["agent-api（Rust）"]
   A --> R["agent-runtime"]
   R --> S["agent-store"]
   R --> M["agent-model"]
@@ -49,7 +49,7 @@ graph TD
 
 关键边界：
 
-- 浏览器不直连 Rust，不持有 token。
+- 浏览器不直连 Rust。
 - Node 不读 `data/`，不写 turn 状态。
 - Rust 不提供静态资源，不认识 HTML。
 
@@ -60,7 +60,7 @@ graph TD
 | 浏览器 | 渲染、输入、连接状态、UI 偏好 | 直连 Rust、持久化会话 |
 | Node BFF | 静态资源、代理、SSE 转发、UI 扩展注册表 | 领域状态、turns 文件、模型密钥 |
 | Rust 服务 | 会话、turn、事件、租约、并发配额 | HTML、UI 路由 |
-| 启动器 | 进程生命周期、端口、token、锁 | 业务逻辑 |
+| 启动器 | 进程生命周期、端口、锁 | 业务逻辑 |
 
 `agent-store` 仍是 turn 状态的唯一所有者。BFF 的缓存是派生数据，可随时丢弃。
 
@@ -100,7 +100,6 @@ open_browser = true
 | --- | --- |
 | `HIBO_HOME` | 配置根 |
 | `HIP_API_URL` | `http://127.0.0.1:<port>` |
-| `HIP_API_TOKEN` | Bearer token |
 | `HIP_WEB_PORT` | 期望监听端口 |
 | `HIP_WEB_OPEN_BROWSER` | `1` / `0` |
 | `HIBO_LOG_DIR` | 日志目录，Node 写 `web.log` |
@@ -116,12 +115,11 @@ Node 缺少必需变量时拒绝启动，并打印缺失项。开发模式例外
 3. Windows：创建 Job Object，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，把启动器自身加入。
 4. 加载并校验配置。
 5. `agent-api` 绑定 `127.0.0.1:0`，取得实际端口。
-6. 生成 32 字节随机 token。
-7. 原子写入 `run/api.json`：`{version, pid, port, token, started_at}`，权限 `0600`。
-8. 启动 Node 子进程，传入环境变量；stdout/stderr 追加到 `logs/web.console.log`。
-9. 轮询 Node 的 `/healthz`，10 秒内未就绪则记录失败并重启一次。
-10. 按配置打开浏览器。
-11. 进入监管循环：Node 退出后按 1s、2s、4s、8s、16s、30s 退避重启；连续 5 次失败后停止并记录。
+6. 原子写入 `run/api.json`：`{version, protocol, pid, port, home, workspace, started_at}`，权限 `0600`。
+7. 启动 Node 子进程，传入环境变量；stdout/stderr 追加到 `logs/web.console.log`。
+8. 轮询 Node 的 `/healthz`，10 秒内未就绪则记录失败并重启一次。
+9. 按配置打开浏览器。
+10. 进入监管循环：Node 退出后按 1s、2s、4s、8s、16s、30s 退避重启；连续 5 次失败后停止并记录。
 
 ### 5.2 为什么 Rust 是父进程
 
@@ -186,7 +184,7 @@ Rust 与 Node 都在本机，理论上可用命名管道或 Unix socket 替代 T
 
 - 浏览器只能访问 TCP，Node 对外仍需端口。
 - Windows 命名管道接入 hyper/axum 需要额外平台代码。
-- loopback + token 已满足本地安全边界。
+- 当前开发版只使用 loopback 绑定作为边界，未启用请求认证。
 
 作为后续优化保留，不改变 API 合同。
 
@@ -197,7 +195,7 @@ BFF 是“为这一个前端服务的边缘层”，只做组合与转发。参�
 允许：
 
 - 提供静态资源与前端路由回退。
-- 把 `/api/*` 转发到 Rust，注入 token 与 `X-Request-Id`。
+- 把 `/api/*` 转发到 Rust，并透传 `X-Request-Id`。
 - 原样转发 SSE，不聚合、不改写事件。
 - 加载 UI 扩展模块，注册页面与命令。
 - 保存 UI 偏好到浏览器 `localStorage`，不存服务端。
@@ -225,8 +223,8 @@ BFF 是“为这一个前端服务的边缘层”，只做组合与转发。参�
 | 面 | 措施 |
 | --- | --- |
 | 网络 | Rust 与 Node 都只绑 loopback；拒绝 `0.0.0.0` |
-| 认证 | Rust 校验 Bearer token，常数时间比较 |
-| 浏览器会话 | 同源；无跨域；不向浏览器下发 token |
+| 认证 | 无认证；开发版仅依赖 loopback 绑定 |
+| 浏览器会话 | 同源；无跨域 |
 | DNS rebinding | Node 校验 `Host` 属于 `localhost` / `127.0.0.1` 与本端口 |
 | CSRF | 无 cookie 认证；写请求要求 `Content-Type: application/json` 并校验 `Origin` |
 | XSS | CSP：`default-src 'self'`；禁止远程脚本；Markdown 渲染禁用原始 HTML |
@@ -239,7 +237,7 @@ BFF 是“为这一个前端服务的边缘层”，只做组合与转发。参�
 flowchart LR
   U["用户输入"] --> B["浏览器"]
   B -->|POST /api/...| N["Node BFF"]
-  N -->|POST /v1/... + token| A["agent-api"]
+  N -->|POST /v1/...| A["agent-api"]
   A --> R["Runtime.run_turn"]
   R --> S["Store"]
   R --> M["Model"]

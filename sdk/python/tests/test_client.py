@@ -66,7 +66,7 @@ input = ["text"]
             stderr=subprocess.DEVNULL,
         )
         api = json.loads(wait_file(os.path.join(self.home, "run", "api.json")))
-        self.client = AgentClient.connect(base_url=f"http://127.0.0.1:{api['port']}", token=api["token"])
+        self.client = AgentClient.connect(base_url=f"http://127.0.0.1:{api['port']}")
 
     def close(self):
         self.host.kill()
@@ -86,15 +86,11 @@ class ClientTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.stack.close()
 
-    def test_health_info_and_auth(self):
+    def test_health_and_info(self):
         self.assertEqual(self.client.health()["status"], "ok")
         info = self.client.info()
         self.assertEqual(info["protocol"], 1)
         self.assertEqual(info["capabilities"]["delivery"], ["steer", "interrupt", "next_turn"])
-        bad = AgentClient(self.client.base_url, "wrong")
-        with self.assertRaises(AgentError) as context:
-            bad.info()
-        self.assertEqual(context.exception.code, "unauthorized")
 
     def test_multi_turn_context(self):
         session = self.client.session("py-multi")

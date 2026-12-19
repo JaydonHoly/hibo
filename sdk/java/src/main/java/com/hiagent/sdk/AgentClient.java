@@ -15,13 +15,11 @@ import java.util.UUID;
 
 public class AgentClient implements AutoCloseable {
     private final String baseUrl;
-    private final String token;
     private final HttpClient http;
     private final Process process;
 
-    private AgentClient(String baseUrl, String token, Process process) {
+    private AgentClient(String baseUrl, Process process) {
         this.baseUrl = baseUrl.replaceAll("/+$", "");
-        this.token = token;
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         this.process = process;
     }
@@ -30,8 +28,8 @@ public class AgentClient implements AutoCloseable {
         return UUID.randomUUID().toString();
     }
 
-    public static AgentClient connect(String baseUrl, String token) {
-        return new AgentClient(baseUrl, token, null);
+    public static AgentClient connect(String baseUrl) {
+        return new AgentClient(baseUrl, null);
     }
 
     public static AgentClient connectHome(String home) {
@@ -79,8 +77,7 @@ public class AgentClient implements AutoCloseable {
                     if (!text.isEmpty()) {
                         Map<String, Object> info = Json.parseObject(text);
                         long port = ((Number) info.get("port")).longValue();
-                        String token = String.valueOf(info.get("token"));
-                        return new AgentClient("http://127.0.0.1:" + port, token, process);
+                        return new AgentClient("http://127.0.0.1:" + port, process);
                     }
                 }
             } catch (Exception error) {
@@ -112,16 +109,8 @@ public class AgentClient implements AutoCloseable {
         return baseUrl;
     }
 
-    public String token() {
-        return token;
-    }
-
     HttpClient httpClient() {
         return http;
-    }
-
-    HttpRequest.Builder authorize(HttpRequest.Builder builder) {
-        return builder.header("Authorization", "Bearer " + token);
     }
 
     public Map<String, Object> health() {
@@ -138,7 +127,7 @@ public class AgentClient implements AutoCloseable {
 
     public AttachmentRecord uploadAttachment(String name, byte[] data, String mediaType) {
         String safeName = name.replaceAll("[^\\x20-\\x7e]", "_");
-        HttpRequest request = authorize(HttpRequest.newBuilder(URI.create(baseUrl + "/v1/attachments")))
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/v1/attachments"))
                 .timeout(Duration.ofSeconds(120))
                 .header("Content-Type", mediaType == null ? "application/octet-stream" : mediaType)
                 .header("X-File-Name", safeName)
@@ -183,7 +172,7 @@ public class AgentClient implements AutoCloseable {
     }
 
     private Map<String, Object> requestObject(String method, String route, Object body, byte[] raw, Duration timeout) {
-        HttpRequest.Builder builder = authorize(HttpRequest.newBuilder(URI.create(baseUrl + route)))
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + route))
                 .header("Accept", "application/json");
         if (timeout != null) builder.timeout(timeout);
         byte[] bytes = null;
@@ -205,7 +194,7 @@ public class AgentClient implements AutoCloseable {
     }
 
     void requestNoContent(String method, String route) {
-        HttpRequest.Builder builder = authorize(HttpRequest.newBuilder(URI.create(baseUrl + route)))
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + route))
                 .timeout(Duration.ofSeconds(60))
                 .header("Accept", "application/json");
         if ("DELETE".equals(method)) {
@@ -267,7 +256,7 @@ public class AgentClient implements AutoCloseable {
     }
 
     HttpResponse<InputStream> openEventStream(String route) throws IOException, InterruptedException {
-        HttpRequest request = authorize(HttpRequest.newBuilder(URI.create(baseUrl + route)))
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + route))
                 .header("Accept", "text/event-stream")
                 .GET()
                 .build();

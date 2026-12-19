@@ -1,11 +1,11 @@
 import { AgentClient, newClientId } from "../src/index.mjs";
 
-const [baseUrl, token, sessionId, text, expected] = process.argv.slice(2);
+const [baseUrl, sessionId, text, expected] = process.argv.slice(2);
 if (!expected) {
-  console.error("usage: node interop.mjs baseUrl token sessionId text expected");
+  console.error("usage: node interop.mjs baseUrl sessionId text expected");
   process.exit(2);
 }
-const client = await AgentClient.connect({ baseUrl, token });
+const client = await AgentClient.connect({ baseUrl });
 const session = client.session(sessionId);
 await session.submitMessage({ clientId: newClientId(), text });
 const snapshot = await session.waitForIdle({ timeoutMs: 15000 });

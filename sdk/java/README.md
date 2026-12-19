@@ -6,7 +6,7 @@
 import com.hiagent.sdk.*;
 
 AgentClient client = AgentClient.connectHome("/home/user/.hibo");
-// 或：AgentClient.connect("http://127.0.0.1:54321", token)
+// 或：AgentClient.connect("http://127.0.0.1:54321")
 // 或：AgentClient.launch(home, workspace, binary)
 Session session = client.session("my-session");
 session.submitMessage(AgentClient.newClientId(), "你好");

@@ -15,14 +15,12 @@ after(async () => {
   if (stack) await stack.stop();
 });
 
-test("health and info and auth", async () => {
+test("health and info", async () => {
   const health = await client.health();
   assert.equal(health.status, "ok");
   const info = await client.info();
   assert.equal(info.protocol, 1);
   assert.deepEqual(info.capabilities.delivery, ["steer", "interrupt", "next_turn"]);
-  const bad = new AgentClient({ baseUrl: client.baseUrl, token: "wrong" });
-  await assert.rejects(() => bad.info(), (error) => error instanceof AgentError && error.code === "unauthorized");
 });
 
 test("multi-turn context is shared inside one session", async () => {

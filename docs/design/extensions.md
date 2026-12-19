@@ -118,7 +118,7 @@ BFF 启动时扫描目录，动态 `import()` 扩展入口，注册路由与命�
 
 | 能力 | 说明 |
 | --- | --- |
-| `ctx.api` | 受限的 Rust API 客户端，注入 token |
+| `ctx.api` | 受限的 Rust API 客户端 |
 | `ctx.log` | 带 `request_id` 的日志 |
 | `ctx.bus` | 进程内事件总线，仅 UI 事件 |
 | `ctx.storage` | 扩展自己的 KV，命名空间隔离 |
@@ -148,7 +148,7 @@ T1 规则，参考 VS Code Webview 的做法：
 - `sandbox="allow-scripts"`，不加 `allow-same-origin`；脚本运行在不透明 origin。
 - 父页面校验 `message` 的 `origin` 与 `source`，只接受白名单方法。
 - 子页面设置 CSP：`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'`。
-- 数据通过 `postMessage` 请求/响应，不直接暴露 token。
+- 数据通过 `postMessage` 请求/响应，不直接暴露宿主 API 客户端。
 - iframe 资源开销大，只在必要时使用；简单页面用宿主组件。
 
 ## 4. 模块关系

@@ -14,7 +14,7 @@
 - 工具执行（文件、搜索、前台与后台 shell）、附件、长期记忆、Skill
 - 模型客户端、上下文预算与压缩、流式增量、重试、错误分类
 - 高层 `Agent` SDK、纯数据 `AgentConfig`、独立 `agent-config` 配置/CLI crate
-- 本地 HTTP/SSE Agent Host（`hibo`）、Bearer token、单实例锁与发现文件
+- 本地 HTTP/SSE Agent Host（`hibo`）、单实例锁与发现文件
 - TS/JS、Python、Java 薄客户端与跨语言一致性测试
 
 ## 2. 分层
@@ -31,7 +31,7 @@
 | `agent-model` | 端点客户端配置、协议映射、SSE、重试、错误脱敏与分类、流式增量 | `agent-core` | 已实现 |
 | `agent-runtime` | Rust SDK 门面：`Agent`、`AgentConfig`、收件箱消费、插话钩子、终态、事件观察 | `agent-core`、`agent-store`、`agent-tools`、`agent-model`、`agent-media`、`agent-memory`、`agent-skills` | 已实现 |
 | `agent-config` | TOML schema、home 解析、模板与权限、`Config::agent_config()`、`agent-config` 二进制 | `agent-core`、`agent-model`、`agent-runtime`、`agent-tools`、`agent-log` | 已实现 |
-| `agent-api` | 语言中立本地 Host：HTTP/SSE、认证、单实例锁、发现文件、会话执行调度、附件上传、协议适配 | `agent-config`、`agent-runtime`、`agent-store`、`agent-log` | 已实现 |
+| `agent-api` | 语言中立本地 Host：HTTP/SSE、单实例锁、发现文件、会话执行调度、附件上传、协议适配 | `agent-config`、`agent-runtime`、`agent-store`、`agent-log` | 已实现 |
 | `sdk/typescript` | Node/浏览器外的 TS/JS 薄客户端 | 只依赖 HTTP/SSE 协议 | 已实现 |
 | `sdk/python` | Python 薄客户端 | 只依赖 HTTP/SSE 协议 | 已实现 |
 | `sdk/java` | Java 薄客户端 | 只依赖 HTTP/SSE 协议 | 已实现 |
@@ -83,7 +83,7 @@ agent/
     lib.rs              # Config、agent_config()、校验、home
     main.rs             # agent-config CLI
   api/src/
-    lib.rs              # Host：HTTP/SSE、认证、调度、协议转换
+    lib.rs              # Host：HTTP/SSE、调度、协议转换
     main.rs             # hibo 启动器
   tools/ media/ memory/ skills/ log/
   ext/ api 之外的扩展、scheduler、jobs：预留
@@ -130,7 +130,7 @@ docs/
     agent.log          # Rust，当日日志，JSON 行
   run/
     agent.lock         # Agent Host 单实例排他锁
-    api.json           # 0600，{version, protocol, pid, port, token, home, workspace, started_at}
+    api.json           # 0600，{version, protocol, pid, port, home, workspace, started_at}
   extensions/          # 预留
 ```
 
@@ -138,7 +138,7 @@ docs/
 
 ```mermaid
 graph TD
-  TS["TS/JS SDK"] --> H["agent-api（hibo，HTTP/SSE，loopback + Bearer）"]
+  TS["TS/JS SDK"] --> H["agent-api（hibo，HTTP/SSE，loopback）"]
   PY["Python SDK"] --> H
   JV["Java SDK"] --> H
   H --> R["agent-runtime（Agent 门面）"]
@@ -244,7 +244,7 @@ flowchart LR
 | 进程内并发配额与资源键 | `agent-core::Executor` | 每个 `Agent` 持有一个实例 |
 | 工具注册表、artifact、后台 job | `agent-tools` | `Toolbox`；`data/artifacts`、`data/jobs` |
 | 模型流式增量 | `agent-model` → `agent-runtime` 实时广播 | 不持久化；只作进度提示 |
-| Host 进程、token、单实例锁 | `agent-api` | `run/agent.lock`、`run/api.json` |
+| Host 进程、单实例锁 | `agent-api` | `run/agent.lock`、`run/api.json` |
 | 浏览器 UI 状态 | 浏览器 | 从快照与事件重建 |
 
 `Executor`、实时广播与运行中取消令牌不持久化。进程退出后由租约、事件日志和输入收件箱恢复。
@@ -255,7 +255,7 @@ flowchart LR
 - **模型客户端**：`agent-model` 实现 `Model` 与 `complete_stream`；自定义模型只实现 `complete` 也能工作，只是没有增量。
 - **工具**：`Agent` 默认装配内置工具与启用的记忆/Skill 工具；`Toolbox` 支持模型可见 `run` 与非模型 `invoke`。工具实现按领域放在对应 crate，注册与生命周期归组合根。
 - **存储**：`JsonlStore` 实现 Turn 日志、会话上下文、输入收件箱、公共事件与租约。高级自定义存储需遵守 `Store` 端口合同。
-- **协议与语言客户端**：`agent-api` 只做协议转换、认证、调度与恢复触发；业务状态与规则留在 runtime/store。新增语言客户端只需实现 [API.md](specs/API.md) 的 HTTP/SSE 协议。
+- **协议与语言客户端**：`agent-api` 只做协议转换、调度与恢复触发；业务状态与规则留在 runtime/store。新增语言客户端只需实现 [API.md](specs/API.md) 的 HTTP/SSE 协议。
 - **扩展/调度**：`agent-ext`、`agent-scheduler`、`agent-jobs` 预留。
 
 ## 8. 验证

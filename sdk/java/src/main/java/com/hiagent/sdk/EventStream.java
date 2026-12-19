@@ -90,7 +90,7 @@ public class EventStream implements AutoCloseable {
                     return null;
                 }
             } catch (AgentException error) {
-                if (error.getStatus() == 404 || error.getStatus() == 401) throw error;
+                if (error.getStatus() == 404) throw error;
                 closeConnection();
                 if (closed) return null;
                 try {

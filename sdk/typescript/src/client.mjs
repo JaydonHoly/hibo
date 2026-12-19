@@ -52,7 +52,6 @@ async function readDiscovery(home) {
   const info = JSON.parse(text);
   return {
     baseUrl: `http://127.0.0.1:${info.port}`,
-    token: info.token,
     info,
   };
 }
@@ -76,21 +75,19 @@ async function waitForDiscovery(home, timeoutMs) {
 }
 
 export class AgentClient {
-  constructor({ baseUrl, token, fetchImpl = globalThis.fetch, spawnedProcess = null }) {
+  constructor({ baseUrl, fetchImpl = globalThis.fetch, spawnedProcess = null }) {
     if (!baseUrl) throw new Error("baseUrl is required");
-    if (!token) throw new Error("token is required");
     this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.token = token;
     this.fetchImpl = fetchImpl;
     this.spawnedProcess = spawnedProcess;
   }
 
-  static async connect({ home, baseUrl, token, launch = false, binary, workspace, timeoutMs = 15000 } = {}) {
-    if (baseUrl && token) {
-      return new AgentClient({ baseUrl, token });
+  static async connect({ home, baseUrl, launch = false, binary, workspace, timeoutMs = 15000 } = {}) {
+    if (baseUrl) {
+      return new AgentClient({ baseUrl });
     }
     if (!home) {
-      throw new AgentError({ code: "invalid_argument", message: "home or baseUrl/token is required" });
+      throw new AgentError({ code: "invalid_argument", message: "home or baseUrl is required" });
     }
     const apiFile = path.join(home, "run", "api.json");
     let spawnedProcess = null;
@@ -115,7 +112,6 @@ export class AgentClient {
     const discovery = await waitForDiscovery(home, timeoutMs);
     return new AgentClient({
       baseUrl: discovery.baseUrl,
-      token: discovery.token,
       spawnedProcess,
     });
   }
@@ -127,10 +123,7 @@ export class AgentClient {
   }
 
   async request(method, route, { body, headers = {}, rawBody = null } = {}) {
-    const requestHeaders = {
-      Authorization: `Bearer ${this.token}`,
-      ...headers,
-    };
+    const requestHeaders = { ...headers };
     let payload = rawBody;
     if (body !== undefined) {
       requestHeaders["Content-Type"] = requestHeaders["Content-Type"] || "application/json";
@@ -285,7 +278,6 @@ class Session {
           {
             method: "GET",
             headers: {
-              Authorization: `Bearer ${this.client.token}`,
               Accept: "text/event-stream",
             },
             signal: controller.signal,

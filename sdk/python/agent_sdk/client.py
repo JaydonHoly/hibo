@@ -59,12 +59,11 @@ def _wait_discovery(home, timeout):
 
 
 class AgentClient:
-    def __init__(self, base_url, token, timeout=120, process=None):
+    def __init__(self, base_url, timeout=120, process=None):
         self.base_url = base_url.rstrip("/")
         parsed = urlparse(self.base_url)
         self.host = parsed.hostname or "127.0.0.1"
         self.port = parsed.port or 80
-        self.token = token
         self.timeout = timeout
         self._process = process
 
@@ -73,17 +72,16 @@ class AgentClient:
         cls,
         home=None,
         base_url=None,
-        token=None,
         launch=False,
         binary=None,
         workspace=None,
         timeout=15,
         request_timeout=120,
     ):
-        if base_url and token:
-            return cls(base_url, token, timeout=request_timeout)
+        if base_url:
+            return cls(base_url, timeout=request_timeout)
         if not home:
-            raise AgentError("invalid_argument", "home or base_url/token is required")
+            raise AgentError("invalid_argument", "home or base_url is required")
         api_file = Path(home) / "run" / "api.json"
         process = None
         if not api_file.exists():
@@ -100,7 +98,7 @@ class AgentClient:
                 stderr=subprocess.DEVNULL,
             )
         info = _wait_discovery(home, timeout)
-        return cls(f"http://127.0.0.1:{info['port']}", info["token"], timeout=request_timeout, process=process)
+        return cls(f"http://127.0.0.1:{info['port']}", timeout=request_timeout, process=process)
 
     def stop_host(self):
         if self._process is not None and self._process.poll() is None:
@@ -110,9 +108,7 @@ class AgentClient:
         if timeout is _DEFAULT_TIMEOUT:
             timeout = self.timeout
         connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
-        request_headers = {"Authorization": f"Bearer {self.token}"}
-        if headers:
-            request_headers.update(headers)
+        request_headers = dict(headers or {})
         payload = raw
         if body is not None:
             payload = json.dumps(body).encode("utf-8")
@@ -277,7 +273,6 @@ class EventStream:
             "GET",
             f"{route}?after={self.cursor}",
             headers={
-                "Authorization": f"Bearer {self.client.token}",
                 "Accept": "text/event-stream",
             },
         )

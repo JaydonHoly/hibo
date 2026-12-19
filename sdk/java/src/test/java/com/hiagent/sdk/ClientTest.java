@@ -72,7 +72,7 @@ input = ["text"]
             waitFile(home.resolve("run/api.json"));
             client = AgentClient.connectHome(home.toString());
 
-            testHealthInfoAuth();
+            testHealthInfo();
             testComplete();
             testMultiTurn();
             testIdempotencyAndEvents();
@@ -106,20 +106,13 @@ input = ["text"]
     }
 
     @SuppressWarnings("unchecked")
-    private static void testHealthInfoAuth() throws Exception {
+    private static void testHealthInfo() throws Exception {
         Map<String, Object> health = client.health();
         check("ok".equals(health.get("status")), "health status");
         Map<String, Object> info = client.info();
         check(((Number) info.get("protocol")).intValue() == 1, "protocol version");
         Map<String, Object> caps = (Map<String, Object>) info.get("capabilities");
         check(((List<Object>) caps.get("delivery")).size() == 3, "delivery capabilities");
-        boolean unauthorized = false;
-        try {
-            AgentClient.connect(client.baseUrl(), "wrong").info();
-        } catch (AgentException error) {
-            unauthorized = "unauthorized".equals(error.getCode());
-        }
-        check(unauthorized, "wrong token must be unauthorized");
     }
 
     private static void testComplete() {

@@ -7,7 +7,7 @@ from agent_sdk import AgentClient, new_client_id
 
 client = AgentClient.connect(home="/home/user/.hibo")
 # 或：AgentClient.connect(home, launch=True, binary="./hibo", workspace=".")
-# 或：AgentClient.connect(base_url="http://127.0.0.1:54321", token="...")
+# 或：AgentClient.connect(base_url="http://127.0.0.1:54321")
 session = client.session("my-session")
 session.submit_message(new_client_id(), "你好")
 snapshot = session.wait_for_idle()

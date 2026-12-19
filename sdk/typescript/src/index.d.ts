@@ -1,7 +1,6 @@
 export interface ConnectOptions {
   home?: string;
   baseUrl?: string;
-  token?: string;
   launch?: boolean;
   binary?: string;
   workspace?: string;
@@ -79,7 +78,6 @@ export function resolveHostBinary(explicit?: string): string;
 
 export class AgentClient {
   baseUrl: string;
-  token: string;
   static connect(options?: ConnectOptions): Promise<AgentClient>;
   info(): Promise<Record<string, unknown>>;
   health(): Promise<Record<string, unknown>>;

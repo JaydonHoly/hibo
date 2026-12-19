@@ -26,14 +26,12 @@ def wait_file(path, timeout=15):
     raise RuntimeError(f"timeout waiting for {path}")
 
 
-def http(url, token=None, method="GET", body=None, headers=None, raw=None):
+def http(url, method="GET", body=None, headers=None, raw=None):
     data = raw
     hdrs = dict(headers or {})
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
-    if token:
-        hdrs["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -84,14 +82,12 @@ input = ["text"]
         )
         info = wait_file(os.path.join(home, "run", "api.json"))
         base = f"http://127.0.0.1:{info['port']}"
-        token = info["token"]
         print("health", http(base + "/health"))
-        status, info_body = http(base + "/v1/info", token)
+        status, info_body = http(base + "/v1/info")
         print("info", status, info_body)
         assert status == 200 and json.loads(info_body)["capabilities"].get("complete") is True
         status, body = http(
             base + "/v1/complete",
-            token,
             method="POST",
             body={"prompt": "title me", "system": "short titles", "thinking": "off"},
         )
@@ -101,35 +97,32 @@ input = ["text"]
         assert completed["text"] == "echo:title me|users:1", completed
         assert completed["finish"] == "normal", completed
         assert completed["usage"] == {"input_tokens": 10, "output_tokens": 3}, completed
-        status, body = http(base + "/v1/complete", token, method="POST", body={"prompt": "no usage"})
+        status, body = http(base + "/v1/complete", method="POST", body={"prompt": "no usage"})
         print("complete no usage", status, body)
         assert status == 200, (status, body)
         completed = json.loads(body)
         assert completed["text"] == "echo:no usage|users:1", completed
         assert completed["usage"] is None, completed
-        status, body = http(base + "/v1/complete", token, method="POST", body={"prompt": "   "})
+        status, body = http(base + "/v1/complete", method="POST", body={"prompt": "   "})
         print("complete invalid", status, body)
         assert status == 400 and json.loads(body)["error"]["code"] == "invalid_argument", (status, body)
         status, body = http(
-            base + "/v1/complete", token, method="POST", body={"prompt": "hi", "thinking": "   "}
+            base + "/v1/complete", method="POST", body={"prompt": "hi", "thinking": "   "}
         )
         print("complete blank thinking", status, body)
         assert status == 400 and json.loads(body)["error"]["code"] == "invalid_argument", (status, body)
         status, body = http(
-            base + "/v1/complete", token, method="POST", body={"prompt": "mock auth failure"}
+            base + "/v1/complete", method="POST", body={"prompt": "mock auth failure"}
         )
         print("complete model error", status, body)
         assert status == 502, (status, body)
         error = json.loads(body)["error"]
         assert error["code"] == "auth" and error["retryable"] is False, error
-        status, body = http(base + "/v1/complete", method="POST", body={"prompt": "no token"})
-        assert status == 401, (status, body)
         turns_dir = os.path.join(home, "data", "turns")
         if os.path.isdir(turns_dir):
             assert not os.listdir(turns_dir), os.listdir(turns_dir)
         status, body = http(
             base + "/v1/sessions/s1/messages",
-            token,
             method="POST",
             body={
                 "client_id": "c1",
@@ -140,32 +133,30 @@ input = ["text"]
         print("submit", status, body)
         deadline = time.time() + 15
         while time.time() < deadline:
-            status, snap = http(base + "/v1/sessions/s1", token)
+            status, snap = http(base + "/v1/sessions/s1")
             parsed = json.loads(snap)
             if parsed["active_turn"] is None and parsed["turns"]:
                 print("snapshot", json.dumps(parsed, indent=2)[:2000])
                 break
             time.sleep(0.2)
-        status, events = http(base + "/v1/sessions/s1/events", token)
+        status, events = http(base + "/v1/sessions/s1/events")
         print("events", status, events[:2000])
         # steer mid-tool test
         http(
             base + "/v1/sessions/s2/messages",
-            token,
             method="POST",
             body={"client_id": "s2-1", "delivery": "steer", "input": {"text": "call sleep please"}},
         )
         time.sleep(0.3)
         status, body = http(
             base + "/v1/sessions/s2/messages",
-            token,
             method="POST",
             body={"client_id": "s2-2", "delivery": "steer", "input": {"text": "steer remember banana"}},
         )
         print("steer submit", status, body)
         deadline = time.time() + 15
         while time.time() < deadline:
-            _, snap = http(base + "/v1/sessions/s2", token)
+            _, snap = http(base + "/v1/sessions/s2")
             parsed = json.loads(snap)
             if parsed["active_turn"] is None and len(parsed["turns"]) >= 1 and parsed["turns"][-1]["status"] != "running":
                 print("steer turns", parsed["turns"])
@@ -178,21 +169,19 @@ input = ["text"]
         # interrupt test
         http(
             base + "/v1/sessions/s3/messages",
-            token,
             method="POST",
             body={"client_id": "s3-1", "delivery": "steer", "input": {"text": "long sleep please"}},
         )
         time.sleep(0.3)
         status, body = http(
             base + "/v1/sessions/s3/messages",
-            token,
             method="POST",
             body={"client_id": "s3-2", "delivery": "interrupt", "input": {"text": "say hello now"}},
         )
         print("interrupt submit", status, body)
         deadline = time.time() + 15
         while time.time() < deadline:
-            _, snap = http(base + "/v1/sessions/s3", token)
+            _, snap = http(base + "/v1/sessions/s3")
             parsed = json.loads(snap)
             if len(parsed["turns"]) >= 2 and parsed["active_turn"] is None:
                 print("interrupt turns", parsed["turns"])

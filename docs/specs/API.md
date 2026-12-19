@@ -4,20 +4,19 @@
 
 本规范约束本地 Agent Host（`hibo`，`agent-api` crate）对 TS/JS、Python、Java 等语言客户端暴露的 HTTP/JSON + SSE 合同。
 
-Host 只负责协议转换、认证、调度和进程生命周期。会话元数据（标题、创建/更新时间、列表、权限）归宿主应用，不在本协议内。SDK 接收宿主给出的 `SessionId`，负责该会话内的多轮 Turn 执行、输入收件箱、插话、终态与事件。
+Host 只负责协议转换、调度和进程生命周期。会话元数据（标题、创建/更新时间、列表、权限）归宿主应用，不在本协议内。SDK 接收宿主给出的 `SessionId`，负责该会话内的多轮 Turn 执行、输入收件箱、插话、终态与事件。
 
-版本：`v1`。路径前缀 `/v1`。只有本文件定义的入口是公开合同。
+当前为开发版，路径前缀 `/v1`；只有本文件定义的入口是公开合同。
 
-## 2. 进程、发现与认证
+## 2. 进程与发现
 
 - Host 绑定 `127.0.0.1:<port>`，端口由内核分配。拒绝非 loopback 绑定。
 - 每个 home 只允许一个 Host 实例，使用 `<home>/run/agent.lock` 排他锁。
-- 启动时生成随机 Bearer token，原子写入 `<home>/run/api.json`（Unix `0600`）：
+- 启动时原子写入 `<home>/run/api.json`（Unix `0600`）：
   ```json
-  {"version":"0.1.0","protocol":1,"pid":123,"port":54321,"token":"...","home":"...","workspace":"...","started_at":"..."}
+  {"version":"0.1.0","protocol":1,"pid":123,"port":54321,"home":"...","workspace":"...","started_at":"..."}
   ```
-- 所有 `/v1` 请求带 `Authorization: Bearer <token>`。缺失或错误返回 `401`，不区分原因。
-- `/health` 无需认证。
+- 请求不带认证信息；安全边界只有 loopback 绑定。
 - 配置由 Rust 的 `agent-config` 解析。语言客户端不读取 `config.toml`，不接触模型 api key。
 - 客户端可以读取 `api.json` 连接已有 Host，也可以启动随 SDK 分发的 Host 二进制。
 
@@ -40,8 +39,6 @@ Host 只负责协议转换、认证、调度和进程生命周期。会话元数
 ## 4. 端点
 
 ### `GET /health`
-
-无需认证。
 
 ```json
 {"status":"ok","version":"0.1.0","protocol":1,"uptime_s":42}
@@ -267,7 +264,6 @@ Host 只负责协议转换、认证、调度和进程生命周期。会话元数
 | HTTP | code | 含义 |
 | --- | --- | --- |
 | 400 | `invalid_argument` | 参数不合法 |
-| 401 | `unauthorized` | token 缺失或错误 |
 | 404 | `not_found` | 资源或端点不存在 |
 | 409 | `idempotency_conflict` | 同一 `client_id` 复用不同输入 |
 | 409 | `busy` | 会话被其他执行者持有 |
@@ -291,14 +287,12 @@ Host 只负责协议转换、认证、调度和进程生命周期。会话元数
 
 ## 8. 安全边界
 
-- 只绑定 loopback。token 只出现在 Host、发现文件和本地客户端进程。
+- 只绑定 loopback。不提供请求认证；本机进程与浏览器页面都能访问 Host。
 - 配置与模型密钥只由 Rust 读取，不进入响应、事件或日志。
 - 请求体先限长再解析（Host 上限 32 MiB；附件另受模型能力上限约束）。
 - Host 在宿主进程权限下执行工具；`workspace` 不是权限边界。需要隔离或审批的使用方在宿主进程中限制工具或运行在独立环境。
 
 ## 9. 兼容性
 
-- `v1` 内只做加法：新增端点、可选字段、事件类型。
-- 删除字段、改变字段语义、改变状态机 → `/v2`。
-- 客户端必须忽略未知字段和未知事件类型。
-- `protocol` 主版本经 `/v1/info` 校验；能力与限制通过 `capabilities` 协商。
+- 当前为开发版，接口不承诺向后兼容；允许直接调整字段、语义和端点。
+- 客户端仍应忽略未知字段和未知事件类型。

@@ -72,10 +72,9 @@ input = ["text"]
         )
         info = json.loads(wait_file(os.path.join(home, "run", "api.json")))
         base = f"http://127.0.0.1:{info['port']}"
-        token = info["token"]
         session_id = "cross-lang"
 
-        client = AgentClient.connect(base_url=base, token=token)
+        client = AgentClient.connect(base_url=base)
         session = client.session(session_id)
         session.submit_message(new_client_id(), "python first")
         snapshot = session.wait_for_idle()
@@ -87,7 +86,6 @@ input = ["text"]
                 "node",
                 str(ROOT / "sdk/typescript/test/interop.mjs"),
                 base,
-                token,
                 session_id,
                 "node second",
                 expected_node,
@@ -105,7 +103,6 @@ input = ["text"]
                 str(build),
                 "com.hiagent.sdk.Interop",
                 base,
-                token,
                 session_id,
                 "java third",
                 expected_java,
