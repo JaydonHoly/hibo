@@ -20,8 +20,8 @@ pub use agent_core::{
     ContextMeter, ContextPressure, Delivery, EndReason, ExecClass, FinishKind, Lease, LeaseState,
     Limits, Memory, MemoryRecord, MemoryWrite, Message, Model, ModelError, ModelErrorKind,
     ModelResponse, Observation, Outcome, SessionView, SkillCatalog, Store, Tool, ToolAccess,
-    ToolCall, ToolCtx, ToolError, ToolErrorCode, Toolbox, TurnCtx, TurnError, TurnState,
-    TurnStatus, Usage,
+    ToolCall, ToolCtx, ToolError, ToolErrorCode, ToolOutput, ToolOutputSink, ToolOutputStream,
+    Toolbox, TurnCtx, TurnError, TurnState, TurnStatus, Usage,
 };
 
 pub struct Runtime {
@@ -48,6 +48,7 @@ impl Runtime {
                 meter: Arc::new(ContextMeter::new()),
                 hook: None,
                 delta: None,
+                tool_output: None,
             },
         }
     }
@@ -73,6 +74,12 @@ impl Runtime {
     /// 挂接模型实时增量接收方。
     pub fn with_delta(mut self, delta: Arc<dyn agent_core::ModelDeltaSink>) -> Self {
         self.deps.delta = Some(delta);
+        self
+    }
+
+    /// 挂接工具实时输出接收方。
+    pub fn with_tool_output(mut self, output: Arc<dyn agent_core::ToolOutputSink>) -> Self {
+        self.deps.tool_output = Some(output);
         self
     }
 

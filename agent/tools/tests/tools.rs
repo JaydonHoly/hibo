@@ -46,6 +46,7 @@ async fn run(
         cancel: &cancel,
         deadline: Instant::now() + Duration::from_secs(10),
         call_timeout: Duration::from_secs(5),
+        output: None,
     };
     let call = ToolCall {
         id: id.to_owned(),
@@ -79,6 +80,7 @@ async fn invoke(
         cancel: &cancel,
         deadline: Instant::now() + Duration::from_secs(10),
         call_timeout: Duration::from_secs(5),
+        output: None,
     };
     let call = ToolCall {
         id: id.to_owned(),

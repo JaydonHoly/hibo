@@ -25,7 +25,7 @@ Host 只负责协议转换、调度和进程生命周期。会话元数据（标
 - **Session**：宿主分配的 `SessionId`。Host 按需创建执行状态；不提供会话创建、标题、列表。
 - **Message**：用户输入。进入会话收件箱，持久化并分配 `message_id` 和会话内 `seq`。
 - **Turn**：一次用户消息驱动的执行单元。同一会话同时最多一个运行中的 Turn。
-- **Event**：持久公共事件（带 `seq`）或实时模型增量（`seq: null`、不重放）。
+- **Event**：持久公共事件（带 `seq`）或实时增量（`model.delta`、`tool.output.delta`，`seq: null`、不重放）。
 - Turn 状态：`running`、`completed`、`canceled`、`failed`。可恢复错误产生 `turn.blocked` 事件，Turn 保持 `running` 且可恢复。
 
 投递语义 `delivery`：
@@ -206,10 +206,40 @@ Host 只负责协议转换、调度和进程生命周期。会话元数据（标
 }
 ```
 
+实时增量 `tool.output.delta` 用于实时渲染工具输出：
+
+```json
+{
+  "seq": null,
+  "type": "tool.output.delta",
+  "ts": "...",
+  "turn_id": "t_...",
+  "data": {
+    "turn_id": "t_...",
+    "step": 0,
+    "call_id": "call_1",
+    "stream": "stdout",
+    "text": "building...\n"
+  }
+}
+```
+
+字段：`turn_id` 为 Turn 标识；`step` 为工具批所在步；`call_id` 对应 `tool.call` 与 `tool.result`；`stream` 取值 `stdout` 或 `stderr`；`text` 是增量文本片段。
+
+生命周期与规则：
+
+- 顺序：模型冻结后先写该批各调用的 `tool.call`；执行期间发送同 `call_id` 的若干 `tool.output.delta`；结果写入后发送该 `call_id` 唯一的 `tool.result`。增量不晚于同调用的 `tool.result`，`tool.result` 之后不再发送该调用的增量。
+- 并发：同一批多个工具可交错输出。客户端按 `turn_id`、`step`、`call_id` 归属，按 `stream` 分类，按到达顺序拼接 `text`。
+- 最终结果：增量只表示进度。最终结果仍由 `tool.result` 的 `ok`、可选 `code`、`preview` 表达；shell 的完整输出仍在其结果引用的 artifact 中。
+- 发送频率与截断：shell 每从 stdout/stderr 管道读到一段就发送一段增量，单段最多 16 KiB；不做定时合并或节流。只发送实际写入前台输出日志的字节（上限 8 MiB）；超出上限的输出继续排空但不写入也不发送。文本按 UTF-8 增量解码，非法字节替换为 U+FFFD。
+- 取消、超时与失败：不发送单独的结束增量事件，`tool.result` 是唯一终态。取消时已发送的片段保留，之后不再发送；被取消的调用写 `tool.result`（`ok=false`、`code="cancelled"`）。执行器硬超时写 `code="timeout"`；shell 在调用时限内自行返回的超时结果按其 JSON 结果写入 `tool.result` 与 `preview`。参数非法或执行前失败没有增量，只有 `tool.call` 与 `tool.result`。
+- 持久化与重放：`tool.output.delta` 不持久化、不重放，SSE 帧不带 `id`。断线重连只回放持久事件；重连期间未收到的增量不补发。
+
 规则：
 
 - 持久事件的 `seq` 为会话内单调递增的数字序号，写入时分配并落盘。SSE 的 `id` 等于 `seq`。
 - `model.delta` 不持久化、不重放。`attempt` 变化代表重试，旧 attempt 的片段作废。只有成功并冻结的响应进入 Turn 状态与后续上下文。
+- `tool.output.delta` 不持久化、不重放，只作实时进度。SSE 的 `event` 行与事件 `type` 一致；实时增量帧没有 `id`。
 - 断线重连：客户端先取快照，再按 `seq` 回放持久事件，然后继续接收实时增量。
 - 未知 `type` 和未知字段由客户端忽略。
 

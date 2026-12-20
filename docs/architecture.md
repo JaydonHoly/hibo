@@ -186,6 +186,7 @@ flowchart LR
   T -->|模型调用| M["agent-model（SSE 增量）"]
   M -->|持久提交 + 实时 delta| E["会话公共事件（seq）+ 实时广播"]
   T -->|工具批| TL["Toolbox / 工具进程"]
+  TL -->|工具输出实时 delta| E
   TL -->|观察| T
   T -->|终态| S["agent-store"]
   E -->|SSE / JSON 回放| H
@@ -198,6 +199,7 @@ flowchart LR
 - `run_session` 遇到可恢复错误返回 `Blocked` 并写 `turn.blocked`；新消息、`resume` 或重启恢复再次调度。
 - `Interrupt` 取消在途模型/工具调用；已冻结工具批补齐观察后写 `Canceled`，再以中断消息开始下一 Turn。
 - 模型重试时 `attempt` 递增；旧 attempt 的 `model.delta` 作废，只有成功响应进入持久 Turn 状态。
+- 工具输出增量按 `turn_id`/`step`/`call_id` 实时广播，不持久化；批执行结束后关闭该批输出，保证 `tool.result` 之后不再出现增量。重连不补发未收到的增量。
 
 ### 5.2 Turn 内部
 
@@ -243,7 +245,7 @@ flowchart LR
 | Skill 目录 | `agent-skills` | 配置根目录下的 `SKILL.md`；激活状态在会话日志 |
 | 进程内并发配额与资源键 | `agent-core::Executor` | 每个 `Agent` 持有一个实例 |
 | 工具注册表、artifact、后台 job | `agent-tools` | `Toolbox`；`data/artifacts`、`data/jobs` |
-| 模型流式增量 | `agent-model` → `agent-runtime` 实时广播 | 不持久化；只作进度提示 |
+| 模型流式增量 / 工具输出增量 | `agent-model` / `agent-tools` → `agent-runtime` 实时广播 | 不持久化；只作进度提示 |
 | Host 进程、单实例锁 | `agent-api` | `run/agent.lock`、`run/api.json` |
 | 浏览器 UI 状态 | 浏览器 | 从快照与事件重建 |
 

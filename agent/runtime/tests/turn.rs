@@ -1,8 +1,8 @@
 use agent_core::{
     ActiveSkill, ContextLimits, EndReason, ExecClass, Limits, Memory, MemoryWrite, Message, Model,
     ModelCallPurpose, ModelError, ModelErrorKind, ModelRequest, ModelResponse, Observation,
-    Outcome, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolSpec, TurnCtx, TurnError,
-    DEFAULT_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT,
+    Outcome, Store, Tool, ToolAccess, ToolCall, ToolCtx, ToolError, ToolOutputSink,
+    ToolOutputStream, ToolSpec, TurnCtx, TurnError, DEFAULT_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT,
 };
 use agent_runtime::Runtime;
 use agent_store::JsonlStore;
@@ -633,6 +633,93 @@ async fn shell_timeout_through_turn_returns_partial_output() {
         "{result}"
     );
     assert_eq!(state.final_text.as_deref(), Some("done"));
+}
+
+struct Emitter;
+
+#[async_trait]
+impl Tool for Emitter {
+    fn name(&self) -> &str {
+        "emit"
+    }
+
+    fn description(&self) -> &str {
+        "Emit real-time output."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn class(&self, _args: &Value, _ctx: &ToolCtx<'_>) -> ExecClass {
+        ExecClass::Parallel
+    }
+
+    async fn call(&self, ctx: &ToolCtx<'_>, _args: &Value) -> Result<Value, ToolError> {
+        ctx.emit_output(ToolOutputStream::Stdout, &format!("{}:first", ctx.call_id));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        ctx.emit_output(ToolOutputStream::Stderr, &format!("{}:second", ctx.call_id));
+        Ok(json!(ctx.call_id))
+    }
+}
+
+#[derive(Default)]
+struct Collected {
+    events: Mutex<Vec<(String, String, u32, String, ToolOutputStream, String)>>,
+}
+
+impl ToolOutputSink for Collected {
+    fn delta(
+        &self,
+        session: &str,
+        turn_id: &str,
+        step: u32,
+        call_id: &str,
+        stream: ToolOutputStream,
+        text: &str,
+    ) {
+        self.events.lock().unwrap().push((
+            session.to_owned(),
+            turn_id.to_owned(),
+            step,
+            call_id.to_owned(),
+            stream,
+            text.to_owned(),
+        ));
+    }
+}
+
+#[tokio::test]
+async fn custom_tools_reuse_the_tool_output_channel_with_call_identity() {
+    let store = fresh_store();
+    store.seed("t1", "s1", "hi").unwrap();
+    let model = Arc::new(Scripted::new(vec![
+        batch(vec![call("c1", "emit"), call("c2", "emit")]),
+        answer("done"),
+    ]));
+    let sink = Arc::new(Collected::default());
+    let runtime = runtime(
+        store.clone(),
+        model,
+        vec![Arc::new(Emitter) as Arc<dyn Tool>],
+    )
+    .with_tool_output(sink.clone());
+    run(&ctx("t1", "s1"), &runtime).await.unwrap();
+
+    let events = sink.events.lock().unwrap().clone();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(events
+        .iter()
+        .all(|(session, turn, step, ..)| session == "s1" && turn == "t1" && *step == 0));
+    for call_id in ["c1", "c2"] {
+        let own: Vec<&(String, String, u32, String, ToolOutputStream, String)> =
+            events.iter().filter(|event| event.3 == call_id).collect();
+        assert_eq!(own.len(), 2, "{events:?}");
+        assert_eq!(own[0].4, ToolOutputStream::Stdout, "{own:?}");
+        assert_eq!(own[0].5, format!("{call_id}:first"), "{own:?}");
+        assert_eq!(own[1].4, ToolOutputStream::Stderr, "{own:?}");
+        assert_eq!(own[1].5, format!("{call_id}:second"), "{own:?}");
+    }
 }
 
 #[tokio::test]

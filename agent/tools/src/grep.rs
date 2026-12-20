@@ -380,6 +380,7 @@ mod tests {
             cancel: &cancel,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
             call_timeout: std::time::Duration::from_secs(5),
+            output: None,
         };
         let error = Grep
             .call(&ctx, &json!({ "pattern": "needle" }))

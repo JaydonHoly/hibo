@@ -4,7 +4,8 @@
 
 use agent_config::{prepare_home, Config};
 use agent_runtime::{
-    Agent, AgentError, CompletionRequest, Delivery, LiveEvent, SessionRun, TurnStatus, UserInput,
+    Agent, AgentError, CompletionRequest, Delivery, LiveEvent, SessionRun, ToolOutputStream,
+    TurnStatus, UserInput,
 };
 use agent_store::SessionEventRecord;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -841,9 +842,35 @@ async fn send_durable_sse(
     write_chunk(stream, payload.as_bytes()).await
 }
 
-async fn send_delta_sse(stream: &mut TcpStream, envelope: &Value) -> std::io::Result<()> {
+fn tool_output_envelope(
+    turn_id: &str,
+    step: u32,
+    call_id: &str,
+    stream: ToolOutputStream,
+    text: &str,
+) -> Value {
+    json!({
+        "seq": null,
+        "type": "tool.output.delta",
+        "ts": ms_to_rfc(now_ms()),
+        "turn_id": turn_id,
+        "data": {
+            "turn_id": turn_id,
+            "step": step,
+            "call_id": call_id,
+            "stream": stream.as_str(),
+            "text": text,
+        },
+    })
+}
+
+async fn send_live_sse(
+    stream: &mut TcpStream,
+    event_type: &str,
+    envelope: &Value,
+) -> std::io::Result<()> {
     let payload = format!(
-        "event: model.delta\ndata: {}\n\n",
+        "event: {event_type}\ndata: {}\n\n",
         serde_json::to_string(envelope).unwrap_or_else(|_| "{}".to_owned())
     );
     write_chunk(stream, payload.as_bytes()).await
@@ -930,9 +957,23 @@ async fn stream_session_events(
                         }
                         let delta_event = LiveEvent::Delta { session: event_session, turn_id: turn_id.clone(), step, attempt, delta };
                         if let Some(envelope) = delta_envelope(&turn_id, step, attempt, &delta_event) {
-                            if send_delta_sse(stream, &envelope).await.is_err() {
+                            if send_live_sse(stream, "model.delta", &envelope).await.is_err() {
                                 break;
                             }
+                        }
+                    }
+                    Ok(LiveEvent::ToolOutput { session: event_session, turn_id, step, call_id, stream: tool_stream, text }) => {
+                        if event_session != session {
+                            continue;
+                        }
+                        if let Some(turn) = turn_filter {
+                            if turn_id != turn {
+                                continue;
+                            }
+                        }
+                        let envelope = tool_output_envelope(&turn_id, step, &call_id, tool_stream, &text);
+                        if send_live_sse(stream, "tool.output.delta", &envelope).await.is_err() {
+                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -995,6 +1036,24 @@ mod tests {
         assert!(parse_complete_request(br#"{"prompt":"hi","system":1}"#).is_err());
         assert!(parse_complete_request(br#"{"prompt":"hi","thinking":1}"#).is_err());
         assert!(parse_complete_request(b"[]").is_err());
+    }
+
+    #[test]
+    fn tool_output_envelope_is_live_only_and_snake_case() {
+        let envelope = tool_output_envelope("t1", 2, "call_1", ToolOutputStream::Stderr, "oops\n");
+        assert_eq!(envelope["seq"], Value::Null);
+        assert_eq!(envelope["type"], "tool.output.delta");
+        assert_eq!(envelope["turn_id"], "t1");
+        assert_eq!(
+            envelope["data"],
+            json!({
+                "turn_id": "t1",
+                "step": 2,
+                "call_id": "call_1",
+                "stream": "stderr",
+                "text": "oops\n",
+            })
+        );
     }
 
     #[test]

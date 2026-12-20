@@ -3,6 +3,7 @@
 //! 前台调用与后台 job 共用 [`spawn`] 和 [`capture`]。
 //! 输出边读边写文件，超过上限后继续排空但不写，避免子进程被管道阻塞。
 
+use agent_core::{ToolOutput, ToolOutputStream};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -68,6 +69,8 @@ pub enum CaptureStatus {
 
 /// 读取子进程输出，写入 `log`，直到退出、超时或取消。
 ///
+/// 提供 `output` 时，边读边发送 stdout/stderr 的实时增量。
+/// 只发送实际写入 `log` 的字节；超过 `limit` 的输出继续排空但不写入也不发送。
 /// 后置：返回时直接子进程已退出，进程树在超时或取消时被杀。
 pub async fn capture(
     mut child: Child,
@@ -75,6 +78,7 @@ pub async fn capture(
     limit: u64,
     timeout: Duration,
     cancel: &CancellationToken,
+    output: Option<ToolOutput>,
 ) -> std::io::Result<Capture> {
     let pid = child.id();
     #[cfg(windows)]
@@ -101,8 +105,18 @@ pub async fn capture(
         .take()
         .ok_or_else(|| std::io::Error::other("child stderr is not piped"))?;
 
-    let out_task = tokio::spawn(pump(stdout, writer.clone()));
-    let err_task = tokio::spawn(pump(stderr, writer.clone()));
+    let out_task = tokio::spawn(pump(
+        stdout,
+        writer.clone(),
+        ToolOutputStream::Stdout,
+        output.clone(),
+    ));
+    let err_task = tokio::spawn(pump(
+        stderr,
+        writer.clone(),
+        ToolOutputStream::Stderr,
+        output,
+    ));
     let started = Instant::now();
 
     let stop = tokio::select! {
@@ -163,6 +177,7 @@ async fn finish(
     for mut task in [out_task, err_task] {
         if tokio::time::timeout(DRAIN_GRACE, &mut task).await.is_err() {
             task.abort();
+            let _ = task.await;
         }
     }
     {
@@ -196,15 +211,18 @@ impl LogWriter {
         }
     }
 
-    async fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    /// 追加到日志，返回实际写入的字节数。超过上限的字节被丢弃。
+    async fn push(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.total = self.total.saturating_add(bytes.len() as u64);
+        let mut written = 0;
         if self.written < self.limit {
             let room = (self.limit - self.written) as usize;
             let take = room.min(bytes.len());
             self.file.write_all(&bytes[..take]).await?;
             self.written += take as u64;
+            written = take;
         }
-        Ok(())
+        Ok(written)
     }
 
     async fn flush(&mut self) -> std::io::Result<()> {
@@ -212,18 +230,94 @@ impl LogWriter {
     }
 }
 
-async fn pump<R: AsyncRead + Unpin>(mut reader: R, writer: Arc<Mutex<LogWriter>>) {
+async fn pump<R: AsyncRead + Unpin>(
+    mut reader: R,
+    writer: Arc<Mutex<LogWriter>>,
+    stream: ToolOutputStream,
+    output: Option<ToolOutput>,
+) {
     let mut buffer = [0u8; 16 * 1024];
+    let mut decoder = Utf8Decoder::default();
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let mut writer = writer.lock().await;
-                if writer.push(&buffer[..read]).await.is_err() {
-                    break;
+                let mut guard = writer.lock().await;
+                let written = match guard.push(&buffer[..read]).await {
+                    Ok(written) => written,
+                    Err(_) => break,
+                };
+                if written > 0 {
+                    if let Some(output) = &output {
+                        let text = decoder.push(&buffer[..written]);
+                        output.emit(stream, &text);
+                    }
                 }
             }
         }
+    }
+    if let Some(output) = &output {
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            output.emit(stream, &tail);
+        }
+    }
+}
+
+/// 按 UTF-8 增量解码，跨块保留未完成的多字节序列。非法字节替换为 U+FFFD。
+#[derive(Default)]
+struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut text = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    if valid_up_to > 0 {
+                        text.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to])
+                                .expect("validated prefix"),
+                        );
+                    }
+                    match error.error_len() {
+                        Some(invalid_len) => {
+                            text.push('\u{FFFD}');
+                            let consumed = valid_up_to + invalid_len;
+                            self.pending.drain(..consumed);
+                            if self.pending.is_empty() {
+                                break;
+                            }
+                        }
+                        None => {
+                            if valid_up_to > 0 {
+                                self.pending.drain(..valid_up_to);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        text
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let text = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        text
     }
 }
 
@@ -356,6 +450,7 @@ mod tests {
             1024,
             Duration::from_secs(5),
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -384,6 +479,7 @@ mod tests {
             1024,
             Duration::from_millis(100),
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -411,6 +507,7 @@ mod tests {
             1024,
             Duration::from_secs(5),
             &CancellationToken::new(),
+            None,
         )
         .await;
         assert!(error.is_err());

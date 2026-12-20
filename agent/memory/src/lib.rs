@@ -588,6 +588,7 @@ mod tests {
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
+            output: None,
         };
         tool.call(&ctx, &args).await.unwrap();
         let hits = memory.recall("tabs", "s1", None, 5).await.unwrap();

@@ -19,7 +19,8 @@ pub use context::{
 pub use executor::{Executor, KeyedLock, Limits};
 pub use ports::{
     resolve_path, AcquireError, Memory, Model, ModelCallPurpose, ModelDelta, ModelDeltaSink,
-    ModelError, ModelErrorKind, ModelRequest, SkillCatalog, Store, Tool, ToolSpec, Toolbox,
+    ModelError, ModelErrorKind, ModelRequest, SkillCatalog, Store, Tool, ToolOutput,
+    ToolOutputSink, ToolOutputStream, ToolSpec, Toolbox,
 };
 pub use turn::TurnError as TurnRunError;
 pub use turn::{run_turn, Deps, HookDecision, TurnCtx, TurnError, TurnHook};

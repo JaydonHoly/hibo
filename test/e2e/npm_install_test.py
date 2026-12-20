@@ -30,8 +30,8 @@ def wait_file(path, timeout=15):
 
 def main():
     platform = "hibo-win32-x64" if os.name == "nt" else "hibo-linux-x64"
-    tgz_platform = ROOT / "sdk" / "npm" / platform / f"{platform}-0.3.0.tgz"
-    tgz_main = ROOT / "sdk" / "typescript" / "hibo-0.3.0.tgz"
+    tgz_platform = ROOT / "sdk" / "npm" / platform / f"{platform}-0.4.0.tgz"
+    tgz_main = ROOT / "sdk" / "typescript" / "hibo-0.4.0.tgz"
     if not tgz_platform.exists() or not tgz_main.exists():
         print("tarballs missing; run npm pack first", file=sys.stderr)
         return 2

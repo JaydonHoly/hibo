@@ -9,7 +9,7 @@ use crate::{
     AcquireError, CompactionTrigger, ContextLimits, EndReason, Executor, FinishKind, Lease,
     LeaseState, Memory, Message, Model, ModelCallPurpose, ModelDeltaSink, ModelError,
     ModelErrorKind, ModelRequest, ModelResponse, Observation, Outcome, SessionView, SkillCatalog,
-    Store, ToolCall, ToolCtx, ToolError, ToolSpec, Toolbox,
+    Store, ToolCall, ToolCtx, ToolError, ToolOutputSink, ToolOutputStream, ToolSpec, Toolbox,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -54,6 +54,8 @@ pub struct Deps {
     pub hook: Option<Arc<dyn TurnHook>>,
     /// 模型实时增量接收方。为 `None` 时使用非流式调用。
     pub delta: Option<Arc<dyn ModelDeltaSink>>,
+    /// 工具实时输出接收方。为 `None` 时不发送工具输出增量。
+    pub tool_output: Option<Arc<dyn ToolOutputSink>>,
 }
 
 #[derive(Clone)]
@@ -86,6 +88,7 @@ struct BatchCall {
     cancel: CancellationToken,
     deadline: Instant,
     call_timeout: Duration,
+    output: Option<Arc<dyn ToolOutputSink>>,
 }
 
 impl BatchCall {
@@ -100,6 +103,44 @@ impl BatchCall {
             cancel: &self.cancel,
             deadline: self.deadline,
             call_timeout: self.call_timeout,
+            output: self.output.clone(),
+        }
+    }
+}
+
+/// 批级输出闸门。批执行结束后关闭，丢弃迟到或遗留的输出，保证 `tool.result` 之后不再出现该批增量。
+struct ToolOutputGate {
+    inner: Arc<dyn ToolOutputSink>,
+    open: std::sync::Mutex<bool>,
+}
+
+impl ToolOutputGate {
+    fn new(inner: Arc<dyn ToolOutputSink>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            open: std::sync::Mutex::new(true),
+        })
+    }
+
+    fn close(&self) {
+        *self.open.lock().unwrap() = false;
+    }
+}
+
+impl ToolOutputSink for ToolOutputGate {
+    fn delta(
+        &self,
+        session: &str,
+        turn_id: &str,
+        step: u32,
+        call_id: &str,
+        stream: ToolOutputStream,
+        text: &str,
+    ) {
+        let open = self.open.lock().unwrap();
+        if *open {
+            self.inner
+                .delta(session, turn_id, step, call_id, stream, text);
         }
     }
 }
@@ -363,6 +404,10 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
                     .map_err(TurnError::Store)?;
 
                 let deadline = Instant::now() + ctx.budget;
+                let output_gate = deps.tool_output.clone().map(ToolOutputGate::new);
+                let output: Option<Arc<dyn ToolOutputSink>> = output_gate
+                    .clone()
+                    .map(|gate| gate as Arc<dyn ToolOutputSink>);
                 let batch = Arc::new(BatchCall {
                     turn: ctx.turn.clone(),
                     session: ctx.session.clone(),
@@ -372,6 +417,7 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
                     cancel: ctx.cancel.child_token(),
                     deadline,
                     call_timeout: deps.executor.call_timeout(),
+                    output,
                 });
 
                 let class_tools = deps.tools.clone();
@@ -406,6 +452,9 @@ async fn run_loop(ctx: &TurnCtx, deps: &Deps, lease: &Lease) -> Result<(), TurnE
                         run,
                     )
                     .await;
+                if let Some(gate) = &output_gate {
+                    gate.close();
+                }
 
                 for (call, outcome) in runnable.into_iter().zip(results) {
                     outcomes.insert(call.id, outcome);

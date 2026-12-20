@@ -429,6 +429,7 @@ mod tests {
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
+            output: None,
         };
         let args = json!({ "name": "review" });
         tool.call(&ctx, &args).await.unwrap();
@@ -488,6 +489,7 @@ mod tests {
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
+            output: None,
         };
         let tool = LoadSkillTool::new(skills, store.clone(), 1, 100_000);
         tool.call(&ctx, &json!({ "name": "one" })).await.unwrap();
@@ -549,6 +551,7 @@ mod tests {
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
+            output: None,
         };
         let tool = LoadSkillTool::new(skills, store.clone(), 1, 100_000);
         let result = tool.call(&ctx, &json!({ "name": "two" })).await.unwrap();
@@ -585,6 +588,7 @@ mod tests {
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
+            output: None,
         };
         let token_tool = LoadSkillTool::new(skills2, store2, 8, 100);
         let result = token_tool
@@ -616,6 +620,7 @@ mod tests {
             cancel: &cancel,
             deadline,
             call_timeout: std::time::Duration::from_secs(5),
+            output: None,
         };
         let error = tool
             .call(&ctx, &json!({ "name": "missing" }))

@@ -38,12 +38,15 @@ graph TD
   T -->|ToolCtx.lease| SK["load_skill / unload_skill"]
   SK --> ST["Store 会话事件"]
   SH --> CAP["进程采集 capture"]
+  SH --> OUT["ToolCtx 输出通道（stdout/stderr 增量）"]
   SH --> JM["JobManager"]
   JO --> JM
   CAP --> ART["Artifacts（data/artifacts）"]
+  CAP --> OUT
   JM --> JD["Job 目录（data/jobs）"]
   JM --> CAP
   CAP --> WIN["Job Object（Windows）"]
+  OUT -.->|runtime 实时广播，不持久化| SSE["Host SSE / 实时事件"]
 ```
 
 异常分支：
@@ -51,6 +54,7 @@ graph TD
 - `Toolbox.run` 遇到未知工具或模型不可见的工具返回 `not_found`，不进入进程层。
 - `Registry::invoke` 遇到 `Off` 工具返回 `unavailable`。
 - `capture` 超时或取消时杀进程树，保留已产生的输出。
+- 前台 `capture` 只把实际写入输出日志的字节发送为实时增量；工具返回或批结束后不再发送，`tool.result` 是唯一终态。
 - `JobManager` 并发满返回 `busy`，不创建 job 目录。
 - Windows Job Object 创建失败时降级为显式杀树，不影响前台调用。
 - `load_skill` / `unload_skill` 写会话日志时由 `Store` 校验 `ToolCtx.lease`；租约丢失或被接管时写入失败，随后观察写入也被拒绝，不落观察、不推进 step，未完成 turn 返回 `busy`。租约仅过期且未被接管时写入同样被拒，错误按 `Store` 上报。
@@ -68,6 +72,7 @@ flowchart LR
   TB --> BG["shell background"]
   SH --> CP["capture 管道"]
   CP --> AR["artifact 文件"]
+  CP --> TD["实时增量：stdout/stderr → 会话广播（不持久）"]
   CP --> OC["Outcome"]
   FI --> OC
   BG --> JM["JobManager"]
@@ -121,6 +126,7 @@ flowchart LR
 - 文本按 UTF-8 lossy 处理。二进制返回 `invalid_args`。
 - 错误码稳定：`invalid_args`、`not_found`、`io`、`timeout`、`cancelled`、`busy`、`crash`、`unavailable`、`uncertain`、`limit`。
 - 工具名必须匹配 `^[A-Za-z0-9_-]{1,64}$`，且不能重名。`Registry::add` 拒绝非法名与重名。
+- 工具通过 `ToolCtx.emit_output` / `ToolCtx.output_handle` 发送实时输出增量；句柄固定本次调用的 `session`、`turn`、`step` 与 `call_id`。前台 shell 的 stdout/stderr 共用这一通道，增量不持久化，最终结果仍以工具返回值为准。
 - 调用身份由 `turn`、`step`、`call_id` 的规范编码与稳定摘要组成。文件名规范化遇到字符替换或长度截断时追加原标识摘要；已安全且不超长的名字保持不变，保证重复规范化不变，并避免字符替换或截断造成的身份碰撞。
 
 自定义工具用 `standard_with_tools` 与内置工具一起注册。所有经过 `Registry` 的工具输出都在 128 KiB 内联上限之上落 artifact；观察里只保留引用与 4 KiB 预览。上限按 JSON 序列化后的字节算，换行与反斜杠会翻倍，所以给 48 KiB 的单页留了余量。`read_file` 的单页低于该上限，避免“读文件得到一个指向刚读内容的引用”。
@@ -234,7 +240,8 @@ data/jobs/<id>/
 - `agent/core/src/turn.rs`：单批观察累计上限（含已落盘观察、替换错误预留与紧凑回退）。
 - `agent/core/src/types.rs`：调用身份规范编码不因字段边界碰撞。
 - `agent/store/src/jsonl.rs`：attempt 回放、推进清理、写路径租约 fencing、压缩 trigger 与超窗标记回放、`last_usage`。
-- `agent/runtime/tests/turn.rs`：不确定恢复文案、工具批失租不落盘、跨恢复超窗重试守卫、收尾截断回退、shell 走完整 turn 与超时部分输出、批内排队调用取消、观察上限、隐藏工具对模型不可见。
+- `agent/runtime/tests/turn.rs`：不确定恢复文案、工具批失租不落盘、跨恢复超窗重试守卫、收尾截断回退、shell 走完整 turn 与超时部分输出、自定义工具复用输出通道、批内排队调用取消、观察上限、隐藏工具对模型不可见。
+- `agent/runtime/tests/sdk.rs`：多轮会话、插话、终态、阻塞恢复、shell 实时输出的顺序与归属、错误与取消/超时下的增量与 `tool.result`。
 - `agent/tools/tests/tools.rs`：文件读写编辑、分页、原子写、权限位、前台 shell、grep、工具清单、注册校验、输出落盘、字节分页、工具访问级别与组装期覆盖。
 - `agent/tools/tests/jobs.rs`：后台状态、幂等提交、全局与会话并发上限、取消、分页、对账、退出。
 - `agent/tools/src/grep.rs`：扫描取消、截止与取消返回错误。

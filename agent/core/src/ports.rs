@@ -4,9 +4,11 @@ use crate::{
     ToolError, TurnState, Usage,
 };
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -142,6 +144,82 @@ pub trait ModelDeltaSink: Send + Sync {
     /// 新的尝试开始，之前的未完成片段失效。
     fn attempt_started(&self, turn_id: &str, step: u32, attempt: u32);
     fn delta(&self, turn_id: &str, step: u32, attempt: u32, delta: ModelDelta);
+}
+
+/// 工具输出流。事件里用 snake_case 名称区分。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl ToolOutputStream {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// 工具实时输出接收方。只用于实时进度，不进入持久状态。
+/// 实现必须非阻塞；失败或缓慢不得影响工具执行。
+/// 每次发送一个增量块；接收方按 `session`、`turn_id`、`step`、`call_id` 归属。
+pub trait ToolOutputSink: Send + Sync {
+    fn delta(
+        &self,
+        session: &str,
+        turn_id: &str,
+        step: u32,
+        call_id: &str,
+        stream: ToolOutputStream,
+        text: &str,
+    );
+}
+
+/// 一次工具调用的输出句柄。工具实现把它交给异步管道或子任务。
+/// 句柄固定本次调用的 `session`、`turn_id`、`step` 与 `call_id`。
+#[derive(Clone)]
+pub struct ToolOutput {
+    sink: Arc<dyn ToolOutputSink>,
+    session: String,
+    turn_id: String,
+    step: u32,
+    call_id: String,
+}
+
+impl ToolOutput {
+    pub fn new(
+        sink: Arc<dyn ToolOutputSink>,
+        session: &str,
+        turn_id: &str,
+        step: u32,
+        call_id: &str,
+    ) -> Self {
+        Self {
+            sink,
+            session: session.to_owned(),
+            turn_id: turn_id.to_owned(),
+            step,
+            call_id: call_id.to_owned(),
+        }
+    }
+
+    /// 发送一段输出。空文本不发送。
+    pub fn emit(&self, stream: ToolOutputStream, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.sink.delta(
+            &self.session,
+            &self.turn_id,
+            self.step,
+            &self.call_id,
+            stream,
+            text,
+        );
+    }
 }
 
 /// 模型端口。实现方负责供应商协议、流式累积、重试、取消与 usage 提取。

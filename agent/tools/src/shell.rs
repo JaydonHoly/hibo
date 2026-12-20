@@ -108,9 +108,16 @@ impl Tool for Shell {
         let (program, argv) = shell_argv(command);
         let child = spawn(&program, &argv, &cwd)
             .map_err(|error| ToolError::io(format!("failed to start {program}: {error}")))?;
-        let capture = capture(child, &log, FOREGROUND_LOG_BYTES, timeout, ctx.cancel)
-            .await
-            .map_err(|error| ToolError::io(format!("failed to capture output: {error}")))?;
+        let capture = capture(
+            child,
+            &log,
+            FOREGROUND_LOG_BYTES,
+            timeout,
+            ctx.cancel,
+            ctx.output_handle(),
+        )
+        .await
+        .map_err(|error| ToolError::io(format!("failed to capture output: {error}")))?;
         let (preview, total) = artifacts::preview(&log, PREVIEW_BYTES)
             .await
             .map_err(|error| ToolError::io(format!("failed to read output: {error}")))?;

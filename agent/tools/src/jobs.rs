@@ -404,7 +404,7 @@ async fn run_job(
     let ttl = Duration::from_secs(spec.ttl_s)
         .min(limits.ttl_max)
         .max(Duration::from_secs(1));
-    match capture(child, &log, limits.log_bytes, ttl, &token).await {
+    match capture(child, &log, limits.log_bytes, ttl, &token, None).await {
         Ok(capture) => {
             let state = match capture.status {
                 CaptureStatus::Exited if capture.exit_code == Some(0) => JobState::Succeeded,

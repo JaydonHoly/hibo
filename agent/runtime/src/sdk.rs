@@ -5,8 +5,8 @@ use agent_core::{
     estimate_tokens, AcquireError, CompactionTrigger, ContentPart, ContextLimits, Delivery,
     EndReason, HookDecision, Lease, LeaseState, Limits, Memory, Message, Model, ModelCallPurpose,
     ModelDelta, ModelDeltaSink, ModelErrorKind, ModelRequest, ModelResponse, Observation, Outcome,
-    Store, Tool, ToolAccess, ToolError, TurnCtx, TurnEnd, TurnError, TurnHook, TurnState,
-    TurnStatus, Usage, DEFAULT_SYSTEM_PROMPT,
+    Store, Tool, ToolAccess, ToolError, ToolOutputSink, ToolOutputStream, TurnCtx, TurnEnd,
+    TurnError, TurnHook, TurnState, TurnStatus, Usage, DEFAULT_SYSTEM_PROMPT,
 };
 use agent_media::{MediaCaps, MediaStore};
 use agent_model::ClientSettings;
@@ -189,6 +189,14 @@ pub enum LiveEvent {
         attempt: u32,
         delta: ModelDelta,
     },
+    ToolOutput {
+        session: String,
+        turn_id: String,
+        step: u32,
+        call_id: String,
+        stream: ToolOutputStream,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -362,6 +370,9 @@ impl Agent {
         runtime = runtime.with_delta(Arc::new(LiveDeltaSink {
             live: live.clone(),
             turn_sessions: turn_sessions.clone(),
+        }));
+        runtime = runtime.with_tool_output(Arc::new(LiveToolOutputSink {
+            live: live.clone(),
         }));
         let system_tokens = estimate_tokens(&config.system_prompt);
         let owner = format!(
@@ -1226,6 +1237,34 @@ impl ModelDeltaSink for LiveDeltaSink {
             step,
             attempt,
             delta,
+        });
+    }
+}
+
+struct LiveToolOutputSink {
+    live: broadcast::Sender<LiveEvent>,
+}
+
+impl ToolOutputSink for LiveToolOutputSink {
+    fn delta(
+        &self,
+        session: &str,
+        turn_id: &str,
+        step: u32,
+        call_id: &str,
+        stream: ToolOutputStream,
+        text: &str,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let _ = self.live.send(LiveEvent::ToolOutput {
+            session: session.to_owned(),
+            turn_id: turn_id.to_owned(),
+            step,
+            call_id: call_id.to_owned(),
+            stream,
+            text: text.to_owned(),
         });
     }
 }

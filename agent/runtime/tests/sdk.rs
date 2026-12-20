@@ -2,13 +2,14 @@
 
 use agent_core::{
     Delivery, FinishKind, Model, ModelCallPurpose, ModelDeltaSink, ModelError, ModelErrorKind,
-    ModelRequest, ModelResponse, TurnEnd, TurnStatus, Usage,
+    ModelRequest, ModelResponse, ToolCall, ToolOutputStream, TurnEnd, TurnStatus, Usage,
 };
 use agent_model::{ClientSettings, ModelCompat};
 use agent_runtime::{
-    Agent, AgentConfig, CompletionRequest, ModelConfig, SessionRun, UserInput,
+    Agent, AgentConfig, CompletionRequest, LiveEvent, ModelConfig, SessionRun, UserInput,
 };
 use async_trait::async_trait;
+use serde_json::json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -121,7 +122,7 @@ fn settings() -> ClientSettings {
     }
 }
 
-fn agent_with_model(tag: &str, model: Arc<dyn Model>) -> (Agent, PathBuf) {
+fn config_for(tag: &str) -> (AgentConfig, PathBuf) {
     let root = std::env::temp_dir().join(format!(
         "agent-sdk-{}-{tag}",
         std::process::id()
@@ -139,6 +140,11 @@ fn agent_with_model(tag: &str, model: Arc<dyn Model>) -> (Agent, PathBuf) {
             input: vec!["text".to_owned()],
         },
     );
+    (config, root)
+}
+
+fn agent_with_model(tag: &str, model: Arc<dyn Model>) -> (Agent, PathBuf) {
+    let (config, root) = config_for(tag);
     let agent = Agent::open_with_model(config, model).unwrap();
     (agent, root)
 }
@@ -380,6 +386,501 @@ async fn complete_once_validates_input_and_maps_model_errors() {
     assert_eq!(error.code, "rate_limited");
     assert!(error.retryable);
     assert_eq!(model.captured().len(), 1);
+}
+
+#[derive(Debug)]
+enum ToolEvent {
+    Call {
+        turn_id: String,
+        step: u32,
+        call_id: String,
+    },
+    Output {
+        turn_id: String,
+        step: u32,
+        call_id: String,
+        stream: ToolOutputStream,
+        text: String,
+    },
+    Result {
+        turn_id: String,
+        step: u32,
+        call_id: String,
+        ok: bool,
+        code: Option<String>,
+        preview: String,
+    },
+}
+
+fn tool_events(live: Vec<LiveEvent>) -> Vec<ToolEvent> {
+    let mut events = Vec::new();
+    for event in live {
+        match event {
+            LiveEvent::Durable { record, .. } => match record.event {
+                agent_store::PublicEvent::ToolCall {
+                    turn_id,
+                    step,
+                    call_id,
+                    ..
+                } => events.push(ToolEvent::Call {
+                    turn_id,
+                    step,
+                    call_id,
+                }),
+                agent_store::PublicEvent::ToolResult {
+                    turn_id,
+                    step,
+                    call_id,
+                    ok,
+                    code,
+                    preview,
+                } => events.push(ToolEvent::Result {
+                    turn_id,
+                    step,
+                    call_id,
+                    ok,
+                    code,
+                    preview,
+                }),
+                _ => {}
+            },
+            LiveEvent::ToolOutput {
+                turn_id,
+                step,
+                call_id,
+                stream,
+                text,
+                ..
+            } => events.push(ToolEvent::Output {
+                turn_id,
+                step,
+                call_id,
+                stream,
+                text,
+            }),
+            LiveEvent::Delta { .. } => {}
+        }
+    }
+    events
+}
+
+fn shell_call(id: &str, command: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_owned(),
+        name: "shell".to_owned(),
+        args: json!({ "command": command }),
+        invalid: None,
+    }
+}
+
+fn tool_batch(calls: Vec<ToolCall>) -> Result<ModelResponse, ModelError> {
+    Ok(ModelResponse {
+        text: String::new(),
+        reasoning: None,
+        thinking: Vec::new(),
+        tool_calls: calls,
+        finish: FinishKind::Normal,
+        usage: None,
+    })
+}
+
+fn drain_live(rx: &mut tokio::sync::broadcast::Receiver<LiveEvent>) -> Vec<LiveEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn shell_output_deltas_are_ordered_attributed_and_end_with_results() {
+    let long_command = if cfg!(windows) {
+        "echo out-one & echo err-one 1>&2 & ping -n 2 127.0.0.1 >nul & echo out-two"
+    } else {
+        "echo out-one; echo err-one >&2; sleep 0.2; echo out-two"
+    };
+    let model = Arc::new(Scripted::new(vec![
+        tool_batch(vec![
+            shell_call("c1", long_command),
+            shell_call("c2", "echo second-call"),
+        ]),
+        response("done"),
+    ]));
+    let (agent, _root) = agent_with_model("tool-output-order", model);
+    let mut rx = agent.live_subscribe();
+    agent
+        .submit_message(
+            "s1",
+            "m1",
+            Delivery::Steer,
+            UserInput {
+                text: "run".into(),
+                attachment_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let result = agent.run_session("s1").await.unwrap();
+    assert!(matches!(result, SessionRun::Idle { turns_finished: 1 }));
+    let events = tool_events(drain_live(&mut rx));
+
+    let call_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| matches!(event, ToolEvent::Call { .. }).then_some(index))
+        .collect();
+    let output_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| matches!(event, ToolEvent::Output { .. }).then_some(index))
+        .collect();
+    let result_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| matches!(event, ToolEvent::Result { .. }).then_some(index))
+        .collect();
+    assert_eq!(call_indices.len(), 2, "{events:?}");
+    assert_eq!(result_indices.len(), 2, "{events:?}");
+    assert!(!output_indices.is_empty(), "{events:?}");
+    assert!(
+        call_indices.iter().all(|index| *index < output_indices[0]),
+        "all tool.call events must precede output deltas: {events:?}"
+    );
+    assert!(
+        output_indices
+            .iter()
+            .all(|index| *index < result_indices[0]),
+        "all output deltas must precede tool.result: {events:?}"
+    );
+
+    let turn_id = events
+        .iter()
+        .find_map(|event| match event {
+            ToolEvent::Call {
+                turn_id, call_id, ..
+            } if call_id == "c1" => Some(turn_id.clone()),
+            _ => None,
+        })
+        .expect("c1 tool.call");
+    for event in &events {
+        if let ToolEvent::Call {
+            turn_id: event_turn,
+            step,
+            ..
+        }
+        | ToolEvent::Result {
+            turn_id: event_turn,
+            step,
+            ..
+        } = event
+        {
+            assert_eq!(event_turn, &turn_id, "{events:?}");
+            assert_eq!(*step, 0, "{events:?}");
+        }
+    }
+    let mut c1_stdout = String::new();
+    let mut c1_stderr = String::new();
+    let mut c2_stdout = String::new();
+    for event in &events {
+        if let ToolEvent::Output {
+            turn_id: event_turn,
+            step,
+            call_id,
+            stream,
+            text,
+        } = event
+        {
+            assert_eq!(event_turn, &turn_id, "{events:?}");
+            assert_eq!(*step, 0, "{events:?}");
+            match (call_id.as_str(), stream) {
+                ("c1", ToolOutputStream::Stdout) => c1_stdout.push_str(text),
+                ("c1", ToolOutputStream::Stderr) => c1_stderr.push_str(text),
+                ("c2", ToolOutputStream::Stdout) => c2_stdout.push_str(text),
+                other => panic!("unexpected output routing {other:?}: {events:?}"),
+            }
+        }
+    }
+    assert!(c1_stdout.contains("out-one"), "{c1_stdout:?}");
+    assert!(c1_stdout.contains("out-two"), "{c1_stdout:?}");
+    assert!(c1_stderr.contains("err-one"), "{c1_stderr:?}");
+    assert!(c2_stdout.contains("second-call"), "{c2_stdout:?}");
+
+    let mut results = std::collections::HashMap::new();
+    for event in &events {
+        if let ToolEvent::Result {
+            call_id,
+            ok,
+            code,
+            preview,
+            ..
+        } = event
+        {
+            results.insert(call_id.clone(), (*ok, code.clone(), preview.clone()));
+        }
+    }
+    let (ok, code, preview) = results.get("c1").expect("c1 result");
+    assert!(*ok, "{preview}");
+    assert!(code.is_none(), "{code:?}");
+    assert!(preview.contains("out-one"), "{preview}");
+    let (ok, code, preview) = results.get("c2").expect("c2 result");
+    assert!(*ok, "{preview}");
+    assert!(code.is_none(), "{code:?}");
+    assert!(preview.contains("second-call"), "{preview}");
+}
+
+#[tokio::test]
+async fn failed_tool_emits_result_without_output_deltas() {
+    let model = Arc::new(Scripted::new(vec![
+        tool_batch(vec![
+            shell_call("c1", ""),
+            ToolCall {
+                id: "c2".to_owned(),
+                name: "shell".to_owned(),
+                args: json!({ "command": "echo x", "cwd": "dir-that-does-not-exist-hibo" }),
+                invalid: None,
+            },
+        ]),
+        response("done"),
+    ]));
+    let (agent, _root) = agent_with_model("tool-output-error", model);
+    let mut rx = agent.live_subscribe();
+    agent
+        .submit_message(
+            "s1",
+            "m1",
+            Delivery::Steer,
+            UserInput {
+                text: "run".into(),
+                attachment_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    agent.run_session("s1").await.unwrap();
+    let events = tool_events(drain_live(&mut rx));
+
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, ToolEvent::Output { .. })),
+        "{events:?}"
+    );
+    let result_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| matches!(event, ToolEvent::Result { .. }).then_some(index))
+        .collect();
+    assert_eq!(result_positions.len(), 2, "{events:?}");
+    let mut results = std::collections::HashMap::new();
+    for event in &events {
+        if let ToolEvent::Result {
+            call_id, ok, code, ..
+        } = event
+        {
+            results.insert(call_id.clone(), (*ok, code.clone()));
+        }
+    }
+    assert_eq!(
+        results.get("c1"),
+        Some(&(false, Some("invalid_args".to_owned()))),
+        "{events:?}"
+    );
+    assert_eq!(
+        results.get("c2"),
+        Some(&(false, Some("not_found".to_owned()))),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_shell_call_stops_output_and_emits_cancelled_result() {
+    let command = if cfg!(windows) {
+        "echo streaming-start & ping -n 30 127.0.0.1 >nul"
+    } else {
+        "echo streaming-start; sleep 30"
+    };
+    let model = Arc::new(Scripted::new(vec![
+        tool_batch(vec![shell_call("c1", command)]),
+        response("unused"),
+    ]));
+    let (agent, _root) = agent_with_model("tool-output-cancel", model);
+    let agent = Arc::new(agent);
+    let mut rx = agent.live_subscribe();
+    agent
+        .submit_message(
+            "s1",
+            "m1",
+            Delivery::Steer,
+            UserInput {
+                text: "run".into(),
+                attachment_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let runner = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.run_session("s1").await })
+    };
+    let mut live = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let saw = matches!(
+                        &event,
+                        LiveEvent::ToolOutput { call_id, text, .. }
+                            if call_id == "c1" && text.contains("streaming-start")
+                    );
+                    live.push(event);
+                    if saw {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("live stream closed before shell output")
+                }
+            }
+        }
+    })
+    .await
+    .expect("shell output must stream while the process is still running");
+
+    agent.cancel_active_turn("s1").await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), runner)
+        .await
+        .expect("runner must stop after cancel")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, SessionRun::Idle { turns_finished: 1 }));
+    live.extend(drain_live(&mut rx));
+    let events = tool_events(live);
+
+    let result_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                ToolEvent::Result {
+                    call_id,
+                    ok: false,
+                    code: Some(code),
+                    ..
+                } if call_id == "c1" && code == "cancelled"
+            )
+        })
+        .unwrap_or_else(|| panic!("cancelled tool.result missing: {events:?}"));
+    let output_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            matches!(
+                event,
+                ToolEvent::Output { call_id, .. } if call_id == "c1"
+            )
+            .then_some(index)
+        })
+        .collect();
+    assert!(!output_indices.is_empty(), "{events:?}");
+    assert!(
+        output_indices.iter().all(|index| *index < result_index),
+        "cancelled call must not emit output after tool.result: {events:?}"
+    );
+    let ended = agent.session_events("s1", 0).unwrap();
+    assert!(ended.iter().any(|record| matches!(
+        &record.event,
+        agent_store::PublicEvent::TurnEnded {
+            end: TurnEnd::Canceled { .. },
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn timed_out_shell_call_keeps_deltas_and_final_result() {
+    let command = if cfg!(windows) {
+        "echo partial-timeout & ping -n 30 127.0.0.1 >nul"
+    } else {
+        "echo partial-timeout; sleep 30"
+    };
+    let model = Arc::new(Scripted::new(vec![
+        tool_batch(vec![shell_call("c1", command)]),
+        response("done"),
+    ]));
+    let (mut config, _root) = config_for("tool-output-timeout");
+    config.call_timeout = Duration::from_millis(500);
+    let agent = Agent::open_with_model(config, model).unwrap();
+    let mut rx = agent.live_subscribe();
+    agent
+        .submit_message(
+            "s1",
+            "m1",
+            Delivery::Steer,
+            UserInput {
+                text: "run".into(),
+                attachment_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let result = agent.run_session("s1").await.unwrap();
+    assert!(matches!(result, SessionRun::Idle { turns_finished: 1 }));
+    let events = tool_events(drain_live(&mut rx));
+
+    let result_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                ToolEvent::Result { call_id, .. } if call_id == "c1"
+            )
+        })
+        .unwrap_or_else(|| panic!("c1 result missing: {events:?}"));
+    let output_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            matches!(
+                event,
+                ToolEvent::Output { call_id, .. } if call_id == "c1"
+            )
+            .then_some(index)
+        })
+        .collect();
+    assert!(!output_indices.is_empty(), "{events:?}");
+    assert!(
+        output_indices.iter().all(|index| *index < result_index),
+        "timeout output must precede tool.result: {events:?}"
+    );
+    let output: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ToolEvent::Output {
+                call_id,
+                stream,
+                text,
+                ..
+            } if call_id == "c1" && *stream == ToolOutputStream::Stdout => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(output.contains("partial-timeout"), "{output:?}");
+    let (ok, preview) = events
+        .iter()
+        .find_map(|event| match event {
+            ToolEvent::Result {
+                call_id,
+                ok,
+                preview,
+                ..
+            } if call_id == "c1" => Some((*ok, preview.clone())),
+            _ => None,
+        })
+        .expect("c1 result");
+    assert!(ok, "{preview}");
+    assert!(preview.contains("partial-timeout"), "{preview}");
+    assert!(preview.contains("timeout"), "{preview}");
 }
 
 #[tokio::test]

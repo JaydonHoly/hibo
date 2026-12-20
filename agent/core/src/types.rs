@@ -1,6 +1,8 @@
+use crate::{ToolOutput, ToolOutputSink, ToolOutputStream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -477,6 +479,8 @@ pub struct ToolCtx<'a> {
     pub deadline: Instant,
     /// 单次调用上限。工具取它与剩余批预算的较小值。
     pub call_timeout: Duration,
+    /// 本次调用的实时输出通道。为 `None` 时不发送增量。
+    pub output: Option<Arc<dyn ToolOutputSink>>,
 }
 
 impl ToolCtx<'_> {
@@ -503,6 +507,35 @@ impl ToolCtx<'_> {
     /// 距批墙钟的剩余时间。已经到点时为 0。
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// 发送一段实时输出。空文本不发送；没有输出通道时忽略。
+    pub fn emit_output(&self, stream: ToolOutputStream, text: &str) {
+        if let Some(sink) = &self.output {
+            if !text.is_empty() {
+                sink.delta(
+                    self.session,
+                    self.turn,
+                    self.step,
+                    self.call_id,
+                    stream,
+                    text,
+                );
+            }
+        }
+    }
+
+    /// 固定本次调用身份的输出句柄，可交给异步管道或子任务持有。
+    pub fn output_handle(&self) -> Option<ToolOutput> {
+        self.output.as_ref().map(|sink| {
+            ToolOutput::new(
+                sink.clone(),
+                self.session,
+                self.turn,
+                self.step,
+                self.call_id,
+            )
+        })
     }
 }
 
@@ -652,6 +685,7 @@ mod tests {
             cancel: &cancel,
             deadline: Instant::now(),
             call_timeout: Duration::from_secs(1),
+            output: None,
         };
         ctx.idem_key()
     }

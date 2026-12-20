@@ -381,6 +381,7 @@ mod tests {
             cancel,
             deadline,
             call_timeout: Duration::from_secs(2),
+            output: None,
         }
     }
 
